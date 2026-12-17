@@ -1,0 +1,96 @@
+//! Engine-neutral recognition of RGB images and display-oriented TIFF pages.
+mod oar;
+
+use fastocr_preprocess::{PageError, pages};
+use image::RgbImage;
+use serde::Serialize;
+use std::io::{Read, Seek};
+use thiserror::Error;
+
+pub use oar::OarEngine;
+
+/// Pixel coordinates in the input image, measured from the top left.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// None preserves an unread region or a missing score without inventing a value.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Region {
+    pub text: Option<String>,
+    pub polygon: Vec<Point>,
+    pub detection_confidence: Option<f32>,
+    pub recognition_confidence: Option<f32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OcrPage {
+    pub page: usize,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub dpi: Option<(f64, f64)>,
+    pub regions: Vec<Region>,
+}
+
+#[derive(Debug, Error)]
+pub enum OcrError {
+    #[error("set ORT_DISABLE_TELEMETRY=1 before starting OCR")]
+    Telemetry,
+    #[error("cannot read local asset {file}: {source}")]
+    Asset {
+        file: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("SHA-256 mismatch for {0}")]
+    Integrity(&'static str),
+    #[error("OCR initialization failed: {0}")]
+    Initialization(String),
+    #[error("OCR prediction failed: {0}")]
+    Prediction(String),
+}
+
+/// Implementations own their model sessions and can be reused across pages.
+pub trait OcrEngine {
+    fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError>;
+}
+
+#[derive(Debug, Error)]
+pub enum DocumentError {
+    #[error(transparent)]
+    Decode(#[from] PageError),
+    #[error("TIFF page {page}: {source}")]
+    Recognize {
+        page: usize,
+        #[source]
+        source: OcrError,
+    },
+}
+
+/// Keep only results across pages. On failure return the page error, never partial success.
+pub fn recognize_tiff(
+    engine: &dyn OcrEngine,
+    reader: impl Read + Seek,
+) -> Result<Vec<OcrPage>, DocumentError> {
+    pages(reader)?
+        .map(|page| {
+            let page = page?;
+            let regions =
+                engine
+                    .recognize(&page.image)
+                    .map_err(|source| DocumentError::Recognize {
+                        page: page.number,
+                        source,
+                    })?;
+            Ok(OcrPage {
+                page: page.number,
+                width_px: page.image.width(),
+                height_px: page.image.height(),
+                dpi: page.dpi,
+                regions,
+            })
+        })
+        .collect()
+}

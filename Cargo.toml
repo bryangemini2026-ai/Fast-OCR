@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/fastocr-preprocess"]
-default-members = [".", "crates/fastocr-preprocess"]
+members = ["crates/fastocr-preprocess", "crates/fastocr-ocr"]
+default-members = [".", "crates/fastocr-preprocess", "crates/fastocr-ocr"]
 resolver = "3"
 
 [workspace.package]
@@ -10,7 +10,10 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+fastocr-ocr = { path = "crates/fastocr-ocr" }
+fastocr-preprocess = { path = "crates/fastocr-preprocess" }
 image = { version = "0.25.10", default-features = false }
+serde_json = "1"
 thiserror = "2"
 tiff = "0.11.3"
 
@@ -23,6 +26,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-oar-ocr = { version = "=0.12.0", default-features = false, features = ["simd"] }
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-31"] }
-serde_json = "1"
+fastocr-ocr.workspace = true
+image = { workspace = true, features = ["tiff", "png", "jpeg"] }
+serde_json.workspace = true
