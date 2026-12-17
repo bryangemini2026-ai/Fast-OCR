@@ -494,6 +494,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastocr-parse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "fastocr-preprocess"
 version = "0.1.0"
 dependencies = [

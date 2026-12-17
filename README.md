@@ -1,5 +1,11 @@
 # Fast-OCR
 
+## M3 · 치수 문자열 파서
+
+[fastocr-parse](crates/fastocr-parse)는 단일 OCR 영역의 원문과 검출·인식 신뢰도를 보수적으로 해석해 치수 유형, 공칭값, 공차와 검토 사유를 반환한다.
+예제 `parse_m2`는 저장된 M2 JSON에 파싱 결과(`dimension`)를 덧붙여 출력하며, OCR 엔진과 이미지 디코더를 포함하지 않는다.
+[M3 실행 방법과 검증 결과](docs/m3-report.md)
+
 ## M2 · 오프라인 멀티페이지 OCR
 
 [fastocr-ocr](crates/fastocr-ocr)는 `OcrEngine`을 통해 TIFF 페이지별 텍스트와 픽셀 좌표, 검출·인식 신뢰도를 반환한다.
