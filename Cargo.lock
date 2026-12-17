@@ -440,6 +440,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastocr-preprocess"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "thiserror",
+ "tiff",
+]
+
+[[package]]
 name = "fax"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

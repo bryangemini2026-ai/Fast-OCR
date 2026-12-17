@@ -1,15 +1,28 @@
 [workspace]
+members = ["crates/fastocr-preprocess"]
+default-members = [".", "crates/fastocr-preprocess"]
 resolver = "3"
 
-[package]
-name = "m0-spike"
-version = "0.1.0"
+[workspace.package]
 edition = "2024"
 rust-version = "1.95"
 publish = false
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
+image = { version = "0.25.10", default-features = false }
+thiserror = "2"
+tiff = "0.11.3"
+
+[package]
+name = "m0-spike"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
 oar-ocr = { version = "=0.12.0", default-features = false, features = ["simd"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-31"] }
 serde_json = "1"
