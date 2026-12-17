@@ -1,0 +1,543 @@
+//! Overlay bounding-box and Korean badge rendering with local collision avoidance.
+use ab_glyph::{Font, PxScale, ScaleFont, point};
+use image::{Rgb, RgbImage};
+
+use crate::{AnnotationItem, FontFace, InspectionStatus, Point};
+
+const AUTO_COLOR: Rgb<u8> = Rgb([0, 114, 178]);
+const NEEDS_REVIEW_COLOR: Rgb<u8> = Rgb([213, 94, 0]);
+const CONFIRMED_COLOR: Rgb<u8> = Rgb([0, 158, 115]);
+const WHITE: Rgb<u8> = Rgb([255, 255, 255]);
+const LEGEND_TEXT_COLOR: Rgb<u8> = Rgb([30, 30, 30]);
+const LEGEND_BORDER_COLOR: Rgb<u8> = Rgb([90, 90, 90]);
+
+#[derive(Debug, Clone)]
+pub struct RenderOptions {
+    pub draw_legend: bool,
+    pub font_size_px: Option<f32>,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            draw_legend: true,
+            font_size_px: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Rect {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl Rect {
+    fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self {
+            x0: x,
+            y0: y,
+            x1: x + w.max(0),
+            y1: y + h.max(0),
+        }
+    }
+
+    fn padded(self, pad: i32) -> Self {
+        Self {
+            x0: self.x0 - pad,
+            y0: self.y0 - pad,
+            x1: self.x1 + pad,
+            y1: self.y1 + pad,
+        }
+    }
+
+    fn width(self) -> i32 {
+        (self.x1 - self.x0).max(0)
+    }
+
+    fn height(self) -> i32 {
+        (self.y1 - self.y0).max(0)
+    }
+
+    fn overlap_area(self, other: Self) -> i64 {
+        let ox = (self.x1.min(other.x1) - self.x0.max(other.x0)).max(0);
+        let oy = (self.y1.min(other.y1) - self.y0.max(other.y0)).max(0);
+        i64::from(ox) * i64::from(oy)
+    }
+
+    fn distance_sq_to(self, other: Self) -> i64 {
+        let dx = if self.x1 < other.x0 {
+            other.x0 - self.x1
+        } else if other.x1 < self.x0 {
+            self.x0 - other.x1
+        } else {
+            0
+        };
+        let dy = if self.y1 < other.y0 {
+            other.y0 - self.y1
+        } else if other.y1 < self.y0 {
+            self.y0 - other.y1
+        } else {
+            0
+        };
+        i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy)
+    }
+
+    fn nearest_points(self, other: Self) -> ((i32, i32), (i32, i32)) {
+        let ax = ((self.x0 + self.x1) / 2).clamp(other.x0, other.x1.max(other.x0));
+        let bx = ((other.x0 + other.x1) / 2).clamp(self.x0, self.x1.max(self.x0));
+        let ay = ((self.y0 + self.y1) / 2).clamp(other.y0, other.y1.max(other.y0));
+        let by = ((other.y0 + other.y1) / 2).clamp(self.y0, self.y1.max(self.y0));
+        ((bx, by), (ax, ay))
+    }
+}
+
+/// Draw bounding polygons, status badges, and an advisory legend onto a copy of the page image.
+pub fn render_page_overlay(
+    image: &RgbImage,
+    items: &[AnnotationItem],
+    font: &FontFace,
+    options: &RenderOptions,
+) -> RgbImage {
+    let mut canvas = image.clone();
+    let img_w = i32::try_from(canvas.width()).unwrap_or(i32::MAX);
+    let img_h = i32::try_from(canvas.height()).unwrap_or(i32::MAX);
+    if img_w <= 0 || img_h <= 0 {
+        return canvas;
+    }
+
+    let font_size = options
+        .font_size_px
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or_else(|| (img_h as f32 * 0.016).clamp(18.0, 28.0).round());
+    let scale = PxScale::from(font_size);
+
+    let item_boxes: Vec<Option<Rect>> = items
+        .iter()
+        .map(|item| polygon_bbox(&item.polygon, img_w, img_h))
+        .collect();
+
+    let mut occupied: Vec<Rect> = item_boxes
+        .iter()
+        .flatten()
+        .map(|bbox| bbox.padded(3))
+        .collect();
+
+    if options.draw_legend {
+        let legend_rect = draw_legend(&mut canvas, font, font_size, &occupied);
+        if let Some(rect) = legend_rect {
+            occupied.push(rect.padded(4));
+        }
+    }
+
+    for (item, maybe_bbox) in items.iter().zip(item_boxes.iter()) {
+        let color = status_color(item.status);
+        draw_polygon_outline(&mut canvas, &item.polygon, color);
+
+        let Some(bbox) = *maybe_bbox else {
+            continue;
+        };
+        let label = badge_label(item);
+        let (text_w, text_h) = measure_text(font.as_font(), scale, &label);
+        let pad_x = 7;
+        let pad_y = 3;
+        let bw = (text_w + pad_x * 2).min((img_w - 4).max(8));
+        let bh = (text_h + pad_y * 2).min((img_h - 4).max(8));
+
+        let badge = choose_badge_rect(bbox, bw, bh, img_w, img_h, &occupied);
+        if bbox.distance_sq_to(badge) > 10 * 10 {
+            let ((px, py), (qx, qy)) = bbox.nearest_points(badge);
+            draw_thick_line(&mut canvas, px, py, qx, qy, color, 1);
+        }
+
+        // White 1px outer halo keeps badges legible when crossing dark CAD lines.
+        fill_rect_alpha(&mut canvas, badge.padded(1), WHITE, 0.92);
+        fill_rect_alpha(&mut canvas, badge, color, 0.96);
+        draw_text(
+            &mut canvas,
+            font.as_font(),
+            scale,
+            &label,
+            badge.x0 + pad_x,
+            badge.y0 + pad_y,
+            WHITE,
+        );
+        occupied.push(badge.padded(2));
+    }
+
+    canvas
+}
+
+fn status_color(status: InspectionStatus) -> Rgb<u8> {
+    match status {
+        InspectionStatus::Auto => AUTO_COLOR,
+        InspectionStatus::NeedsReview => NEEDS_REVIEW_COLOR,
+        InspectionStatus::Confirmed => CONFIRMED_COLOR,
+    }
+}
+
+fn badge_label(item: &AnnotationItem) -> String {
+    match (item.gauge.as_deref(), item.status) {
+        (Some(gauge), InspectionStatus::Auto) => gauge.to_owned(),
+        (Some(gauge), InspectionStatus::NeedsReview) => format!("{gauge} (검토)"),
+        (Some(gauge), InspectionStatus::Confirmed) => format!("{gauge} (확정)"),
+        (None, InspectionStatus::Confirmed) => "(확정)".to_owned(),
+        (None, InspectionStatus::Auto | InspectionStatus::NeedsReview) => "(검토)".to_owned(),
+    }
+}
+
+fn polygon_bbox(polygon: &[Point], img_w: i32, img_h: i32) -> Option<Rect> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut has_point = false;
+
+    for pt in polygon {
+        if pt.x.is_finite() && pt.y.is_finite() {
+            has_point = true;
+            min_x = min_x.min(pt.x);
+            min_y = min_y.min(pt.y);
+            max_x = max_x.max(pt.x);
+            max_y = max_y.max(pt.y);
+        }
+    }
+    if !has_point {
+        return None;
+    }
+    let x0 = (min_x.floor() as i32).clamp(0, img_w - 1);
+    let y0 = (min_y.floor() as i32).clamp(0, img_h - 1);
+    let x1 = (max_x.ceil() as i32).clamp(x0 + 1, img_w);
+    let y1 = (max_y.ceil() as i32).clamp(y0 + 1, img_h);
+    Some(Rect { x0, y0, x1, y1 })
+}
+
+fn draw_polygon_outline(canvas: &mut RgbImage, polygon: &[Point], color: Rgb<u8>) {
+    let pts: Vec<(i32, i32)> = polygon
+        .iter()
+        .filter(|pt| pt.x.is_finite() && pt.y.is_finite())
+        .map(|pt| (pt.x.round() as i32, pt.y.round() as i32))
+        .collect();
+    if pts.len() < 2 {
+        return;
+    }
+    for pair in pts.windows(2) {
+        draw_thick_line(canvas, pair[0].0, pair[0].1, pair[1].0, pair[1].1, color, 2);
+    }
+    if pts.len() >= 3
+        && let (Some(first), Some(last)) = (pts.first(), pts.last())
+    {
+        draw_thick_line(canvas, last.0, last.1, first.0, first.1, color, 2);
+    }
+}
+
+fn choose_badge_rect(
+    bbox: Rect,
+    bw: i32,
+    bh: i32,
+    img_w: i32,
+    img_h: i32,
+    occupied: &[Rect],
+) -> Rect {
+    let max_x = (img_w - bw - 2).max(2);
+    let max_y = (img_h - bh - 2).max(2);
+    let clamp_rect = |x: i32, y: i32| Rect::from_xywh(x.clamp(2, max_x), y.clamp(2, max_y), bw, bh);
+
+    let mut candidates = Vec::with_capacity(28);
+    let gap = 6;
+    let center_x = (bbox.x0 + bbox.x1 - bw) / 2;
+    let center_y = (bbox.y0 + bbox.y1 - bh) / 2;
+    let step_y = bh + 6;
+    let step_x = (bw / 2).max(16);
+
+    for layer in 0..=2 {
+        let extra = layer * step_y;
+        // Above & below
+        candidates.push(clamp_rect(bbox.x0, bbox.y0 - gap - bh - extra));
+        candidates.push(clamp_rect(center_x, bbox.y0 - gap - bh - extra));
+        candidates.push(clamp_rect(bbox.x1 - bw, bbox.y0 - gap - bh - extra));
+        candidates.push(clamp_rect(bbox.x0, bbox.y1 + gap + extra));
+        candidates.push(clamp_rect(center_x, bbox.y1 + gap + extra));
+        candidates.push(clamp_rect(bbox.x1 - bw, bbox.y1 + gap + extra));
+        // Right & left
+        let extra_x = layer * step_x;
+        candidates.push(clamp_rect(bbox.x1 + gap + extra_x, center_y));
+        candidates.push(clamp_rect(bbox.x1 + gap + extra_x, bbox.y0));
+        candidates.push(clamp_rect(bbox.x0 - gap - bw - extra_x, center_y));
+        candidates.push(clamp_rect(bbox.x0 - gap - bw - extra_x, bbox.y0));
+    }
+    // Horizontal fallback shifts above/below when neighboring regions sit tightly stacked.
+    for shift in [step_x, -step_x] {
+        candidates.push(clamp_rect(bbox.x0 + shift, bbox.y0 - gap - bh));
+        candidates.push(clamp_rect(bbox.x0 + shift, bbox.y1 + gap));
+    }
+
+    let mut best = clamp_rect(bbox.x0, bbox.y0 - gap - bh);
+    let mut best_score = (i64::MAX, i64::MAX);
+    for cand in candidates {
+        let overlap: i64 = occupied.iter().map(|occ| cand.overlap_area(*occ)).sum();
+        let dist = cand.distance_sq_to(bbox);
+        let score = (overlap, dist);
+        if score < best_score {
+            best_score = score;
+            best = cand;
+            if overlap == 0 && dist <= i64::from(gap * gap) {
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn draw_legend(
+    canvas: &mut RgbImage,
+    font: &FontFace,
+    badge_font_size: f32,
+    occupied: &[Rect],
+) -> Option<Rect> {
+    let img_w = i32::try_from(canvas.width()).unwrap_or(i32::MAX);
+    let img_h = i32::try_from(canvas.height()).unwrap_or(i32::MAX);
+    let legend_size = (badge_font_size * 0.82).clamp(13.0, 20.0).round();
+    let scale = PxScale::from(legend_size);
+    let font_ref = font.as_font();
+
+    let entries = [
+        (AUTO_COLOR, "Auto"),
+        (NEEDS_REVIEW_COLOR, "검토필요"),
+        (CONFIRMED_COLOR, "확정"),
+    ];
+    let suffix = "| 자동 판정은 참고용";
+    let swatch = (legend_size * 0.68).round().clamp(10.0, 14.0) as i32;
+    let pad_x = 10;
+    let pad_y = 6;
+    let gap = 10;
+
+    let mut content_w = 0;
+    let mut max_h = swatch;
+    for (_, text) in entries {
+        let (tw, th) = measure_text(font_ref, scale, text);
+        content_w += swatch + 5 + tw + gap;
+        max_h = max_h.max(th);
+    }
+    let (sw, sh) = measure_text(font_ref, scale, suffix);
+    content_w += sw;
+    max_h = max_h.max(sh);
+
+    let box_w = content_w + pad_x * 2;
+    let box_h = max_h + pad_y * 2;
+    if box_w + 16 > img_w || box_h + 16 > img_h {
+        return None;
+    }
+
+    let margin = 10;
+    let corners = [
+        Rect::from_xywh(margin, img_h - margin - box_h, box_w, box_h),
+        Rect::from_xywh(margin, margin, box_w, box_h),
+        Rect::from_xywh(img_w - margin - box_w, img_h - margin - box_h, box_w, box_h),
+        Rect::from_xywh(img_w - margin - box_w, margin, box_w, box_h),
+    ];
+
+    let mut chosen = corners[0];
+    let mut min_overlap = i64::MAX;
+    for corner in corners {
+        let overlap: i64 = occupied.iter().map(|occ| corner.overlap_area(*occ)).sum();
+        if overlap < min_overlap {
+            min_overlap = overlap;
+            chosen = corner;
+            if overlap == 0 {
+                break;
+            }
+        }
+    }
+
+    fill_rect_alpha(canvas, chosen, WHITE, 0.92);
+    stroke_rect(canvas, chosen, LEGEND_BORDER_COLOR);
+
+    let mut cursor_x = chosen.x0 + pad_x;
+    let text_y = chosen.y0 + pad_y;
+    let swatch_y = chosen.y0 + (box_h - swatch) / 2;
+
+    for (color, text) in entries {
+        fill_rect_alpha(
+            canvas,
+            Rect::from_xywh(cursor_x, swatch_y, swatch, swatch),
+            color,
+            1.0,
+        );
+        cursor_x += swatch + 5;
+        draw_text(
+            canvas,
+            font_ref,
+            scale,
+            text,
+            cursor_x,
+            text_y,
+            LEGEND_TEXT_COLOR,
+        );
+        let (tw, _) = measure_text(font_ref, scale, text);
+        cursor_x += tw + gap;
+    }
+    draw_text(
+        canvas,
+        font_ref,
+        scale,
+        suffix,
+        cursor_x,
+        text_y,
+        LEGEND_TEXT_COLOR,
+    );
+
+    Some(chosen)
+}
+
+fn measure_text(font: &ab_glyph::FontVec, scale: PxScale, text: &str) -> (i32, i32) {
+    let scaled = font.as_scaled(scale);
+    let mut width = 0.0_f32;
+    let mut prev = None;
+    for ch in text.chars() {
+        let id = scaled.glyph_id(ch);
+        if let Some(prev_id) = prev {
+            width += scaled.kern(prev_id, id);
+        }
+        width += scaled.h_advance(id);
+        prev = Some(id);
+    }
+    let height = scaled.height().ceil().max(1.0);
+    (width.ceil().max(1.0) as i32, height as i32)
+}
+
+fn draw_text(
+    canvas: &mut RgbImage,
+    font: &ab_glyph::FontVec,
+    scale: PxScale,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: Rgb<u8>,
+) {
+    let scaled = font.as_scaled(scale);
+    let mut cursor_x = x as f32;
+    let baseline_y = y as f32 + scaled.ascent();
+    let mut prev = None;
+
+    for ch in text.chars() {
+        let id = scaled.glyph_id(ch);
+        if let Some(prev_id) = prev {
+            cursor_x += scaled.kern(prev_id, id);
+        }
+        let glyph = id.with_scale_and_position(scale, point(cursor_x, baseline_y));
+        if let Some(outlined) = scaled.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let bx = bounds.min.x.floor() as i32;
+            let by = bounds.min.y.floor() as i32;
+            outlined.draw(|dx, dy, coverage| {
+                if coverage > 0.0 {
+                    blend_pixel(
+                        canvas,
+                        bx + dx as i32,
+                        by + dy as i32,
+                        color,
+                        coverage.clamp(0.0, 1.0),
+                    );
+                }
+            });
+        }
+        cursor_x += scaled.h_advance(id);
+        prev = Some(id);
+    }
+}
+
+fn fill_rect_alpha(canvas: &mut RgbImage, rect: Rect, color: Rgb<u8>, alpha: f32) {
+    let w = i32::try_from(canvas.width()).unwrap_or(i32::MAX);
+    let h = i32::try_from(canvas.height()).unwrap_or(i32::MAX);
+    let x0 = rect.x0.clamp(0, w);
+    let x1 = rect.x1.clamp(0, w);
+    let y0 = rect.y0.clamp(0, h);
+    let y1 = rect.y1.clamp(0, h);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            blend_pixel(canvas, x, y, color, alpha);
+        }
+    }
+}
+
+fn stroke_rect(canvas: &mut RgbImage, rect: Rect, color: Rgb<u8>) {
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return;
+    }
+    let x1 = rect.x1 - 1;
+    let y1 = rect.y1 - 1;
+    draw_thick_line(canvas, rect.x0, rect.y0, x1, rect.y0, color, 1);
+    draw_thick_line(canvas, x1, rect.y0, x1, y1, color, 1);
+    draw_thick_line(canvas, x1, y1, rect.x0, y1, color, 1);
+    draw_thick_line(canvas, rect.x0, y1, rect.x0, rect.y0, color, 1);
+}
+
+fn draw_thick_line(
+    canvas: &mut RgbImage,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    color: Rgb<u8>,
+    thickness: i32,
+) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let span = (thickness - 1).max(0);
+
+    loop {
+        for oy in 0..=span {
+            for ox in 0..=span {
+                blend_pixel(canvas, x0 + ox, y0 + oy, color, 1.0);
+            }
+        }
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+fn blend_pixel(canvas: &mut RgbImage, x: i32, y: i32, color: Rgb<u8>, alpha: f32) {
+    if x < 0 || y < 0 {
+        return;
+    }
+    let (Ok(ux), Ok(uy)) = (u32::try_from(x), u32::try_from(y)) else {
+        return;
+    };
+    if ux >= canvas.width() || uy >= canvas.height() {
+        return;
+    }
+    if alpha >= 0.999 {
+        canvas.put_pixel(ux, uy, color);
+        return;
+    }
+    let inv = 1.0 - alpha;
+    let dst = canvas.get_pixel(ux, uy).0;
+    let blended = [
+        (f32::from(dst[0]) * inv + f32::from(color.0[0]) * alpha)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(dst[1]) * inv + f32::from(color.0[1]) * alpha)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(dst[2]) * inv + f32::from(color.0[2]) * alpha)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ];
+    canvas.put_pixel(ux, uy, Rgb(blended));
+}

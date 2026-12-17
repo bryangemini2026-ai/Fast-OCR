@@ -1,0 +1,23 @@
+[package]
+name = "fastocr-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fastocr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+fastocr-ocr.workspace = true
+fastocr-parse.workspace = true
+fastocr-preprocess.workspace = true
+fastocr-render.workspace = true
+fastocr-rules.workspace = true
+image = { workspace = true, features = ["png"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+tiff.workspace = true
