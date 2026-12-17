@@ -1,0 +1,648 @@
+//! Headless inspection session state shared between the GUI and CI tests.
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use fastocr_ocr::OcrEngine;
+use fastocr_parse::{ParsedDimension, parse_dimension};
+use fastocr_preprocess::pages;
+use fastocr_render::{
+    AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus, PageAnnotation, Point,
+    RenderOptions, render_page_overlay, write_csv_file,
+};
+use fastocr_rules::RuleEngine;
+use image::{ImageFormat, RgbImage};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusFilter {
+    All,
+    NeedsReview,
+    Auto,
+    Confirmed,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedPage {
+    pub page: usize,
+    pub raw_image: RgbImage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionCounts {
+    pub total: usize,
+    pub auto: usize,
+    pub needs_review: usize,
+    pub confirmed: usize,
+    pub manual_overrides: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReevalSummary {
+    pub updated_items: usize,
+    pub preserved_items: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportSummary {
+    pub output_dir: PathBuf,
+    pub pages: usize,
+    pub total_items: usize,
+    pub confirmed_items: usize,
+}
+
+pub struct ReviewSession {
+    pub document: DocumentAnnotation,
+    pub raw_pages: Vec<LoadedPage>,
+    pub has_clean_base_images: bool,
+    pub rules_path: PathBuf,
+    pub available_gauges: Vec<String>,
+    pub current_page_idx: usize,
+    pub selected_item_id: Option<usize>,
+    pub filter: StatusFilter,
+    pub dirty: bool,
+}
+
+impl ReviewSession {
+    /// Decode a multipage TIFF, run OCR + parsing + YAML rules, and open an editable session.
+    pub fn from_tiff(
+        tiff_path: &Path,
+        rules_path: PathBuf,
+        rules: &RuleEngine,
+        engine: &dyn OcrEngine,
+    ) -> Result<Self> {
+        let file = File::open(tiff_path)
+            .with_context(|| format!("TIFF 파일을 열 수 없습니다: {}", tiff_path.display()))?;
+
+        let mut raw_pages = Vec::new();
+        let mut page_annotations = Vec::new();
+
+        for page_result in pages(file)? {
+            let page = page_result?;
+            let regions = engine
+                .recognize(&page.image)
+                .with_context(|| format!("TIFF {}페이지 OCR 실패", page.number))?;
+
+            let parsed_dims: Vec<ParsedDimension<'_>> = regions
+                .iter()
+                .map(|r| {
+                    parse_dimension(
+                        r.text.as_deref(),
+                        r.detection_confidence,
+                        r.recognition_confidence,
+                    )
+                })
+                .collect();
+            let decisions = rules.evaluate_page(&parsed_dims);
+
+            let items = regions
+                .iter()
+                .zip(parsed_dims.iter())
+                .zip(decisions.iter())
+                .enumerate()
+                .map(|(idx, ((region, parsed), decision))| {
+                    let polygon = region
+                        .polygon
+                        .iter()
+                        .map(|pt| Point { x: pt.x, y: pt.y })
+                        .collect();
+                    AnnotationItem::from_evaluated(
+                        idx + 1,
+                        page.number,
+                        polygon,
+                        region.text.clone(),
+                        region.detection_confidence,
+                        region.recognition_confidence,
+                        parsed,
+                        decision,
+                    )
+                })
+                .collect();
+
+            page_annotations.push(PageAnnotation {
+                page: page.number,
+                width_px: page.image.width(),
+                height_px: page.image.height(),
+                dpi: page.dpi,
+                image_file: None,
+                items,
+            });
+            raw_pages.push(LoadedPage {
+                page: page.number,
+                raw_image: page.image,
+            });
+        }
+
+        let document = DocumentAnnotation::new(
+            tiff_path.to_string_lossy().into_owned(),
+            rules_path.to_string_lossy().into_owned(),
+            page_annotations,
+        );
+        let initial_selected = first_selectable_id(&document, 0);
+
+        Ok(Self {
+            document,
+            raw_pages,
+            has_clean_base_images: true,
+            rules_path,
+            available_gauges: rules.configured_gauges(),
+            current_page_idx: 0,
+            selected_item_id: initial_selected,
+            filter: StatusFilter::All,
+            dirty: false,
+        })
+    }
+
+    /// Load an existing `results.json` session, preferring clean pages from `source_file` TIFF when available.
+    pub fn from_results_json(
+        json_path: &Path,
+        rules_path: PathBuf,
+        rules: &RuleEngine,
+    ) -> Result<Self> {
+        let document = DocumentAnnotation::from_json_file(json_path)
+            .with_context(|| format!("JSON 결과를 읽을 수 없습니다: {}", json_path.display()))?;
+        let base_dir = json_path.parent().unwrap_or_else(|| Path::new("."));
+
+        let (raw_pages, has_clean_base_images) =
+            load_pages_for_document(&document, base_dir, document.pages.len())?;
+        let initial_selected = first_selectable_id(&document, 0);
+
+        Ok(Self {
+            document,
+            raw_pages,
+            has_clean_base_images,
+            rules_path,
+            available_gauges: rules.configured_gauges(),
+            current_page_idx: 0,
+            selected_item_id: initial_selected,
+            filter: StatusFilter::All,
+            dirty: false,
+        })
+    }
+
+    /// Re-apply YAML rules across all pages while preserving Confirmed and manual-override items.
+    pub fn reload_rules(&mut self, rules_path: PathBuf, rules: &RuleEngine) -> ReevalSummary {
+        self.rules_path = rules_path.clone();
+        self.document.rules_file = rules_path.to_string_lossy().into_owned();
+        self.available_gauges = rules.configured_gauges();
+
+        let mut summary = ReevalSummary::default();
+
+        for page in &mut self.document.pages {
+            let parsed_dims: Vec<ParsedDimension<'_>> = page
+                .items
+                .iter()
+                .map(|item| {
+                    parse_dimension(
+                        item.raw_text.as_deref(),
+                        item.detection_confidence,
+                        item.recognition_confidence,
+                    )
+                })
+                .collect();
+            let decisions = rules.evaluate_page(&parsed_dims);
+
+            for (item, decision) in page.items.iter_mut().zip(decisions.iter()) {
+                let preserve = item.status == InspectionStatus::Confirmed || item.manual_override;
+                let auto_changed = item.auto_gauge != decision.gauge
+                    || item.matched_by != decision.matched_by
+                    || item.applied_tolerance_plus_minus != decision.applied_tolerance_plus_minus;
+
+                item.auto_gauge = decision.gauge.clone();
+                item.matched_by = decision.matched_by;
+                item.applied_tolerance_plus_minus = decision.applied_tolerance_plus_minus;
+
+                if preserve {
+                    summary.preserved_items += 1;
+                    if auto_changed {
+                        self.dirty = true;
+                    }
+                } else {
+                    let next_status = InspectionStatus::from(decision.status);
+                    if auto_changed
+                        || item.gauge != decision.gauge
+                        || item.status != next_status
+                        || item.review_reasons != decision.review_reasons
+                    {
+                        self.dirty = true;
+                    }
+                    item.gauge = decision.gauge.clone();
+                    item.status = next_status;
+                    item.review_reasons = decision.review_reasons.clone();
+                    summary.updated_items += 1;
+                }
+            }
+        }
+
+        summary
+    }
+
+    pub fn set_item_gauge(
+        &mut self,
+        page_idx: usize,
+        item_id: usize,
+        new_gauge: Option<String>,
+    ) -> bool {
+        let Some(item) = self.find_item_mut(page_idx, item_id) else {
+            return false;
+        };
+        let normalized = new_gauge
+            .map(|g| g.trim().to_owned())
+            .filter(|g| !g.is_empty());
+        if item.gauge == normalized {
+            return false;
+        }
+        item.gauge = normalized;
+        item.manual_override = item.gauge != item.auto_gauge;
+        self.dirty = true;
+        true
+    }
+
+    pub fn set_item_status(
+        &mut self,
+        page_idx: usize,
+        item_id: usize,
+        status: InspectionStatus,
+    ) -> bool {
+        let Some(item) = self.find_item_mut(page_idx, item_id) else {
+            return false;
+        };
+        if item.status == status {
+            return false;
+        }
+        item.status = status;
+        self.dirty = true;
+        true
+    }
+
+    pub fn set_item_note(&mut self, page_idx: usize, item_id: usize, note: Option<String>) -> bool {
+        let Some(item) = self.find_item_mut(page_idx, item_id) else {
+            return false;
+        };
+        let normalized = note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        if item.inspector_note == normalized {
+            return false;
+        }
+        item.inspector_note = normalized;
+        self.dirty = true;
+        true
+    }
+
+    pub fn reset_item_to_auto(&mut self, page_idx: usize, item_id: usize) -> bool {
+        let Some(item) = self.find_item_mut(page_idx, item_id) else {
+            return false;
+        };
+        let auto_status = if item.review_reasons.is_empty() {
+            InspectionStatus::Auto
+        } else {
+            InspectionStatus::NeedsReview
+        };
+        let changed =
+            item.gauge != item.auto_gauge || item.manual_override || item.status != auto_status;
+        item.gauge = item.auto_gauge.clone();
+        item.manual_override = false;
+        item.status = auto_status;
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// Promote `Auto` items on the current page to `Confirmed`. `NeedsReview` is never auto-confirmed.
+    pub fn confirm_current_page_auto(&mut self) -> usize {
+        let Some(page) = self.document.pages.get_mut(self.current_page_idx) else {
+            return 0;
+        };
+        let count = confirm_auto_in_page(page);
+        if count > 0 {
+            self.dirty = true;
+        }
+        count
+    }
+
+    /// Promote `Auto` items on all pages to `Confirmed`. `NeedsReview` is never auto-confirmed.
+    pub fn confirm_all_auto(&mut self) -> usize {
+        let mut count = 0;
+        for page in &mut self.document.pages {
+            count += confirm_auto_in_page(page);
+        }
+        if count > 0 {
+            self.dirty = true;
+        }
+        count
+    }
+
+    pub fn current_page(&self) -> Option<&PageAnnotation> {
+        self.document.pages.get(self.current_page_idx)
+    }
+
+    pub fn current_raw_page(&self) -> Option<&LoadedPage> {
+        self.raw_pages.get(self.current_page_idx)
+    }
+
+    pub fn select_page(&mut self, page_idx: usize) {
+        if page_idx < self.document.pages.len() {
+            self.current_page_idx = page_idx;
+            self.selected_item_id = first_selectable_id(&self.document, page_idx);
+        }
+    }
+
+    pub fn selected_item(&self) -> Option<&AnnotationItem> {
+        let id = self.selected_item_id?;
+        self.current_page()?.items.iter().find(|item| item.id == id)
+    }
+
+    pub fn visible_items(&self, page_idx: usize) -> Vec<&AnnotationItem> {
+        let Some(page) = self.document.pages.get(page_idx) else {
+            return Vec::new();
+        };
+        page.items
+            .iter()
+            .filter(|item| match self.filter {
+                StatusFilter::All => true,
+                StatusFilter::NeedsReview => item.status == InspectionStatus::NeedsReview,
+                StatusFilter::Auto => item.status == InspectionStatus::Auto,
+                StatusFilter::Confirmed => item.status == InspectionStatus::Confirmed,
+            })
+            .collect()
+    }
+
+    pub fn summary_counts(&self) -> SessionCounts {
+        let mut counts = SessionCounts::default();
+        for page in &self.document.pages {
+            for item in &page.items {
+                counts.total += 1;
+                match item.status {
+                    InspectionStatus::Auto => counts.auto += 1,
+                    InspectionStatus::NeedsReview => counts.needs_review += 1,
+                    InspectionStatus::Confirmed => counts.confirmed += 1,
+                }
+                if item.manual_override {
+                    counts.manual_overrides += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    /// Hit-test image-space coordinates `(img_x, img_y)` against bounding boxes with 6px margin.
+    pub fn hit_test_item(&self, page_idx: usize, img_x: f32, img_y: f32) -> Option<usize> {
+        if !img_x.is_finite() || !img_y.is_finite() {
+            return None;
+        }
+        let page = self.document.pages.get(page_idx)?;
+        let margin = 6.0_f32;
+        let mut best: Option<(f32, usize)> = None;
+
+        for item in &page.items {
+            let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon) else {
+                continue;
+            };
+            if img_x >= min_x - margin
+                && img_x <= max_x + margin
+                && img_y >= min_y - margin
+                && img_y <= max_y + margin
+            {
+                let area = (max_x - min_x).max(1.0) * (max_y - min_y).max(1.0);
+                if best.is_none_or(|(best_area, _)| area < best_area) {
+                    best = Some((area, item.id));
+                }
+            }
+        }
+
+        best.map(|(_, id)| id)
+    }
+
+    /// Export updated overlay PNGs, UTF-8 BOM CSV, and JSON sidecar into `out_dir`.
+    pub fn export_to_dir(
+        &mut self,
+        out_dir: &Path,
+        font: &FontFace,
+        force: bool,
+    ) -> Result<ExportSummary> {
+        ensure_writable_dir(out_dir, force)?;
+        if self.document.pages.len() != self.raw_pages.len() {
+            bail!(
+                "페이지 수({})와 이미지 수({})가 일치하지 않습니다.",
+                self.document.pages.len(),
+                self.raw_pages.len()
+            );
+        }
+
+        let mut guard = CleanupGuard::new();
+        guard.ensure_dir(out_dir)?;
+
+        let render_options = RenderOptions::default();
+        let mut total_items = 0usize;
+        let mut confirmed_items = 0usize;
+        let mut exported_doc = self.document.clone();
+
+        for (page_ann, raw) in exported_doc.pages.iter_mut().zip(self.raw_pages.iter()) {
+            for item in &page_ann.items {
+                total_items += 1;
+                if item.status == InspectionStatus::Confirmed {
+                    confirmed_items += 1;
+                }
+            }
+            let image_name = format!("page-{:04}.png", page_ann.page);
+            let image_path = out_dir.join(&image_name);
+            let overlay =
+                render_page_overlay(&raw.raw_image, &page_ann.items, font, &render_options);
+            overlay
+                .save_with_format(&image_path, ImageFormat::Png)
+                .with_context(|| format!("PNG 저장 실패: {}", image_path.display()))?;
+            guard.record_file(image_path);
+            page_ann.image_file = Some(image_name);
+        }
+
+        let csv_path = out_dir.join("results.csv");
+        write_csv_file(&csv_path, &exported_doc)
+            .with_context(|| format!("CSV 저장 실패: {}", csv_path.display()))?;
+        guard.record_file(csv_path);
+
+        let json_path = out_dir.join("results.json");
+        exported_doc
+            .write_json_file(&json_path)
+            .with_context(|| format!("JSON 저장 실패: {}", json_path.display()))?;
+        guard.record_file(json_path);
+
+        guard.commit();
+        self.document = exported_doc;
+        self.dirty = false;
+
+        Ok(ExportSummary {
+            output_dir: out_dir.to_path_buf(),
+            pages: self.document.pages.len(),
+            total_items,
+            confirmed_items,
+        })
+    }
+
+    fn find_item_mut(&mut self, page_idx: usize, item_id: usize) -> Option<&mut AnnotationItem> {
+        self.document
+            .pages
+            .get_mut(page_idx)?
+            .items
+            .iter_mut()
+            .find(|item| item.id == item_id)
+    }
+}
+
+pub fn finite_bbox(polygon: &[Point]) -> Option<(f32, f32, f32, f32)> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut any = false;
+    for pt in polygon {
+        if pt.x.is_finite() && pt.y.is_finite() {
+            any = true;
+            min_x = min_x.min(pt.x);
+            min_y = min_y.min(pt.y);
+            max_x = max_x.max(pt.x);
+            max_y = max_y.max(pt.y);
+        }
+    }
+    any.then_some((min_x, min_y, max_x, max_y))
+}
+
+fn first_selectable_id(doc: &DocumentAnnotation, page_idx: usize) -> Option<usize> {
+    doc.pages
+        .get(page_idx)
+        .and_then(|page| page.items.first())
+        .map(|item| item.id)
+}
+
+fn confirm_auto_in_page(page: &mut PageAnnotation) -> usize {
+    let mut count = 0;
+    for item in &mut page.items {
+        if item.status == InspectionStatus::Auto {
+            item.status = InspectionStatus::Confirmed;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn load_pages_for_document(
+    document: &DocumentAnnotation,
+    base_dir: &Path,
+    expected_pages: usize,
+) -> Result<(Vec<LoadedPage>, bool)> {
+    let candidate_tiff = {
+        let direct = PathBuf::from(&document.source_file);
+        if direct.is_file() {
+            Some(direct)
+        } else {
+            let joined = base_dir.join(&document.source_file);
+            joined.is_file().then_some(joined)
+        }
+    };
+
+    if let Some(tiff_path) = candidate_tiff
+        && let Ok(file) = File::open(&tiff_path)
+        && let Ok(page_iter) = pages(file)
+    {
+        let mut loaded = Vec::with_capacity(expected_pages);
+        let mut ok = true;
+        for page_res in page_iter {
+            match page_res {
+                Ok(page) => loaded.push(LoadedPage {
+                    page: page.number,
+                    raw_image: page.image,
+                }),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && loaded.len() == expected_pages {
+            return Ok((loaded, true));
+        }
+    }
+
+    let mut loaded = Vec::with_capacity(expected_pages);
+    for page in &document.pages {
+        let fallback_name = format!("page-{:04}.png", page.page);
+        let rel = page.image_file.as_deref().unwrap_or(&fallback_name);
+        let img_path = base_dir.join(rel);
+        let dyn_img = image::open(&img_path).with_context(|| {
+            format!(
+                "원본 TIFF({}) 및 페이지 이미지({})를 모두 열 수 없습니다",
+                document.source_file,
+                img_path.display()
+            )
+        })?;
+        loaded.push(LoadedPage {
+            page: page.page,
+            raw_image: dyn_img.into_rgb8(),
+        });
+    }
+
+    Ok((loaded, false))
+}
+
+fn ensure_writable_dir(dir: &Path, force: bool) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        bail!("출력 경로가 디렉터리가 아닙니다: {}", dir.display());
+    }
+    if !force && fs::read_dir(dir)?.next().is_some() {
+        bail!(
+            "출력 디렉터리가 비어 있지 않습니다: {} ('덮어쓰기 허용'을 체크하세요)",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+struct CleanupGuard {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl CleanupGuard {
+    fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            dirs: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn ensure_dir(&mut self, dir: &Path) -> Result<()> {
+        if !dir.exists() {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("출력 디렉터리 생성 실패: {}", dir.display()))?;
+            self.dirs.push(dir.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn record_file(&mut self, path: PathBuf) {
+        self.files.push(path);
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for file in self.files.iter().rev() {
+            let _ = fs::remove_file(file);
+        }
+        for dir in self.dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}

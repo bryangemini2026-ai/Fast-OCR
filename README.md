@@ -1,5 +1,10 @@
 # Fast-OCR
 
+## M6 · 확인/수정 데스크톱 GUI (`fastocr-gui`)
+
+[fastocr-gui](crates/fastocr-gui)는 `.tif/.tiff` 도면(백그라운드 오프라인 OCR) 또는 CLI가 생성한 `results.json`을 열어 줌/팬, 치수 클릭 선택, YAML 기반 계측기 수정, 검사 상태(`Auto`/`NeedsReview`/`Confirmed`)·메모 편집, YAML 규칙 재적용, 수정된 오버레이 PNG/CSV/JSON 내보내기를 수행한다.
+[M6 실행 방법과 검증 결과](docs/m6-report.md)
+
 ## M5 · 오버레이 PNG, CSV 및 통합 CLI
 
 [fastocr-render](crates/fastocr-render)는 시스템 `malgun.ttf`를 런타임에 읽어 도면 위에 계측기 배지와 상태 색상을 겹쳐 그린 PNG와 UTF-8 BOM CSV(`페이지,좌표,원문,유형,공칭값,공차,계측기,신뢰도,검토상태`), GUI 연계용 `results.json`을 생성한다.

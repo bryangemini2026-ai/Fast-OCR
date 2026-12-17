@@ -44,4 +44,10 @@
 
 2026-12-18 · M5 구현 및 로컬 검증 완료. 전체 워크스페이스 테스트 107개 통과. `bench-5page.tif` 5페이지(`page-0001.png`~`page-0005.png`, `results.csv` 106행, `results.json`)와 `m1-plate-pair.tif` 2페이지(14행) 종단간 생성 및 `malgun.ttf` 한글 배지 렌더링을 확인했다. 사내 정식 기준서·실도면 검증은 M4와 동일하게 별도다.
 ## M6 fastocr-gui (확인/수정)
+- [x] GUI 비의존 헤드리스 세션(`ReviewSession`) 및 CLI 옵션(`--open`, `--rules`, `--assets`, `--font`) 구현
+- [x] `eframe`/`egui`(glow) 데스크톱 UI 구현 (줌/팬, 도면 클릭 선택, 필터, YAML 기반 계측기 드롭다운·직접 입력·메모, `Auto` 일괄 확정, `Confirmed`·수동 수정 보존형 YAML 재적용, PNG/CSV/JSON 재내보내기)
+- [x] 런타임 `malgun.ttf` UI/렌더링 로딩 및 네트워크/웹브라우저/wgpu 크레이트 미포함 검증
+- [x] 헤드리스 세션 통합 테스트 통과 및 [M6 작업 보고서](docs/m6-report.md) 기록
+
+2026-12-18 · M6 구현 및 로컬 검증 완료. 헤드리스 GUI 세션 테스트(인자 파싱, 히트테스트, 필터, 수동 계측기/메모 편집, `NeedsReview` 비확정 보장, YAML 재적용 보존, PNG/CSV/JSON 왕복 재내보내기) 및 전체 워크스페이스 109개 테스트 통과, `fastocr-gui.exe --help` 및 의존성 보안 감사 확인.
 ## M7 dist 릴리스 + 오프라인 업데이트 번들 + CHANGELOG
