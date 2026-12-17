@@ -1375,6 +1375,7 @@ dependencies = [
  "fastocr-preprocess",
  "fastocr-render",
  "fastocr-rules",
+ "fastocr-update",
  "image",
  "serde_json",
  "tiff",
@@ -1455,6 +1456,14 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fastocr-update"
+version = "0.1.0"
+dependencies = [
+ "sha2",
  "thiserror 2.0.21",
 ]
 

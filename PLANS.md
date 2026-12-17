@@ -51,3 +51,10 @@
 
 2026-12-18 · M6 구현 및 로컬 검증 완료. 헤드리스 GUI 세션 테스트(인자 파싱, 히트테스트, 필터, 수동 계측기/메모 편집, `NeedsReview` 비확정 보장, YAML 재적용 보존, PNG/CSV/JSON 왕복 재내보내기) 및 전체 워크스페이스 109개 테스트 통과, `fastocr-gui.exe --help` 및 의존성 보안 감사 확인.
 ## M7 dist 릴리스 + 오프라인 업데이트 번들 + CHANGELOG
+- [x] `fastocr-update` 및 `fastocr update --bundle` 구현 (`SHA256SUMS.txt` 전수 검증, 기존 `config/gauge_rules.yaml` 보존(`.new`), 트랜잭션 롤백, `online-update` 피처 격리)
+- [x] [배포 패키징 스크립트](scripts/build-dist.ps1) 및 [Windows 릴리스 워크플로](.github/workflows/release.yml)(`v*.*.*` 태그 자동 Release·SHA256 생성) 구성
+- [x] [CHANGELOG](CHANGELOG.md), [서드파티 라이선스](THIRD_PARTY_LICENSES.md)(275개 크레이트 + 모델/런타임/폰트), [M7 작업 보고서](docs/m7-report.md) 작성
+- [x] `--release` 번들 실빌드·패키징된 `fastocr.exe` 5페이지 벤치마크(106건: `Auto` 78 / `NeedsReview` 28)·변조/미등록 파일 차단·사내 YAML 보존 검증
+
+2026-12-18 · M7 구현 및 로컬 검증 완료. 전체 워크스페이스 113개 테스트(`online-update` 피처 포함 추가 1개)와 기본 빌드 무네트워크/무자동다운로드 감사를 통과했고, 패키징된 Windows x64 릴리스 번들 종단간 동작을 확인했다.
+

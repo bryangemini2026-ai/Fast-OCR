@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use fastocr_cli::{
-    Command, advisory_notice, format_summary_line, parse_args, run_pipeline, usage_text,
+    Command, advisory_notice, format_summary_line, parse_args, run_pipeline, run_update, usage_text,
 };
 use fastocr_ocr::OarEngine;
 use fastocr_render::FontFace;
@@ -23,6 +23,16 @@ fn run() -> Result<()> {
     let args = match parse_args(std::env::args_os())? {
         Command::Help => {
             println!("{}", usage_text());
+            return Ok(());
+        }
+        Command::Update(update_args) => {
+            println!("{}", run_update(&update_args)?);
+            return Ok(());
+        }
+        #[cfg(feature = "online-update")]
+        Command::OnlineUpdate(url) => {
+            let req = fastocr_update::online::validate_https_url(&url)?;
+            fastocr_update::online::check_online_update(&req)?;
             return Ok(());
         }
         Command::Run(args) => args,
