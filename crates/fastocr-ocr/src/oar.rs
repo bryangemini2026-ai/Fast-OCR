@@ -1,51 +1,112 @@
 //! All oar-ocr and ONNX Runtime types stay behind this adapter.
 use std::{
+    collections::VecDeque,
     env, fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
-use image::RgbImage;
+use image::{Rgb, RgbImage, imageops};
 use oar_ocr::{
-    core::inference::set_ort_environment,
-    prelude::{OAROCR, OAROCRBuilder, TextRegion},
+    core::{ModelSource, inference::set_ort_environment},
+    models::detection::db::DetectionTiling,
+    predictors::{
+        Detection, TextDetectionConfig, TextDetectionPredictor, TextLineOrientationPredictor,
+        TextRecognitionPredictor,
+    },
+    processors::{BoundingBox, LimitType, Point as OarPoint},
+    utils::{BBoxCrop, get_rotate_crop_image},
 };
 use sha2::{Digest, Sha256};
 
 use crate::{OcrEngine, OcrError, Point, Region};
 
+const DET_MODEL: &str = "pp-ocrv6_small_det.onnx";
+const REC_MODEL: &str = "pp-ocrv6_small_rec.onnx";
+const REC_DICT: &str = "ppocrv6_dict.txt";
+const KO_REC_MODEL: &str = "korean_pp-ocrv5_mobile_rec.onnx";
+const KO_REC_DICT: &str = "ppocrv5_korean_dict.txt";
+const ORI_MODEL: &str = "pp-lcnet_x1_0_textline_ori.onnx";
 const DLL: &str = "onnxruntime-win-x64-1.31.0/lib/onnxruntime.dll";
 const DIGESTS: &str = include_str!("../assets.sha256");
 
-/// CPU sessions for the local PP-OCRv5 mobile detector and recognizer.
+const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+const REC_BATCH_LIMIT: usize = 4;
+const CROP_BORDER_PX: u32 = 4;
+const MIN_UPRIGHT_CONFIDENCE: f32 = 0.88;
+const MIN_PRIMARY_CONFIDENCE: f32 = 0.90;
+const ORIENTATION_PENALTY_WEIGHT: f32 = 0.25;
+
+/// CPU sessions for PP-OCRv6 detection/recognition, line orientation, and Korean fallback.
 pub struct OarEngine {
-    model: OAROCR,
+    detector: TextDetectionPredictor,
+    recognizer: TextRecognitionPredictor,
+    korean_recognizer: TextRecognitionPredictor,
+    line_ori: TextLineOrientationPredictor,
 }
 
 impl OarEngine {
-    /// Verify the four local assets before loading native code. No fallback or download.
+    /// Verify all pinned local assets before loading native code. No fallback or download.
     pub fn load(root: impl AsRef<Path>) -> Result<Self, OcrError> {
         if env::var("ORT_DISABLE_TELEMETRY").as_deref() != Ok("1") {
             return Err(OcrError::Telemetry);
         }
         let root = root.as_ref();
         let asset = |name| verified_bytes(&root.join(name), name);
-        let detector = asset("det.onnx")?;
-        let recognizer = asset("rec.onnx")?;
-        let dictionary = String::from_utf8(asset("ppocrv5_dict.txt")?).map_err(init_error)?;
+        let det_bytes = asset(DET_MODEL)?;
+        let rec_bytes = asset(REC_MODEL)?;
+        let dict_lines = parse_dict_lines(asset(REC_DICT)?)?;
+        let ko_rec_bytes = asset(KO_REC_MODEL)?;
+        let ko_dict_lines = parse_dict_lines(asset(KO_REC_DICT)?)?;
+        let ori_bytes = asset(ORI_MODEL)?;
         let dll = root
             .join(DLL)
             .canonicalize()
             .map_err(|source| OcrError::Asset { file: DLL, source })?;
         verified_bytes(&dll, DLL)?;
         install_runtime(dll)?;
-        let model = OAROCRBuilder::new(detector, recognizer, "")
-            .character_dict_content(dictionary)
-            .build()
+
+        let det_config = TextDetectionConfig::default()
+            .with_score_threshold(0.3)
+            .with_box_threshold(0.55)
+            .with_unclip_ratio(1.5)
+            .with_max_candidates(3000)
+            .with_limit_side_len(64)
+            .with_limit_type(LimitType::Min)
+            .with_max_side_len(4000);
+        let detector = TextDetectionPredictor::builder()
+            .with_config(det_config)
+            .tiling(DetectionTiling::default())
+            .build(ModelSource::from(det_bytes))
             .map_err(init_error)?;
-        Ok(Self { model })
+
+        let recognizer = TextRecognitionPredictor::builder()
+            .character_dict(dict_lines)
+            .build(ModelSource::from(rec_bytes))
+            .map_err(init_error)?;
+
+        let korean_recognizer = TextRecognitionPredictor::builder()
+            .character_dict(ko_dict_lines)
+            .build(ModelSource::from(ko_rec_bytes))
+            .map_err(init_error)?;
+
+        let line_ori = TextLineOrientationPredictor::builder()
+            .build(ModelSource::from(ori_bytes))
+            .map_err(init_error)?;
+
+        Ok(Self {
+            detector,
+            recognizer,
+            korean_recognizer,
+            line_ori,
+        })
     }
+}
+
+fn parse_dict_lines(bytes: Vec<u8>) -> Result<Vec<String>, OcrError> {
+    let text = String::from_utf8(bytes).map_err(init_error)?;
+    Ok(text.lines().map(str::to_owned).collect())
 }
 
 fn init_error(error: impl std::fmt::Display) -> OcrError {
@@ -59,9 +120,9 @@ fn verified_bytes(path: &Path, file: &'static str) -> Result<Vec<u8>, OcrError> 
         .find_map(|(sha, name)| (name == file).then_some(sha))
         .ok_or(OcrError::Integrity(file))?;
     let mut bytes = Vec::new();
-    // Every pinned asset is smaller than 32 MiB. Bound reads even on a corrupt file.
+    // Bound reads even on an oversized or corrupt file.
     fs::File::open(path)
-        .and_then(|f| f.take(32 * 1024 * 1024).read_to_end(&mut bytes))
+        .and_then(|f| f.take(MAX_ASSET_BYTES).read_to_end(&mut bytes))
         .map_err(|source| OcrError::Asset { file, source })?;
     if format!("{:x}", Sha256::digest(&bytes)) != expected {
         return Err(OcrError::Integrity(file));
@@ -89,81 +150,970 @@ fn install_runtime(dll: PathBuf) -> Result<(), OcrError> {
     Ok(())
 }
 
-impl OcrEngine for OarEngine {
-    fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
-        let pages = self
-            .model
-            .predict_with_rows(std::slice::from_ref(image))
-            .map_err(|error| OcrError::Prediction(error.to_string()))?;
-        let [result] = pages.as_slice() else {
-            return Err(OcrError::Prediction("expected one OCR page".into()));
-        };
-        let regions = &result.page.text_regions;
-        if regions.len() != result.detection_scores.len() {
-            return Err(OcrError::Prediction("unaligned detection scores".into()));
-        }
-        Ok(regions
-            .iter()
-            .zip(&result.detection_scores)
-            .map(|(region, score)| convert(region, *score))
-            .collect())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrientationKind {
+    Wide,
+    Tall,
+    Square,
+}
+
+fn classify_box_aspect(points: &[OarPoint], raw_crop_dims: (u32, u32)) -> OrientationKind {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in points {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    let w = (max_x - min_x).max(1.0);
+    let h = (max_y - min_y).max(1.0);
+    let (cw, ch) = raw_crop_dims;
+    if h >= 1.5 * w || (h > 1.2 * w && cw > ch) {
+        OrientationKind::Tall
+    } else if h >= 0.75 * w {
+        OrientationKind::Square
+    } else {
+        OrientationKind::Wide
     }
 }
 
-fn convert(region: &TextRegion, detection_confidence: Option<f32>) -> Region {
-    Region {
-        text: region.text.as_deref().map(str::to_owned),
-        polygon: region
-            .bounding_box
-            .points
+fn pad_border(crop: &RgbImage, border: u32) -> RgbImage {
+    let (w, h) = crop.dimensions();
+    if border == 0 || w == 0 || h == 0 {
+        return crop.clone();
+    }
+    let corners = [
+        crop.get_pixel(0, 0).0,
+        crop.get_pixel(w - 1, 0).0,
+        crop.get_pixel(0, h - 1).0,
+        crop.get_pixel(w - 1, h - 1).0,
+    ];
+    let bg = Rgb([0, 1, 2].map(|c| {
+        let sum: u16 = corners.iter().map(|px| u16::from(px[c])).sum();
+        (sum / 4) as u8
+    }));
+    let mut padded = RgbImage::from_pixel(w + 2 * border, h + 2 * border, bg);
+    imageops::overlay(&mut padded, crop, i64::from(border), i64::from(border));
+    padded
+}
+
+fn crop_region(image: &RgbImage, bbox: &BoundingBox) -> Result<(RgbImage, (u32, u32)), OcrError> {
+    let raw = if bbox.points.len() == 4 {
+        get_rotate_crop_image(image, &bbox.points)
+    } else {
+        BBoxCrop::crop_bounding_box(image, bbox)
+    }
+    .map_err(|error| OcrError::Prediction(error.to_string()))?;
+    let raw_dims = raw.dimensions();
+    Ok((pad_border(&raw, CROP_BORDER_PX), raw_dims))
+}
+
+fn needs_korean_fallback(text: &str, rec_conf: f32, crop_w: u32, crop_h: u32) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || rec_conf < MIN_PRIMARY_CONFIDENCE || is_non_cad_script_in(trimmed) {
+        return true;
+    }
+    let inner_w = crop_w.saturating_sub(2 * CROP_BORDER_PX).max(1) as f32;
+    let inner_h = crop_h.saturating_sub(2 * CROP_BORDER_PX).max(1) as f32;
+    let aspect = inner_w / inner_h;
+    aspect >= 2.5 && (trimmed.chars().count() as f32) < 1.35 * aspect
+}
+
+fn is_non_cad_script(c: char) -> bool {
+    !c.is_ascii()
+        && !matches!(
+            c,
+            'Ø' | 'ø' | '⌀' | '∅' | 'Φ' | 'φ' | 'ϕ' | '±' | '°' | '×' | '−'
+        )
+}
+
+fn is_non_cad_script_in(text: &str) -> bool {
+    text.chars().any(is_non_cad_script)
+}
+
+fn is_hangul(c: char) -> bool {
+    ('\u{AC00}'..='\u{D7A3}').contains(&c)
+}
+
+fn contains_hangul(text: &str) -> bool {
+    text.chars().any(is_hangul)
+}
+
+fn recognize_batch(
+    predictor: &TextRecognitionPredictor,
+    crops: &[Arc<RgbImage>],
+) -> Result<Vec<(String, f32)>, OcrError> {
+    if crops.is_empty() {
+        return Ok(Vec::new());
+    }
+    predictor
+        .recognize_independent(crops, REC_BATCH_LIMIT)
+        .map_err(|error| OcrError::Prediction(error.to_string()))
+}
+
+fn batch_p180(
+    line_ori: &TextLineOrientationPredictor,
+    crops: &[Arc<RgbImage>],
+) -> Result<Vec<f32>, OcrError> {
+    if crops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let refs: Vec<&RgbImage> = crops.iter().map(AsRef::as_ref).collect();
+    let result = line_ori
+        .predict_refs(&refs)
+        .map_err(|error| OcrError::Prediction(error.to_string()))?;
+    Ok(result
+        .orientations
+        .into_iter()
+        .map(|preds| match preds.first() {
+            Some(c) if c.label == "180" => c.score,
+            Some(c) if c.label == "0" => (1.0 - c.score).clamp(0.0, 1.0),
+            _ => 0.0,
+        })
+        .collect())
+}
+
+fn effective_orientation_score(rec_score: f32, p_180: f32) -> f32 {
+    rec_score - ORIENTATION_PENALTY_WEIGHT * p_180
+}
+
+fn to_luma_and_threshold(crop: &RgbImage) -> Option<(Vec<u8>, u8, f32)> {
+    let (w, h) = crop.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut hist = [0u32; 256];
+    let mut luma = Vec::with_capacity((w * h) as usize);
+    for px in crop.pixels() {
+        let g =
+            ((u16::from(px[0]) * 77 + u16::from(px[1]) * 150 + u16::from(px[2]) * 29) >> 8) as u8;
+        hist[usize::from(g)] += 1;
+        luma.push(g);
+    }
+    let total = luma.len() as f64;
+    let mut sum_all = 0.0_f64;
+    for (i, &count) in hist.iter().enumerate() {
+        sum_all += i as f64 * f64::from(count);
+    }
+    let mut w_bg = 0.0_f64;
+    let mut sum_bg = 0.0_f64;
+    let mut best_var = -1.0_f64;
+    let mut threshold = 128u8;
+    for (i, &count) in hist.iter().enumerate() {
+        w_bg += f64::from(count) / total;
+        if w_bg <= 0.0 {
+            continue;
+        }
+        let w_fg = 1.0 - w_bg;
+        if w_fg <= 0.0 {
+            break;
+        }
+        sum_bg += i as f64 * f64::from(count);
+        let mean_bg = sum_bg / (w_bg * total);
+        let mean_fg = (sum_all - sum_bg) / (w_fg * total);
+        let var = w_bg * w_fg * (mean_bg - mean_fg).powi(2);
+        if var > best_var {
+            best_var = var;
+            threshold = i as u8;
+        }
+    }
+    let (mut fg_sum, mut fg_cnt, mut bg_sum, mut bg_cnt) = (0u64, 0u64, 0u64, 0u64);
+    for &g in &luma {
+        if g <= threshold {
+            fg_sum += u64::from(g);
+            fg_cnt += 1;
+        } else {
+            bg_sum += u64::from(g);
+            bg_cnt += 1;
+        }
+    }
+    if fg_cnt == 0 || bg_cnt == 0 {
+        return None;
+    }
+    let fg_mean = fg_sum as f32 / fg_cnt as f32;
+    let bg_mean = bg_sum as f32 / bg_cnt as f32;
+    if bg_mean - fg_mean < 40.0 {
+        return None;
+    }
+    Some((luma, threshold, bg_mean))
+}
+
+fn restore_hangul_spaces_from_pixels(text: &str, crop: &RgbImage) -> String {
+    if !contains_hangul(text) {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let has_boundary = chars.windows(2).any(|w| {
+        !w[0].is_whitespace() && !w[1].is_whitespace() && (is_hangul(w[0]) != is_hangul(w[1]))
+    });
+    if !has_boundary {
+        return text.to_owned();
+    }
+    let Some((luma, threshold, _)) = to_luma_and_threshold(crop) else {
+        return text.to_owned();
+    };
+    let w = crop.width() as usize;
+    let h = crop.height() as usize;
+    let mut col_has_ink = vec![false; w];
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (w, 0usize, h, 0usize);
+    for y in 0..h {
+        let row = &luma[y * w..(y + 1) * w];
+        for (x, &g) in row.iter().enumerate() {
+            if g <= threshold {
+                col_has_ink[x] = true;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if max_x <= min_x || max_y < min_y {
+        return text.to_owned();
+    }
+    let ink_span = (max_x - min_x + 1) as f32;
+    let ink_h = (max_y - min_y + 1) as f32;
+
+    let char_weight = |c: char| -> f32 {
+        if is_hangul(c) {
+            1.0
+        } else if c.is_whitespace() {
+            0.4
+        } else {
+            0.55
+        }
+    };
+    let total_weight: f32 = chars.iter().copied().map(char_weight).sum();
+    if total_weight <= 0.0 {
+        return text.to_owned();
+    }
+
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut cum_weight = 0.0_f32;
+    for (idx, &ch) in chars.iter().enumerate() {
+        out.push(ch);
+        cum_weight += char_weight(ch);
+        if idx + 1 >= chars.len() {
+            continue;
+        }
+        let next = chars[idx + 1];
+        if ch.is_whitespace() || next.is_whitespace() || is_hangul(ch) == is_hangul(next) {
+            continue;
+        }
+        let expected_x = min_x as f32 + ink_span * (cum_weight / total_weight);
+        let radius = (0.20 * ink_span).max(4.0);
+        let lo = ((expected_x - radius).floor() as isize).max(min_x as isize) as usize;
+        let hi = ((expected_x + radius).ceil() as isize).min(max_x as isize) as usize;
+        let max_gap = widest_blank_run(&col_has_ink[lo..=hi]);
+        if (max_gap as f32) >= 0.24 * ink_h {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn widest_blank_run(cols: &[bool]) -> usize {
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for &ink in cols {
+        if ink {
+            cur = 0;
+        } else {
+            cur += 1;
+            best = best.max(cur);
+        }
+    }
+    best
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InkCluster {
+    min_x: usize,
+    min_y: usize,
+    max_x: usize,
+    max_y: usize,
+}
+
+impl InkCluster {
+    fn width(self) -> usize {
+        self.max_x - self.min_x + 1
+    }
+
+    fn height(self) -> usize {
+        self.max_y - self.min_y + 1
+    }
+
+    fn center_x(self) -> f32 {
+        (self.min_x + self.max_x) as f32 * 0.5
+    }
+}
+
+fn extract_ink_clusters(luma: &[u8], w: usize, h: usize, threshold: u8) -> Vec<InkCluster> {
+    let mut visited = vec![false; w * h];
+    let mut queue = VecDeque::new();
+    let mut components = Vec::new();
+    for start_y in 0..h {
+        for start_x in 0..w {
+            let start = start_y * w + start_x;
+            if visited[start] || luma[start] > threshold {
+                continue;
+            }
+            visited[start] = true;
+            queue.push_back((start_x, start_y));
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (start_x, start_x, start_y, start_y);
+            let mut area = 0usize;
+            while let Some((x, y)) = queue.pop_front() {
+                area += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                for dy in -1_isize..=1 {
+                    for dx in -1_isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                            continue;
+                        }
+                        let nidx = ny as usize * w + nx as usize;
+                        if !visited[nidx] && luma[nidx] <= threshold {
+                            visited[nidx] = true;
+                            queue.push_back((nx as usize, ny as usize));
+                        }
+                    }
+                }
+            }
+            if area >= 2 {
+                components.push(InkCluster {
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                });
+            }
+        }
+    }
+    components.sort_by_key(|c| (c.min_x, c.min_y));
+    let mut merged: Vec<InkCluster> = Vec::with_capacity(components.len());
+    for comp in components {
+        if let Some(prev) = merged.last_mut() {
+            let overlap = prev
+                .max_x
+                .min(comp.max_x)
+                .saturating_add(1)
+                .saturating_sub(prev.min_x.max(comp.min_x));
+            let min_w = prev.width().min(comp.width());
+            if overlap * 2 >= min_w {
+                prev.min_x = prev.min_x.min(comp.min_x);
+                prev.max_x = prev.max_x.max(comp.max_x);
+                prev.min_y = prev.min_y.min(comp.min_y);
+                prev.max_y = prev.max_y.max(comp.max_y);
+                continue;
+            }
+        }
+        merged.push(comp);
+    }
+    merged
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cavity {
+    area: usize,
+    cx: f32,
+    cy: f32,
+}
+
+fn check_slashed_topology_at_threshold(
+    luma: &[u8],
+    img_w: usize,
+    cluster: InkCluster,
+    threshold: u8,
+) -> bool {
+    let pw = cluster.width();
+    let ph = cluster.height();
+    if pw < 5 || ph < 5 {
+        return false;
+    }
+    let gw = pw + 2;
+    let gh = ph + 2;
+    let mut is_ink = vec![false; gw * gh];
+    for y in 0..ph {
+        for x in 0..pw {
+            if luma[(cluster.min_y + y) * img_w + (cluster.min_x + x)] <= threshold {
+                is_ink[(y + 1) * gw + (x + 1)] = true;
+            }
+        }
+    }
+
+    let mut exterior = vec![false; gw * gh];
+    let mut queue = VecDeque::new();
+    exterior[0] = true;
+    queue.push_back((0usize, 0usize));
+    while let Some((x, y)) = queue.pop_front() {
+        for (dx, dy) in [(-1_isize, 0), (1, 0), (0, -1), (0, 1)] {
+            let nx = x as isize + dx;
+            let ny = y as isize + dy;
+            if nx < 0 || ny < 0 || nx >= gw as isize || ny >= gh as isize {
+                continue;
+            }
+            let nidx = ny as usize * gw + nx as usize;
+            if !exterior[nidx] && !is_ink[nidx] {
+                exterior[nidx] = true;
+                queue.push_back((nx as usize, ny as usize));
+            }
+        }
+    }
+
+    let mut seen = vec![false; gw * gh];
+    let mut cavities = Vec::new();
+    for sy in 1..=ph {
+        for sx in 1..=pw {
+            let start = sy * gw + sx;
+            if is_ink[start] || exterior[start] || seen[start] {
+                continue;
+            }
+            seen[start] = true;
+            queue.push_back((sx, sy));
+            let (mut area, mut sum_x, mut sum_y) = (0usize, 0usize, 0usize);
+            while let Some((x, y)) = queue.pop_front() {
+                area += 1;
+                sum_x += x - 1;
+                sum_y += y - 1;
+                for (dx, dy) in [(-1_isize, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    if nx < 0 || ny < 0 || nx >= gw as isize || ny >= gh as isize {
+                        continue;
+                    }
+                    let nidx = ny as usize * gw + nx as usize;
+                    if !seen[nidx] && !is_ink[nidx] && !exterior[nidx] {
+                        seen[nidx] = true;
+                        queue.push_back((nx as usize, ny as usize));
+                    }
+                }
+            }
+            cavities.push(Cavity {
+                area,
+                cx: sum_x as f32 / area as f32,
+                cy: sum_y as f32 / area as f32,
+            });
+        }
+    }
+
+    let min_area = if pw * ph < 120 { 1 } else { 2 };
+    cavities.retain(|c| c.area >= min_area);
+    cavities.sort_by_key(|a| std::cmp::Reverse(a.area));
+    if cavities.len() < 2 || cavities[1].area * 5 < cavities[0].area {
+        return false;
+    }
+
+    let (top, bottom) = if cavities[0].cy <= cavities[1].cy {
+        (cavities[0], cavities[1])
+    } else {
+        (cavities[1], cavities[0])
+    };
+    let dx = (bottom.cx - top.cx) / pw as f32;
+    let dy = (bottom.cy - top.cy) / ph as f32;
+    if dx < 0.14 || dy < 0.12 {
+        return false;
+    }
+
+    let mx = ((top.cx + bottom.cx) * 0.5).round() as isize + 1;
+    let my = ((top.cy + bottom.cy) * 0.5).round() as isize + 1;
+    for oy in -1_isize..=1 {
+        for ox in -1_isize..=1 {
+            let nx = mx + ox;
+            let ny = my + oy;
+            if nx >= 0
+                && ny >= 0
+                && (nx as usize) < gw
+                && (ny as usize) < gh
+                && is_ink[ny as usize * gw + nx as usize]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn classify_diameter_glyph(
+    luma: &[u8],
+    img_w: usize,
+    cluster: InkCluster,
+    t_otsu: u8,
+    bg_mean: f32,
+    digit_median_h: f32,
+) -> Option<char> {
+    let t_soft =
+        ((f32::from(t_otsu) + 0.25 * (bg_mean - f32::from(t_otsu))).round() as u8).max(t_otsu);
+    let is_slashed = check_slashed_topology_at_threshold(luma, img_w, cluster, t_otsu)
+        || check_slashed_topology_at_threshold(luma, img_w, cluster, t_soft);
+    if !is_slashed {
+        return None;
+    }
+    if digit_median_h > 0.0 && (cluster.height() as f32) < 0.85 * digit_median_h {
+        Some('ø')
+    } else {
+        Some('Ø')
+    }
+}
+
+fn verify_slashed_diameter_glyphs(text: &str, crop: &RgbImage) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let has_candidate = chars.iter().enumerate().any(|(i, &c)| {
+        matches!(c, '0' | 'O' | 'o' | '8')
+            && (i == 0 || matches!(chars[i - 1], '-' | '×' | 'x' | 'X' | 'S' | 's' | ' '))
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_digit()
+    });
+    if !has_candidate {
+        return text.to_owned();
+    }
+    let Some((luma, t_otsu, bg_mean)) = to_luma_and_threshold(crop) else {
+        return text.to_owned();
+    };
+    let w = crop.width() as usize;
+    let h = crop.height() as usize;
+    let clusters = extract_ink_clusters(&luma, w, h, t_otsu);
+    if clusters.is_empty() {
+        return text.to_owned();
+    }
+
+    let non_space_indices: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (!c.is_whitespace()).then_some(i))
+        .collect();
+    let non_space_count = non_space_indices.len();
+    if non_space_count == 0 {
+        return text.to_owned();
+    }
+    let first_x = clusters[0].min_x as f32;
+    let last_x = clusters[clusters.len() - 1].max_x as f32;
+    let span = (last_x - first_x).max(1.0);
+
+    let cluster_for = |ns_idx: usize| -> InkCluster {
+        if clusters.len() == non_space_count {
+            clusters[ns_idx]
+        } else if ns_idx == 0 {
+            clusters[0]
+        } else {
+            let target_x = first_x + span * ((ns_idx as f32 + 0.5) / non_space_count as f32);
+            clusters
+                .iter()
+                .copied()
+                .min_by(|a, b| {
+                    (a.center_x() - target_x)
+                        .abs()
+                        .total_cmp(&(b.center_x() - target_x).abs())
+                })
+                .unwrap_or(clusters[0])
+        }
+    };
+
+    let mut digit_heights: Vec<usize> = non_space_indices
+        .iter()
+        .enumerate()
+        .filter(|&(_, &char_idx)| chars[char_idx].is_ascii_digit())
+        .map(|(ns_idx, _)| cluster_for(ns_idx).height())
+        .collect();
+    digit_heights.sort_unstable();
+    let digit_median_h = if digit_heights.is_empty() {
+        0.0
+    } else {
+        digit_heights[digit_heights.len() / 2] as f32
+    };
+
+    let mut out = chars.clone();
+    let mut ns_pos = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_whitespace() {
+            continue;
+        }
+        let is_cand = matches!(c, '0' | 'O' | 'o' | '8')
+            && (i == 0 || matches!(chars[i - 1], '-' | '×' | 'x' | 'X' | 'S' | 's' | ' '))
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_digit();
+        if is_cand
+            && let Some(diameter_char) = classify_diameter_glyph(
+                &luma,
+                w,
+                cluster_for(ns_pos),
+                t_otsu,
+                bg_mean,
+                digit_median_h,
+            )
+        {
+            out[i] = diameter_char;
+        }
+        ns_pos += 1;
+    }
+    out.into_iter().collect()
+}
+
+impl OcrEngine for OarEngine {
+    fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+        let det_result = self
+            .detector
+            .predict_refs(&[image])
+            .map_err(|error| OcrError::Prediction(error.to_string()))?;
+        let detections: &[Detection] = det_result
+            .detections
+            .first()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if detections.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut base_crops = Vec::with_capacity(detections.len());
+        let mut kinds = Vec::with_capacity(detections.len());
+        for det in detections {
+            let (crop, raw_dims) = crop_region(image, &det.bbox)?;
+            kinds.push(classify_box_aspect(&det.bbox.points, raw_dims));
+            base_crops.push(Arc::new(crop));
+        }
+
+        // Phase 0: run line orientation classifier on Wide and Tall base crops first.
+        let mut wt_indices = Vec::new();
+        let mut wt_crops = Vec::new();
+        for (idx, &kind) in kinds.iter().enumerate() {
+            if matches!(kind, OrientationKind::Wide | OrientationKind::Tall) {
+                wt_indices.push(idx);
+                wt_crops.push(base_crops[idx].clone());
+            }
+        }
+        let wt_p180 = batch_p180(&self.line_ori, &wt_crops)?;
+        let mut initial_p180 = vec![0.0_f32; detections.len()];
+        let mut oriented_base = base_crops.clone();
+        for (idx, p180) in wt_indices.into_iter().zip(wt_p180) {
+            initial_p180[idx] = p180;
+            if p180 >= 0.85 {
+                oriented_base[idx] = Arc::new(imageops::rotate180(base_crops[idx].as_ref()));
+                initial_p180[idx] = 1.0 - p180;
+            }
+        }
+
+        // Phase 1: recognize Wide/Tall primary orientation and all 4 Square orientations.
+        let mut p1_crops = Vec::new();
+        let mut p1_meta = Vec::new();
+        let mut sq_indices = Vec::new();
+        let mut sq_crops = Vec::new();
+        for (idx, &kind) in kinds.iter().enumerate() {
+            match kind {
+                OrientationKind::Wide | OrientationKind::Tall => {
+                    p1_crops.push(oriented_base[idx].clone());
+                    p1_meta.push((idx, initial_p180[idx]));
+                }
+                OrientationKind::Square => {
+                    for rot in [
+                        base_crops[idx].clone(),
+                        Arc::new(imageops::rotate270(base_crops[idx].as_ref())),
+                        Arc::new(imageops::rotate90(base_crops[idx].as_ref())),
+                        Arc::new(imageops::rotate180(base_crops[idx].as_ref())),
+                    ] {
+                        sq_indices.push(idx);
+                        sq_crops.push(rot);
+                    }
+                }
+            }
+        }
+        let sq_p180 = batch_p180(&self.line_ori, &sq_crops)?;
+        for (crop, (idx, p180)) in sq_crops
+            .into_iter()
+            .zip(sq_indices.into_iter().zip(sq_p180))
+        {
+            p1_crops.push(crop);
+            p1_meta.push((idx, p180));
+        }
+
+        let phase1 = recognize_batch(&self.recognizer, &p1_crops)?;
+        let mut best_text = vec![String::new(); detections.len()];
+        let mut best_conf = vec![-1.0_f32; detections.len()];
+        let mut best_eff = vec![f32::NEG_INFINITY; detections.len()];
+        let mut best_crop = oriented_base.clone();
+
+        for ((text, score), (crop, &(idx, p180))) in
+            phase1.into_iter().zip(p1_crops.iter().zip(&p1_meta))
+        {
+            let eff = effective_orientation_score(score, p180);
+            let nonempty = !text.trim().is_empty();
+            let cur_empty = best_text[idx].trim().is_empty();
+            if (nonempty && (cur_empty || eff > best_eff[idx])) || best_conf[idx] < 0.0 {
+                best_text[idx] = text;
+                best_conf[idx] = score;
+                best_eff[idx] = eff;
+                best_crop[idx] = crop.clone();
+            }
+        }
+
+        // Phase 2: check opposite 180 deg only when Wide or Tall orientation/recognition is uncertain.
+        let mut retry_indices = Vec::new();
+        let mut retry_crops = Vec::new();
+        for (idx, &kind) in kinds.iter().enumerate() {
+            let empty = best_text[idx].trim().is_empty();
+            let retry = match kind {
+                OrientationKind::Wide | OrientationKind::Tall => {
+                    empty || best_conf[idx] < MIN_UPRIGHT_CONFIDENCE
+                }
+                OrientationKind::Square => false,
+            };
+            if retry {
+                retry_indices.push(idx);
+                retry_crops.push(Arc::new(imageops::rotate180(oriented_base[idx].as_ref())));
+            }
+        }
+        if !retry_crops.is_empty() {
+            let retry_p180 = batch_p180(&self.line_ori, &retry_crops)?;
+            let phase2 = recognize_batch(&self.recognizer, &retry_crops)?;
+            for (((text, score), p180), (crop, idx)) in phase2
+                .into_iter()
+                .zip(retry_p180)
+                .zip(retry_crops.into_iter().zip(retry_indices))
+            {
+                let eff = effective_orientation_score(score, p180);
+                if !text.trim().is_empty()
+                    && (best_text[idx].trim().is_empty() || eff > best_eff[idx])
+                {
+                    best_text[idx] = text;
+                    best_conf[idx] = score;
+                    best_eff[idx] = eff;
+                    best_crop[idx] = crop;
+                }
+            }
+        }
+
+        // Phase 3: aspect-aware Korean fallback + pixel space restoration.
+        let mut ko_indices = Vec::new();
+        let mut ko_crops = Vec::new();
+        for idx in 0..detections.len() {
+            let (cw, ch) = best_crop[idx].dimensions();
+            if needs_korean_fallback(&best_text[idx], best_conf[idx], cw, ch) {
+                ko_indices.push(idx);
+                ko_crops.push(best_crop[idx].clone());
+            }
+        }
+        if !ko_crops.is_empty() {
+            let ko_results = recognize_batch(&self.korean_recognizer, &ko_crops)?;
+            for ((ko_text, ko_score), idx) in ko_results.into_iter().zip(ko_indices) {
+                let ko_nonempty = !ko_text.trim().is_empty();
+                let prefer_ko = ko_nonempty
+                    && ((contains_hangul(&ko_text) && ko_score >= 0.70)
+                        || best_text[idx].trim().is_empty()
+                        || (is_non_cad_script_in(&best_text[idx])
+                            && !is_non_cad_script_in(&ko_text)
+                            && ko_score >= 0.70));
+                if prefer_ko {
+                    best_text[idx] = restore_hangul_spaces_from_pixels(&ko_text, &best_crop[idx]);
+                    best_conf[idx] = ko_score;
+                }
+            }
+        }
+
+        // Phase 4: pixel-topology verification for slashed diameter glyphs (Ø / ø).
+        for idx in 0..detections.len() {
+            best_text[idx] = verify_slashed_diameter_glyphs(&best_text[idx], &best_crop[idx]);
+        }
+
+        Ok(detections
             .iter()
-            .map(|p| Point { x: p.x, y: p.y })
-            .collect(),
-        detection_confidence,
-        recognition_confidence: region.confidence,
+            .enumerate()
+            .map(|(idx, det)| {
+                let text = best_text[idx].trim().to_owned();
+                let has_text = !text.is_empty();
+                Region {
+                    text: has_text.then_some(text),
+                    polygon: det
+                        .bbox
+                        .points
+                        .iter()
+                        .map(|p| Point { x: p.x, y: p.y })
+                        .collect(),
+                    detection_confidence: Some(det.score),
+                    recognition_confidence: (best_conf[idx] >= 0.0).then_some(best_conf[idx]),
+                }
+            })
+            .collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oar_ocr::processors::{BoundingBox, Point as OarPoint};
+
+    fn draw_ring(
+        img: &mut RgbImage,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        thickness: f32,
+        slash: bool,
+    ) {
+        let (w, h) = img.dimensions();
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32 - cx) / rx;
+                let dy = (y as f32 - cy) / ry;
+                let d = (dx * dx + dy * dy).sqrt();
+                let on_ring = (d - 1.0).abs() * rx.min(ry) <= thickness;
+                let on_slash = slash && {
+                    let dist_diag =
+                        ((x as f32 - cx) + (y as f32 - cy)).abs() / std::f32::consts::SQRT_2;
+                    dist_diag <= thickness * 0.9
+                        && (x as f32 - cx).abs() <= rx + 2.0
+                        && (y as f32 - cy).abs() <= ry + 2.0
+                };
+                if on_ring || on_slash {
+                    img.put_pixel(x, y, Rgb([10, 10, 10]));
+                }
+            }
+        }
+    }
+
+    fn draw_eight(img: &mut RgbImage, cx: f32, cy: f32, r: f32) {
+        draw_ring(img, cx, cy - r * 0.8, r * 0.85, r * 0.8, 1.5, false);
+        draw_ring(img, cx, cy + r * 0.8, r * 0.95, r * 0.85, 1.5, false);
+    }
 
     #[test]
     fn missing_or_wrong_assets_are_rejected_before_runtime_setup() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let missing = verified_bytes(&dir.join("Cargo.toml/missing"), "det.onnx");
+        let missing = verified_bytes(&dir.join("Cargo.toml/missing"), DET_MODEL);
         assert!(matches!(
             missing,
             Err(OcrError::Asset {
-                file: "det.onnx",
+                file: DET_MODEL,
                 ..
             })
         ));
-        for name in ["det.onnx", "rec.onnx", "ppocrv5_dict.txt", DLL] {
+        for name in [
+            DET_MODEL,
+            REC_MODEL,
+            REC_DICT,
+            KO_REC_MODEL,
+            KO_REC_DICT,
+            ORI_MODEL,
+            DLL,
+        ] {
             let invalid = verified_bytes(&dir.join("Cargo.toml"), name);
             assert!(matches!(invalid, Err(OcrError::Integrity(file)) if file == name));
         }
     }
 
     #[test]
-    fn preserves_polygon_and_separate_scores_even_when_recognition_is_missing() {
-        let mut region = TextRegion::new(BoundingBox::new(vec![
-            OarPoint::new(1.5, 2.0),
-            OarPoint::new(8.0, 2.0),
-            OarPoint::new(8.0, 5.0),
-            OarPoint::new(1.5, 5.0),
-        ]));
-        let missing = convert(&region, Some(0.75));
-        assert_eq!(missing.polygon[0], Point { x: 1.5, y: 2.0 });
-        assert_eq!(missing.detection_confidence, Some(0.75));
-        assert_eq!(missing.text, None);
-        assert_eq!(missing.recognition_confidence, None);
-        region.text = Some("Ø20".into());
-        region.confidence = Some(0.5);
-        let read = convert(&region, Some(0.75));
-        assert_eq!(read.text.as_deref(), Some("Ø20"));
-        assert_eq!(read.recognition_confidence, Some(0.5));
-        assert_eq!(read.detection_confidence, Some(0.75));
+    fn pad_border_preserves_corner_background_and_dimensions() {
+        let mut img = RgbImage::from_pixel(10, 6, Rgb([240, 240, 240]));
+        img.put_pixel(5, 3, Rgb([10, 10, 10]));
+        let padded = pad_border(&img, 4);
+        assert_eq!(padded.dimensions(), (18, 14));
+        assert_eq!(padded.get_pixel(0, 0).0, [240, 240, 240]);
+        assert_eq!(padded.get_pixel(9, 7).0, [10, 10, 10]);
+    }
+
+    #[test]
+    fn box_aspect_classifies_wide_square_and_tall() {
+        let rect = |w: f32, h: f32| {
+            vec![
+                OarPoint::new(0.0, 0.0),
+                OarPoint::new(w, 0.0),
+                OarPoint::new(w, h),
+                OarPoint::new(0.0, h),
+            ]
+        };
+        assert_eq!(
+            classify_box_aspect(&rect(120.0, 40.0), (120, 40)),
+            OrientationKind::Wide
+        );
+        assert_eq!(
+            classify_box_aspect(&rect(45.0, 45.0), (45, 45)),
+            OrientationKind::Square
+        );
+        assert_eq!(
+            classify_box_aspect(&rect(40.0, 120.0), (120, 40)),
+            OrientationKind::Tall
+        );
+        // Rotated near-1.5 vertical box that get_rotate_crop_image already turned horizontal.
+        assert_eq!(
+            classify_box_aspect(&rect(49.0, 72.0), (72, 49)),
+            OrientationKind::Tall
+        );
+    }
+
+    #[test]
+    fn korean_fallback_uses_aspect_confidence_and_script() {
+        assert!(!needs_korean_fallback("120.00±0.05", 0.99, 245, 50));
+        assert!(!needs_korean_fallback("Ø20", 0.96, 92, 52));
+        assert!(needs_korean_fallback("", 0.99, 92, 52));
+        assert!(needs_korean_fallback("±0.1", 0.85, 100, 50));
+        assert!(needs_korean_fallback("世朴 ±0.1", 0.95, 240, 52));
+        // Wide box with dropped Hangul prefix triggers fallback despite high confidence.
+        assert!(needs_korean_fallback("±0.1", 0.977, 228, 43));
+        assert!(needs_korean_fallback("SUS304", 0.946, 254, 50));
+    }
+
+    #[test]
+    fn hangul_space_restorer_checks_actual_pixel_gap() {
+        let mut with_gap = RgbImage::from_pixel(140, 36, Rgb([255, 255, 255]));
+        for y in 6..30 {
+            for x in 10..62 {
+                with_gap.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+            for x in 76..130 {
+                with_gap.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
+        assert_eq!(
+            restore_hangul_spaces_from_pixels("일반공차±0.1", &with_gap),
+            "일반공차 ±0.1"
+        );
+
+        let mut no_gap = RgbImage::from_pixel(140, 36, Rgb([255, 255, 255]));
+        for y in 6..30 {
+            for x in 10..130 {
+                no_gap.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
+        assert_eq!(
+            restore_hangul_spaces_from_pixels("일반공차±0.1", &no_gap),
+            "일반공차±0.1"
+        );
+    }
+
+    #[test]
+    fn pixel_topology_distinguishes_slashed_diameter_from_zero_and_eight() {
+        // Real "020" negative control: single interior cavity per '0' -> unchanged.
+        let mut zero_img = RgbImage::from_pixel(90, 44, Rgb([255, 255, 255]));
+        draw_ring(&mut zero_img, 18.0, 22.0, 9.0, 14.0, 1.8, false);
+        draw_ring(&mut zero_img, 44.0, 22.0, 9.0, 14.0, 1.8, false);
+        draw_ring(&mut zero_img, 70.0, 22.0, 9.0, 14.0, 1.8, false);
+        assert_eq!(verify_slashed_diameter_glyphs("020", &zero_img), "020");
+
+        // Real "88" negative control: vertical cavities (|dx| < 0.14) -> unchanged.
+        let mut eight_img = RgbImage::from_pixel(64, 44, Rgb([255, 255, 255]));
+        draw_eight(&mut eight_img, 18.0, 22.0, 8.0);
+        draw_eight(&mut eight_img, 46.0, 22.0, 8.0);
+        assert_eq!(verify_slashed_diameter_glyphs("88", &eight_img), "88");
+
+        // Slashed Ø20 -> upgraded to "Ø20".
+        let mut diam_img = RgbImage::from_pixel(90, 44, Rgb([255, 255, 255]));
+        draw_ring(&mut diam_img, 18.0, 22.0, 9.0, 14.0, 1.8, true);
+        draw_ring(&mut diam_img, 44.0, 22.0, 9.0, 14.0, 1.8, false);
+        draw_ring(&mut diam_img, 70.0, 22.0, 9.0, 14.0, 1.8, false);
+        assert_eq!(verify_slashed_diameter_glyphs("020", &diam_img), "Ø20");
+
+        // Smaller slashed ø12 -> detected as lowercase "ø12".
+        let mut lower_img = RgbImage::from_pixel(90, 44, Rgb([255, 255, 255]));
+        draw_ring(&mut lower_img, 18.0, 24.0, 7.0, 9.0, 1.6, true);
+        draw_ring(&mut lower_img, 44.0, 22.0, 9.0, 14.0, 1.8, false);
+        draw_ring(&mut lower_img, 70.0, 22.0, 9.0, 14.0, 1.8, false);
+        assert_eq!(verify_slashed_diameter_glyphs("012", &lower_img), "ø12");
     }
 }
