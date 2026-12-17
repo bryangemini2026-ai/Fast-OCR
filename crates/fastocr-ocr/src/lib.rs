@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::io::{Read, Seek};
 use thiserror::Error;
 
-pub use oar::OarEngine;
+pub use oar::{OarEngine, REQUIRED_ASSET_FILES};
 
 /// Pixel coordinates in the input image, measured from the top left.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]

@@ -1,0 +1,137 @@
+﻿param(
+    [string]$Version = '0.1.0',
+    [string]$OutRoot = '.\dist',
+    [string]$AssetsDir = '.\local-assets',
+    [switch]$SkipBuild,
+    [switch]$WithoutAssets
+)
+
+$ErrorActionPreference = 'Stop'
+$Version = $Version.TrimStart('v')
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    throw 'Version must not be empty'
+}
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+Push-Location $repoRoot
+try {
+    if (-not $SkipBuild) {
+        $env:CARGO_NET_OFFLINE = 'true'
+        & cargo +stable build --release --frozen -p fastocr-cli --bin fastocr -p fastocr-gui --bin fastocr-gui
+        if ($LASTEXITCODE -ne 0) {
+            throw "Release build failed with exit code $LASTEXITCODE"
+        }
+    }
+
+    $targetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'target' }
+    $releaseDir = Join-Path $targetBase 'release'
+    $cliExe = Join-Path $releaseDir 'fastocr.exe'
+    $guiExe = Join-Path $releaseDir 'fastocr-gui.exe'
+    if (-not (Test-Path -LiteralPath $cliExe)) { throw "Missing release binary: $cliExe" }
+    if (-not (Test-Path -LiteralPath $guiExe)) { throw "Missing release binary: $guiExe" }
+
+    New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
+    $resolvedOut = (Resolve-Path -LiteralPath $OutRoot).Path
+
+    $bundleName = "Fast-OCR-Portable-v$Version-win64"
+    $bundleDir = Join-Path $resolvedOut $bundleName
+    $zipName = "$bundleName.zip"
+    $zipPath = Join-Path $resolvedOut $zipName
+
+    if (Test-Path -LiteralPath $bundleDir) { Remove-Item -LiteralPath $bundleDir -Recurse -Force }
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+
+    New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir 'config') | Out-Null
+
+    Copy-Item -LiteralPath $guiExe -Destination (Join-Path $bundleDir 'Fast-OCR.exe') -Force
+    Copy-Item -LiteralPath $cliExe -Destination (Join-Path $bundleDir 'fastocr.exe') -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'config\gauge_rules.yaml') -Destination (Join-Path $bundleDir 'config\gauge_rules.yaml') -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'CHANGELOG.md') -Destination (Join-Path $bundleDir 'CHANGELOG.md') -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_LICENSES.md') -Destination (Join-Path $bundleDir 'THIRD_PARTY_LICENSES.md') -Force
+
+    if (-not $WithoutAssets) {
+        if (-not (Test-Path -LiteralPath $AssetsDir)) {
+            throw "Offline OCR assets folder not found: $AssetsDir (run .\scripts\prepare-ocr-assets.ps1 first or pass -WithoutAssets)"
+        }
+        $shaSpecPath = Join-Path $repoRoot 'crates\fastocr-ocr\assets.sha256'
+        $bundleAssets = Join-Path $bundleDir 'assets'
+        New-Item -ItemType Directory -Force -Path $bundleAssets | Out-Null
+
+        foreach ($line in (Get-Content -LiteralPath $shaSpecPath -Encoding UTF8)) {
+            if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith('#')) { continue }
+            $parts = $line -split '  ', 2
+            if ($parts.Count -ne 2) { throw "Invalid assets.sha256 line: $line" }
+            $expectedSha = $parts[0].Trim().ToLowerInvariant()
+            $relAsset = $parts[1].Trim()
+            $srcAsset = Join-Path $AssetsDir ($relAsset -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $srcAsset)) {
+                throw "Missing OCR asset: $srcAsset"
+            }
+            $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $srcAsset).Hash.ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+                throw "SHA-256 mismatch for ${relAsset}: expected $expectedSha, got $actualSha"
+            }
+            $dstAsset = Join-Path $bundleAssets ($relAsset -replace '/', '\')
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dstAsset) | Out-Null
+            Copy-Item -LiteralPath $srcAsset -Destination $dstAsset -Force
+        }
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $guideText = @"
+Fast-OCR Portable v$Version (Windows x64 오프라인 전용)
+========================================================
+
+1. 바로 실행하기
+   - `Fast-OCR.exe` 를 더블클릭하면 바로 실행됩니다. (설치·인터넷 연결 불필요)
+   - .tif / .tiff 도면 파일 또는 기존 results.json 파일을 창 위로 끌어다 놓거나,
+     `도면 파일 열기` 버튼으로 선택하세요.
+   - 탐색기에서 도면 파일을 `Fast-OCR.exe` 아이콘 위로 드래그해도 바로 열립니다.
+
+2. 폴더 구성
+   - Fast-OCR.exe                 데스크톱 도면 계측기 검토 GUI
+   - fastocr.exe                  배치 처리 및 오프라인 업데이트용 CLI
+   - config\gauge_rules.yaml      사내 계측기 판정 규칙 (메모장 등으로 편집 후 GUI에서 `재적용`)
+   - assets\                      오프라인 OCR 모델(PP-OCRv6/v5)·사전·ONNX Runtime DLL
+   - THIRD_PARTY_LICENSES.md      포함된 오픈소스 라이선스 고지
+   - SHA256SUMS.txt               번들 전체 무결성 해시 목록
+
+3. 주요 단축키
+   - Ctrl + O          도면(.tif/.tiff) 열기
+   - N 또는 Space      다음 검토 필요(NeedsReview) 항목으로 이동
+   - Enter             선택한 치수 확정(Confirmed)
+   - 위/아래 방향키    치수 목록 이동
+   - 좌/우 방향키      도면 페이지 이동
+   - F / V / 0         선택 항목 확대 / 배지 표시 토글 / 화면 맞춤
+   - Ctrl + S          수정된 PNG / CSV / JSON 내보내기
+
+4. 주의
+   - 자동 추천 계측기는 참고용이며, 최종 확정은 검사 담당자 승인을 기준으로 합니다.
+   - 한글 표시에는 Windows 기본 맑은 고딕(`C:\Windows\Fonts\malgun.ttf`)을 사용합니다.
+"@
+    [System.IO.File]::WriteAllText((Join-Path $bundleDir '사용설명서.txt'), $guideText, $utf8NoBom)
+
+    $bundlePrefix = $bundleDir.TrimEnd('\', '/') + '\'
+    $bundleFiles = Get-ChildItem -LiteralPath $bundleDir -Recurse -File |
+        Sort-Object { $_.FullName.Substring($bundlePrefix.Length).Replace('\', '/') }
+
+    $manifestLines = New-Object System.Collections.Generic.List[string]
+    foreach ($file in $bundleFiles) {
+        $rel = $file.FullName.Substring($bundlePrefix.Length).Replace('\', '/')
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+        $manifestLines.Add("$hash  $rel")
+    }
+    [System.IO.File]::WriteAllLines((Join-Path $bundleDir 'SHA256SUMS.txt'), $manifestLines, $utf8NoBom)
+
+    Compress-Archive -LiteralPath $bundleDir -DestinationPath $zipPath -Force
+    $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+    $zipSumPath = Join-Path $resolvedOut "$bundleName.sha256.txt"
+    [System.IO.File]::WriteAllLines($zipSumPath, @("$zipHash  $zipName"), $utf8NoBom)
+
+    Write-Host "Portable Dir: $bundleDir"
+    Write-Host "Portable Zip: $zipPath"
+    Write-Host "Zip SHA256:   $zipHash"
+} finally {
+    Pop-Location
+}

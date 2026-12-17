@@ -31,6 +31,17 @@ const ORI_MODEL: &str = "pp-lcnet_x1_0_textline_ori.onnx";
 const DLL: &str = "onnxruntime-win-x64-1.31.0/lib/onnxruntime.dll";
 const DIGESTS: &str = include_str!("../assets.sha256");
 
+/// All local model, dictionary, and runtime files required next to the portable executable or assets folder.
+pub const REQUIRED_ASSET_FILES: [&str; 7] = [
+    DET_MODEL,
+    REC_MODEL,
+    REC_DICT,
+    KO_REC_MODEL,
+    KO_REC_DICT,
+    ORI_MODEL,
+    DLL,
+];
+
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 const REC_BATCH_LIMIT: usize = 4;
 const CROP_BORDER_PX: u32 = 4;
@@ -47,6 +58,16 @@ pub struct OarEngine {
 }
 
 impl OarEngine {
+    /// Return relative paths of required local assets missing under `root` (fast presence check).
+    pub fn missing_assets(root: impl AsRef<Path>) -> Vec<&'static str> {
+        let root = root.as_ref();
+        REQUIRED_ASSET_FILES
+            .iter()
+            .copied()
+            .filter(|name| !root.join(name).is_file())
+            .collect()
+    }
+
     /// Verify all pinned local assets before loading native code. No fallback or download.
     pub fn load(root: impl AsRef<Path>) -> Result<Self, OcrError> {
         if env::var("ORT_DISABLE_TELEMETRY").as_deref() != Ok("1") {
@@ -1115,5 +1136,24 @@ mod tests {
         draw_ring(&mut lower_img, 44.0, 22.0, 9.0, 14.0, 1.8, false);
         draw_ring(&mut lower_img, 70.0, 22.0, 9.0, 14.0, 1.8, false);
         assert_eq!(verify_slashed_diameter_glyphs("012", &lower_img), "ø12");
+    }
+
+    #[test]
+    fn missing_assets_lists_absent_files_cleanly() {
+        let dir = env::temp_dir().join(format!("fastocr-ocr-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(OarEngine::missing_assets(&dir).len(), 7);
+
+        for name in REQUIRED_ASSET_FILES {
+            let full = dir.join(name);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(full, b"stub").unwrap();
+        }
+        assert!(OarEngine::missing_assets(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

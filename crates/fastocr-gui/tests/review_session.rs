@@ -6,12 +6,14 @@ use std::{
 };
 
 use fastocr_gui::{
-    args::parse_gui_args,
-    session::{ReviewSession, StatusFilter},
+    args::{parse_gui_args, parse_gui_args_with_exe_dir},
+    icon::build_app_icon,
+    session::{ReviewSession, StatusFilter, format_reason_korean},
 };
 use fastocr_ocr::{OcrEngine, OcrError, Point, Region};
+use fastocr_parse::ReviewReason;
 use fastocr_render::{FontFace, InspectionStatus, RenderError};
-use fastocr_rules::RuleEngine;
+use fastocr_rules::{DecisionReason, RuleEngine};
 use image::RgbImage;
 use tiff::encoder::{TiffEncoder, colortype};
 
@@ -293,6 +295,76 @@ fn session_editing_hit_test_batch_confirm_yaml_reload_and_export_roundtrip() {
         reloaded.document.pages[0].items[0].gauge.as_deref(),
         Some("CUSTOM-R")
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn portable_defaults_positional_open_and_workflow_helpers() {
+    let dir = fresh_temp_dir("portable");
+    let exe_dir = dir.join("portable_root");
+    fs::create_dir_all(exe_dir.join("config")).unwrap();
+    fs::create_dir_all(exe_dir.join("assets")).unwrap();
+    let rules_file = exe_dir.join("config/gauge_rules.yaml");
+    fs::copy(repo_rules_path(), &rules_file).unwrap();
+
+    // Positional path supports Explorer drag-and-drop and resolves sibling config/assets.
+    let parsed =
+        parse_gui_args_with_exe_dir(["Fast-OCR.exe", "drawing.tif"], Some(&exe_dir)).unwrap();
+    assert_eq!(parsed.open_path, Some(PathBuf::from("drawing.tif")));
+    assert_eq!(parsed.rules_path, rules_file);
+    assert_eq!(parsed.assets_dir, exe_dir.join("assets"));
+
+    // Reject duplicate open path (flag + positional).
+    assert!(
+        parse_gui_args_with_exe_dir(["Fast-OCR.exe", "--open", "a.tif", "b.tif"], Some(&exe_dir),)
+            .is_err()
+    );
+
+    // Build icon check: valid 64x64 RGBA buffer with non-transparent pixels.
+    let icon = build_app_icon();
+    assert_eq!((icon.width, icon.height), (64, 64));
+    assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+    assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
+
+    // Korean reason formatter produces concise Korean explanations.
+    assert!(
+        format_reason_korean(&DecisionReason::Parse(ReviewReason::LowDetectionConfidence))
+            .contains("검출 신뢰도")
+    );
+    assert!(format_reason_korean(&DecisionReason::ConflictingGeneralTolerance).contains("충돌"));
+
+    // Multi-page OCR progress, search filter, page_counts, and cross-page next_needs_review.
+    let tiff_path = dir.join("two.tif");
+    write_two_page_tiff(&tiff_path);
+    let rules = RuleEngine::from_yaml_file(&rules_file).unwrap();
+    let mut visited = Vec::new();
+    let mut session = ReviewSession::from_tiff_with_progress(
+        &tiff_path,
+        rules_file,
+        &rules,
+        &MockEngine::new(),
+        |p| visited.push(p),
+    )
+    .unwrap();
+    assert_eq!(visited, vec![1, 2]);
+    assert_eq!(session.page_counts(0).needs_review, 1);
+    assert_eq!(session.page_counts(1).total, 1);
+
+    // Search query filters by raw text, gauge, and #id.
+    assert_eq!(session.visible_items_filtered(0, "m10").len(), 1);
+    assert_eq!(session.visible_items_filtered(0, "r.g").len(), 1);
+    assert_eq!(session.visible_items_filtered(0, "#3").len(), 1);
+    assert!(session.visible_items_filtered(0, "no-such-item").is_empty());
+
+    // Mark page 2 item as NeedsReview and verify cross-page next_needs_review wrap-around.
+    assert!(session.set_item_status(1, 1, InspectionStatus::NeedsReview));
+    session.current_page_idx = 0;
+    session.selected_item_id = Some(2);
+    assert_eq!(session.next_needs_review(), Some((1, 1)));
+    session.current_page_idx = 1;
+    session.selected_item_id = Some(1);
+    assert_eq!(session.next_needs_review(), Some((0, 2)));
 
     let _ = fs::remove_dir_all(&dir);
 }

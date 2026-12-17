@@ -1,5 +1,8 @@
-//! Command-line argument parsing for the desktop review GUI.
-use std::{ffi::OsString, path::PathBuf};
+//! Command-line argument parsing and portable default discovery for the desktop GUI.
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Result, bail};
 
@@ -20,17 +23,51 @@ pub fn usage_text() -> &'static str {
 Fast-OCR GUI — 도면 치수 및 계측기 확인/수정 데스크톱 도구 (자동 판정은 참고용)
 
 사용법:
-  fastocr-gui [옵션]
+  Fast-OCR [도면파일 또는 results.json] [옵션]
 
 옵션:
   --open <PATH>     시작 시 열 .tif/.tiff 또는 results.json 경로
-  --rules <YAML>    계측기 규칙 YAML 경로 (기본값: config/gauge_rules.yaml)
-  --assets <DIR>    오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: local-assets)
+  --rules <YAML>    계측기 규칙 YAML 경로 (기본값: 실행파일 옆 config/gauge_rules.yaml)
+  --assets <DIR>    오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: assets 또는 local-assets)
   --font <TTF>      한글 UI·오버레이용 TrueType 폰트 (기본값: 시스템 malgun.ttf)
   -h, --help        도움말 출력"
 }
 
+/// Resolve portable config and assets paths relative to the executable folder when present.
+pub fn resolve_portable_defaults(exe_dir: Option<&Path>) -> (PathBuf, PathBuf) {
+    let rules_path = exe_dir
+        .map(|d| d.join(DEFAULT_RULES_PATH))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_RULES_PATH));
+
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("assets"));
+        candidates.push(dir.join(DEFAULT_ASSETS_DIR));
+    }
+    candidates.push(PathBuf::from(DEFAULT_ASSETS_DIR));
+    candidates.push(PathBuf::from("assets"));
+
+    let assets_dir = candidates
+        .into_iter()
+        .find(|p| p.is_dir())
+        .unwrap_or_else(|| match exe_dir {
+            Some(dir) => dir.join("assets"),
+            None => PathBuf::from(DEFAULT_ASSETS_DIR),
+        });
+
+    (rules_path, assets_dir)
+}
+
 pub fn parse_gui_args<I, S>(args: I) -> Result<GuiArgs>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    parse_gui_args_with_exe_dir(args, None)
+}
+
+pub fn parse_gui_args_with_exe_dir<I, S>(args: I, exe_dir: Option<&Path>) -> Result<GuiArgs>
 where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
@@ -52,7 +89,7 @@ where
             }
             "--open" => {
                 if open_path.is_some() {
-                    bail!("--open 옵션은 한 번만 지정할 수 있습니다.");
+                    bail!("--open 또는 입력 파일 경로는 하나만 지정할 수 있습니다.");
                 }
                 open_path = Some(PathBuf::from(next_value(&mut iter, "--open")?));
             }
@@ -74,14 +111,22 @@ where
                 }
                 font_path = Some(PathBuf::from(next_value(&mut iter, "--font")?));
             }
-            other => bail!("알 수 없는 옵션 '{other}'. `fastocr-gui --help`를 확인하세요."),
+            other if !other.starts_with('-') => {
+                if open_path.is_some() {
+                    bail!("열 파일 경로는 하나만 지정할 수 있습니다: '{other}'");
+                }
+                open_path = Some(PathBuf::from(arg));
+            }
+            other => bail!("알 수 없는 옵션 '{other}'. `Fast-OCR --help`를 확인하세요."),
         }
     }
 
+    let (default_rules, default_assets) = resolve_portable_defaults(exe_dir);
+
     Ok(GuiArgs {
         open_path,
-        rules_path: rules_path.unwrap_or_else(|| PathBuf::from(DEFAULT_RULES_PATH)),
-        assets_dir: assets_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_ASSETS_DIR)),
+        rules_path: rules_path.unwrap_or(default_rules),
+        assets_dir: assets_dir.unwrap_or(default_assets),
         font_path,
         show_help,
     })

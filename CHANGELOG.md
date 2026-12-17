@@ -11,7 +11,8 @@
 - **M3 · 보수적 치수 파서 (`fastocr-parse`)**: 자동 문자 보정 없이 길이·지름·반지름·모따기·각도·나사·GD&T·일반공차 파싱, 검출·인식 신뢰도(0.80) 독립 검사 및 검토 사유 분류(테스트 71개).
 - **M4 · YAML 계측기 규칙 엔진 (`fastocr-rules`, `config/gauge_rules.yaml`)**: 코드 하드코딩 없이 YAML 우선순위 규칙(`유형 > 대형 일반공차 > 공차폭`) 및 페이지 일반공차 충돌 감지로 `Auto` / `NeedsReview` 판정.
 - **M5 · 오버레이 PNG, CSV 및 통합 CLI (`fastocr-render`, `fastocr-cli`)**: 시스템 `malgun.ttf` 런타임 로딩(내장·커밋 금지), 충돌 회피 한글 배지 오버레이 PNG, UTF-8 BOM + 9열(`페이지,좌표,원문,유형,공칭값,공차,계측기,신뢰도,검토상태`) CSV, 검토 세션 JSON(`schema_version = 1`), `--force` 덮어쓰기 보호 및 부분 파일 정리.
-- **M6 · 확인/수정 데스크톱 GUI (`fastocr-gui`)**: `eframe`/`egui`(glow) 기반 도면 줌/팬/클릭 선택, YAML 기반 계측기 수정, 상태/메모 편집, `Auto` 일괄 확정(`NeedsReview` 자동 확정 금지), `Confirmed`/수동 수정 보존형 YAML 규칙 재적용, 수정된 PNG/CSV/JSON 재내보내기.
+- **M6 · 확인/수정 데스크톱 GUI (`fastocr-gui`)**: `eframe`/`egui`(glow) 기반 상용 워크벤치(자체 래스터라이즈 아이콘, 라이트/다크 테마, 시작 대시보드 및 오프라인 준비 상태 3카드, 좌측 페이지 썸네일 필름스트립, 도면 줌/팬/클릭 선택/호버 툴팁/플로팅 HUD, 검색·필터·`다음 검토 항목(N)`·YAML 기반 원클릭 계측기 칩·메모·`Auto` 일괄 확정(`NeedsReview` 자동 확정 금지)·`Confirmed`/수동 수정 보존형 YAML 규칙 재적용·단축키·미저장 종료 확인·PNG/CSV/JSON 재내보내기).
+- **포터블 패키징 (`scripts/build-portable.ps1`)**: Windows 탐색기 더블클릭·드래그 앤 드롭 실행을 위한 콘솔 없는 `Fast-OCR.exe`, 인접 `config/gauge_rules.yaml` 및 SHA-256 검증된 `assets/` 자동 탐색, `사용설명서.txt` 및 `SHA256SUMS.txt` 포함 포터블 ZIP 조립.
 - **M7 · 배포 패키징 및 오프라인 번들 업데이트 (`fastocr-update`, `scripts/build-dist.ps1`, `.github/workflows/release.yml`)**:
   - `SHA256SUMS.txt` 전수 커버리지·해시 검증 및 기존 `config/gauge_rules.yaml` 보존(`.new` 병행 저장)을 포함한 트랜잭션형 오프라인 번들 업데이트(`fastocr update --bundle`).
   - 기본 빌드 네트워크 코드 비포함 및 `online-update` cargo feature 격리(`#[cfg(feature = "online-update")]`).

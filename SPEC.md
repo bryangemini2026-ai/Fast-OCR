@@ -46,6 +46,8 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - M7 오프라인 번들 업데이트(`fastocr update --bundle`)는 번들 디렉터리 내 모든 정규 파일을 `SHA256SUMS.txt`와 대조해 누락·미등록 파일·체크섬 불일치·경로 이탈(`..`/심볼릭 링크/드라이브 문자)이 있으면 대상 디렉터리를 수정하지 않고 중단한다.
 - M7 업데이트 시 대상 디렉터리에 `config/gauge_rules.yaml`이 이미 존재하고 `--overwrite-config`가 없으면 기존 사내 규칙 파일을 유지한 채 새 템플릿을 `config/gauge_rules.yaml.new`로 저장한다.
 - 기본(`default`) 워크스페이스 빌드에는 `online-update` 및 네트워크 크레이트가 컴파일되지 않으며, 릴리스 ZIP(`dist/fastocr-vX.Y.Z-windows-x64.zip`)은 로컬 OCR 모델·DLL·폰트·도면 파일을 포함하지 않는다.
+- 상용 GUI 포터블 실행 파일(`Fast-OCR.exe`)은 release 빌드에서 Windows GUI 서브시스템(`windows_subsystem = "windows"`)으로 컴파일돼 콘솔 창을 띄우지 않으며, 시작 시 `ORT_DISABLE_TELEMETRY`가 비어 있으면 스레드 생성 전 1회 `"1"`로 설정하고 실행 파일 옆 `config/gauge_rules.yaml`과 `assets/`(또는 `local-assets/`)를 자동 탐색한다. 위치 기반 파일 인자 드롭 실행과 창 드래그 앤 드롭(`.tif`/`.tiff`, `.json`, `.yaml`/`.yml`)을 지원한다.
+- 현장에서 바로 실행할 수 있는 포터블 번들은 `scripts/build-portable.ps1`로 `dist/Fast-OCR-Portable-vX.Y.Z-win64/`에 조립하며, `dist/` 전체는 Git 제외(`/.gitignore`) 상태를 유지한다.
 
 ## 릴리스
 - 태그 vX.Y.Z → CI가 Windows 빌드와 Release 생성(dist)

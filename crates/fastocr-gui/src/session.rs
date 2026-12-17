@@ -6,13 +6,13 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::OcrEngine;
-use fastocr_parse::{ParsedDimension, parse_dimension};
+use fastocr_parse::{ParsedDimension, ReviewReason, parse_dimension};
 use fastocr_preprocess::pages;
 use fastocr_render::{
     AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus, PageAnnotation, Point,
     RenderOptions, render_page_overlay, write_csv_file,
 };
-use fastocr_rules::RuleEngine;
+use fastocr_rules::{DecisionReason, RuleEngine};
 use image::{ImageFormat, RgbImage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,20 @@ impl ReviewSession {
         rules: &RuleEngine,
         engine: &dyn OcrEngine,
     ) -> Result<Self> {
+        Self::from_tiff_with_progress(tiff_path, rules_path, rules, engine, |_| {})
+    }
+
+    /// Decode a multipage TIFF while reporting 1-based page numbers before recognizing each page.
+    pub fn from_tiff_with_progress<F>(
+        tiff_path: &Path,
+        rules_path: PathBuf,
+        rules: &RuleEngine,
+        engine: &dyn OcrEngine,
+        mut on_progress: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(usize),
+    {
         let file = File::open(tiff_path)
             .with_context(|| format!("TIFF 파일을 열 수 없습니다: {}", tiff_path.display()))?;
 
@@ -80,6 +94,7 @@ impl ReviewSession {
 
         for page_result in pages(file)? {
             let page = page_result?;
+            on_progress(page.number);
             let regions = engine
                 .recognize(&page.image)
                 .with_context(|| format!("TIFF {}페이지 OCR 실패", page.number))?;
@@ -354,18 +369,115 @@ impl ReviewSession {
     }
 
     pub fn visible_items(&self, page_idx: usize) -> Vec<&AnnotationItem> {
+        self.visible_items_filtered(page_idx, "")
+    }
+
+    pub fn visible_items_filtered(&self, page_idx: usize, query: &str) -> Vec<&AnnotationItem> {
         let Some(page) = self.document.pages.get(page_idx) else {
             return Vec::new();
         };
+        let needle = query.trim().to_ascii_lowercase();
         page.items
             .iter()
-            .filter(|item| match self.filter {
-                StatusFilter::All => true,
-                StatusFilter::NeedsReview => item.status == InspectionStatus::NeedsReview,
-                StatusFilter::Auto => item.status == InspectionStatus::Auto,
-                StatusFilter::Confirmed => item.status == InspectionStatus::Confirmed,
+            .filter(|item| {
+                let status_ok = match self.filter {
+                    StatusFilter::All => true,
+                    StatusFilter::NeedsReview => item.status == InspectionStatus::NeedsReview,
+                    StatusFilter::Auto => item.status == InspectionStatus::Auto,
+                    StatusFilter::Confirmed => item.status == InspectionStatus::Confirmed,
+                };
+                if !status_ok {
+                    return false;
+                }
+                if needle.is_empty() {
+                    return true;
+                }
+                let id_tag = format!("#{}", item.id);
+                id_tag.contains(&needle)
+                    || item
+                        .raw_text
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                    || item
+                        .gauge
+                        .as_deref()
+                        .is_some_and(|g| g.to_ascii_lowercase().contains(&needle))
+                    || item
+                        .auto_gauge
+                        .as_deref()
+                        .is_some_and(|g| g.to_ascii_lowercase().contains(&needle))
+                    || item
+                        .inspector_note
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
             })
             .collect()
+    }
+
+    /// Find the next `(page_idx, item_id)` with `NeedsReview` across pages, wrapping around.
+    pub fn next_needs_review(&self) -> Option<(usize, usize)> {
+        let page_count = self.document.pages.len();
+        if page_count == 0 {
+            return None;
+        }
+        let start_page = self.current_page_idx.min(page_count - 1);
+
+        for offset in 0..=page_count {
+            let pidx = (start_page + offset) % page_count;
+            let items = &self.document.pages[pidx].items;
+
+            if offset == 0 {
+                if let Some(sel_id) = self.selected_item_id
+                    && let Some(pos) = items.iter().position(|it| it.id == sel_id)
+                {
+                    if let Some(found) = items[pos + 1..]
+                        .iter()
+                        .find(|it| it.status == InspectionStatus::NeedsReview)
+                    {
+                        return Some((pidx, found.id));
+                    }
+                    continue;
+                }
+            } else if offset == page_count
+                && let Some(sel_id) = self.selected_item_id
+                && let Some(pos) = items.iter().position(|it| it.id == sel_id)
+            {
+                if let Some(found) = items[..=pos]
+                    .iter()
+                    .find(|it| it.status == InspectionStatus::NeedsReview)
+                {
+                    return Some((pidx, found.id));
+                }
+                continue;
+            }
+
+            if let Some(found) = items
+                .iter()
+                .find(|it| it.status == InspectionStatus::NeedsReview)
+            {
+                return Some((pidx, found.id));
+            }
+        }
+        None
+    }
+
+    pub fn page_counts(&self, page_idx: usize) -> SessionCounts {
+        let mut counts = SessionCounts::default();
+        let Some(page) = self.document.pages.get(page_idx) else {
+            return counts;
+        };
+        for item in &page.items {
+            counts.total += 1;
+            match item.status {
+                InspectionStatus::Auto => counts.auto += 1,
+                InspectionStatus::NeedsReview => counts.needs_review += 1,
+                InspectionStatus::Confirmed => counts.confirmed += 1,
+            }
+            if item.manual_override {
+                counts.manual_overrides += 1;
+            }
+        }
+        counts
     }
 
     pub fn summary_counts(&self) -> SessionCounts {
@@ -505,6 +617,28 @@ pub fn finite_bbox(polygon: &[Point]) -> Option<(f32, f32, f32, f32)> {
         }
     }
     any.then_some((min_x, min_y, max_x, max_y))
+}
+
+pub fn format_reason_korean(reason: &DecisionReason) -> &'static str {
+    match reason {
+        DecisionReason::Parse(ReviewReason::MissingText) => "OCR 원문 누락",
+        DecisionReason::Parse(ReviewReason::InvalidConfidence) => "신뢰도 누락 또는 범위 오류",
+        DecisionReason::Parse(ReviewReason::LowDetectionConfidence) => {
+            "검출 신뢰도 기준 미달 (< 0.80)"
+        }
+        DecisionReason::Parse(ReviewReason::LowRecognitionConfidence) => {
+            "인식 신뢰도 기준 미달 (< 0.80)"
+        }
+        DecisionReason::Parse(ReviewReason::AmbiguousLeadingZero) => {
+            "선행 0 표기 모호 (Ø 오인식 주의)"
+        }
+        DecisionReason::Parse(ReviewReason::UnsupportedFormat) => "미지원 수식어 또는 불완전 치수",
+        DecisionReason::Parse(ReviewReason::InvalidTolerance) => "공차 표기 오류 또는 범위 역전",
+        DecisionReason::Parse(ReviewReason::RequiresContext) => "도면 전체 문맥 확인 필요",
+        DecisionReason::RuleRequiresReview => "규칙상 검사자 수동 확인 필요",
+        DecisionReason::UnmatchedDimension => "적용 가능한 계측기 규칙 없음",
+        DecisionReason::ConflictingGeneralTolerance => "페이지 내 일반공차 주석 충돌",
+    }
 }
 
 fn first_selectable_id(doc: &DocumentAnnotation, page_idx: usize) -> Option<usize> {
