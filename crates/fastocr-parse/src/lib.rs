@@ -1,10 +1,10 @@
 //! Conservative parsing of one OCR region at a time. No automatic character repair.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MIN_CONFIDENCE: f32 = 0.80;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Kind {
     Length,
     Diameter,

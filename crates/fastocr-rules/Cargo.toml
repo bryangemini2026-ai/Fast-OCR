@@ -1,0 +1,16 @@
+[package]
+name = "fastocr-rules"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fastocr-parse.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde-saphyr.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+serde_json.workspace = true

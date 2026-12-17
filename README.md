@@ -1,5 +1,11 @@
 # Fast-OCR
 
+## M4 · YAML 계측기 규칙 엔진
+
+[fastocr-rules](crates/fastocr-rules)는 [계측기 규칙 초안](config/gauge_rules.yaml)을 로드해 `fastocr-parse` 결과에 계측기 후보(`V.C`, `줄자`, `3차원`, `M.M`, `R.G`, `C.G`)와 검토 상태를 산정한다.
+예제 `apply_rules`는 저장된 OCR JSON에 `dimension`과 `rule_decision`을 추가해 출력하며, OCR·이미지 의존성을 포함하지 않는다.
+[M4 실행 방법과 검증 결과](docs/m4-report.md)
+
 ## M3 · 치수 문자열 파서
 
 [fastocr-parse](crates/fastocr-parse)는 단일 OCR 영역의 원문과 검출·인식 신뢰도를 보수적으로 해석해 치수 유형, 공칭값, 공차와 검토 사유를 반환한다.
