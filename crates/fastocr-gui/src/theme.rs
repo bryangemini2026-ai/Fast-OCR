@@ -15,6 +15,8 @@ pub struct Palette {
     pub card_bg: Color32,
     pub card_hover: Color32,
     pub border: Color32,
+    pub surface_subtle: Color32,
+    pub dim_overlay: Color32,
     pub text: Color32,
     pub muted: Color32,
     pub accent: Color32,
@@ -35,15 +37,17 @@ impl Palette {
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Light => Self {
-                canvas_bg: Color32::from_rgb(231, 236, 242),
-                panel_bg: Color32::from_rgb(246, 248, 251),
+                canvas_bg: Color32::from_rgb(220, 227, 236),
+                panel_bg: Color32::from_rgb(247, 249, 252),
                 card_bg: Color32::from_rgb(255, 255, 255),
-                card_hover: Color32::from_rgb(238, 244, 251),
-                border: Color32::from_rgb(211, 219, 230),
+                card_hover: Color32::from_rgb(237, 244, 252),
+                border: Color32::from_rgb(205, 215, 228),
+                surface_subtle: Color32::from_rgb(238, 243, 249),
+                dim_overlay: Color32::from_rgba_unmultiplied(15, 23, 42, 72),
                 text: Color32::from_rgb(22, 32, 46),
                 muted: Color32::from_rgb(91, 103, 122),
-                accent: Color32::from_rgb(15, 76, 129),
-                accent_bg: Color32::from_rgb(227, 239, 250),
+                accent: Color32::from_rgb(15, 82, 152),
+                accent_bg: Color32::from_rgb(226, 240, 253),
                 accent_text: Color32::WHITE,
                 auto: Color32::from_rgb(0, 114, 178),
                 auto_bg: Color32::from_rgb(227, 242, 250),
@@ -56,15 +60,17 @@ impl Palette {
                 danger_bg: Color32::from_rgb(253, 236, 236),
             },
             ThemeMode::Dark => Self {
-                canvas_bg: Color32::from_rgb(17, 22, 29),
-                panel_bg: Color32::from_rgb(24, 32, 43),
-                card_bg: Color32::from_rgb(32, 42, 55),
-                card_hover: Color32::from_rgb(41, 54, 71),
-                border: Color32::from_rgb(52, 67, 87),
+                canvas_bg: Color32::from_rgb(15, 20, 27),
+                panel_bg: Color32::from_rgb(22, 29, 39),
+                card_bg: Color32::from_rgb(30, 39, 54),
+                card_hover: Color32::from_rgb(39, 51, 69),
+                border: Color32::from_rgb(51, 65, 85),
+                surface_subtle: Color32::from_rgb(20, 27, 37),
+                dim_overlay: Color32::from_rgba_unmultiplied(5, 9, 15, 120),
                 text: Color32::from_rgb(236, 242, 248),
                 muted: Color32::from_rgb(154, 168, 188),
                 accent: Color32::from_rgb(56, 189, 248),
-                accent_bg: Color32::from_rgb(22, 50, 74),
+                accent_bg: Color32::from_rgb(18, 49, 74),
                 accent_text: Color32::from_rgb(11, 18, 27),
                 auto: Color32::from_rgb(56, 163, 224),
                 auto_bg: Color32::from_rgb(22, 50, 70),
@@ -139,14 +145,14 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     style.spacing.window_margin = egui::Margin::same(14);
     style.text_styles.insert(
         TextStyle::Heading,
-        FontId::new(17.5, FontFamily::Proportional),
+        FontId::new(17.0, FontFamily::Proportional),
     );
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+        .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
     style.text_styles.insert(
         TextStyle::Button,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(12.5, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Small,
@@ -154,7 +160,7 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     );
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::new(13.0, FontFamily::Monospace),
+        FontId::new(12.5, FontFamily::Monospace),
     );
 
     ctx.set_theme(egui_theme);
