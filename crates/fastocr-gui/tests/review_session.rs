@@ -1302,3 +1302,122 @@ fn boxed_critical_dimension_stays_vc_on_2mm_initial_and_live_reload() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn undo_rolls_back_deletes_multi_edits_manual_add_and_respects_cap() {
+    let dir = fresh_temp_dir("undo-stack");
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let tiff_path = dir.join("undo.tif");
+    write_two_page_tiff(&tiff_path);
+
+    let mut session =
+        ReviewSession::from_tiff(&tiff_path, rules_path, &rules, &MockEngine::new()).unwrap();
+    assert!(!session.can_undo());
+    assert_eq!(session.undo_len(), 0);
+    assert_eq!(session.undo(), None);
+    assert!(!session.dirty);
+
+    // 1. Delete #1 and #3 (after multi-select) -> undo restores order, selection, and dirty=false.
+    session.set_selected_items([1, 3], false);
+    assert_eq!(session.delete_items(0, &[1, 3]), 2);
+    assert_eq!(session.undo_len(), 1);
+    assert!(session.dirty);
+    assert_eq!(
+        session.document.pages[0]
+            .items
+            .iter()
+            .map(|it| it.id)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert!(session.undo().is_some());
+    assert_eq!(session.undo_len(), 0);
+    assert!(!session.dirty);
+    assert_eq!(
+        session.document.pages[0]
+            .items
+            .iter()
+            .map(|it| it.id)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert_eq!(session.selected_ids_sorted(), vec![1, 3]);
+
+    // 2. Batch gauge change creates 1 undo entry; undo restores original gauges for both items.
+    assert_eq!(
+        session.set_items_gauge(0, &[1, 3], Some("M.M".to_owned())),
+        2
+    );
+    assert_eq!(session.undo_len(), 1);
+    assert_eq!(
+        session.document.pages[0].items[0].gauge.as_deref(),
+        Some("M.M")
+    );
+    assert_eq!(
+        session.document.pages[0].items[2].gauge.as_deref(),
+        Some("M.M")
+    );
+    assert!(session.undo().is_some());
+    assert_eq!(
+        session.document.pages[0].items[0].gauge.as_deref(),
+        Some("R.G")
+    );
+    assert_eq!(
+        session.document.pages[0].items[2].gauge.as_deref(),
+        Some("V.C")
+    );
+
+    // 3. Batch confirm + batch unconfirm each create 1 undo step and roll back cleanly.
+    assert_eq!(
+        session.set_items_status(0, &[1, 3], InspectionStatus::Confirmed),
+        2
+    );
+    assert_eq!(session.undo_len(), 1);
+    assert_eq!(session.unconfirm_items(0, &[1, 3]), 2);
+    assert_eq!(session.undo_len(), 2);
+    assert!(session.undo().is_some());
+    assert_eq!(
+        session.document.pages[0].items[0].status,
+        InspectionStatus::Confirmed
+    );
+    assert_eq!(
+        session.document.pages[0].items[2].status,
+        InspectionStatus::Confirmed
+    );
+    assert!(session.undo().is_some());
+    assert_eq!(
+        session.document.pages[0].items[0].status,
+        InspectionStatus::Auto
+    );
+    assert_eq!(
+        session.document.pages[0].items[2].status,
+        InspectionStatus::Auto
+    );
+
+    // 4. Manual add pushes 1 undo entry; undo removes added item cleanly.
+    let added = session
+        .add_manual_item_from_bbox(0, (400.0, 200.0, 460.0, 230.0), None, None, None)
+        .unwrap();
+    assert_eq!(added.item_id, 4);
+    assert_eq!(session.document.pages[0].items.len(), 4);
+    assert!(session.undo().is_some());
+    assert_eq!(session.document.pages[0].items.len(), 3);
+
+    // 5. No-ops must NOT push redundant undo entries.
+    let before = session.undo_len();
+    assert_eq!(session.delete_items(0, &[999]), 0);
+    assert_eq!(session.set_items_gauge(0, &[1], Some("R.G".to_owned())), 0);
+    assert_eq!(session.unconfirm_items(0, &[1]), 0);
+    assert_eq!(session.undo_len(), before);
+
+    // 6. Undo history is capped at 64 entries.
+    session.clear_undo_history();
+    for idx in 0..70usize {
+        let g = if idx % 2 == 0 { "M.M" } else { "줄자" };
+        assert_eq!(session.set_items_gauge(0, &[1], Some(g.to_owned())), 1);
+    }
+    assert_eq!(session.undo_len(), 64);
+
+    let _ = fs::remove_dir_all(&dir);
+}

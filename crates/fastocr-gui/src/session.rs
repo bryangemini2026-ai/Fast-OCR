@@ -75,6 +75,19 @@ pub struct ExportSummary {
     pub confirmed_items: usize,
 }
 
+const MAX_UNDO_HISTORY: usize = 64;
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    label: String,
+    pages: Vec<PageAnnotation>,
+    current_page_idx: usize,
+    selected_item_id: Option<usize>,
+    selected_item_ids: BTreeSet<usize>,
+    is_marked: bool,
+    dirty: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualAddOutcome {
     pub item_id: usize,
@@ -95,6 +108,7 @@ pub struct ReviewSession {
     pub selected_item_ids: BTreeSet<usize>,
     pub filter: StatusFilter,
     pub dirty: bool,
+    undo_stack: Vec<UndoEntry>,
 }
 
 impl ReviewSession {
@@ -440,6 +454,7 @@ impl ReviewSession {
             selected_item_ids: BTreeSet::new(),
             filter: StatusFilter::All,
             dirty: false,
+            undo_stack: Vec::new(),
         })
     }
 
@@ -510,6 +525,7 @@ impl ReviewSession {
             selected_item_ids: initial_selected.into_iter().collect(),
             filter: StatusFilter::All,
             dirty: false,
+            undo_stack: Vec::new(),
         })
     }
 
@@ -539,6 +555,7 @@ impl ReviewSession {
             selected_item_ids: initial_selected.into_iter().collect(),
             filter: StatusFilter::All,
             dirty: false,
+            undo_stack: Vec::new(),
         })
     }
 
@@ -638,25 +655,140 @@ impl ReviewSession {
         summary
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn clear_undo_history(&mut self) {
+        self.undo_stack.clear();
+    }
+
+    fn push_undo_snapshot(&mut self, label: impl Into<String>) {
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(UndoEntry {
+            label: label.into(),
+            pages: self.document.pages.clone(),
+            current_page_idx: self.current_page_idx,
+            selected_item_id: self.selected_item_id,
+            selected_item_ids: self.selected_item_ids.clone(),
+            is_marked: self.is_marked,
+            dirty: self.dirty,
+        });
+    }
+
+    /// Roll back the most recent editing/deletion/addition action in this session.
+    pub fn undo(&mut self) -> Option<String> {
+        let entry = self.undo_stack.pop()?;
+        self.document.pages = entry.pages;
+        self.current_page_idx = entry
+            .current_page_idx
+            .min(self.document.pages.len().saturating_sub(1));
+        self.selected_item_id = entry.selected_item_id;
+        self.selected_item_ids = entry.selected_item_ids;
+        self.is_marked = entry.is_marked;
+        self.dirty = entry.dirty;
+        Some(entry.label)
+    }
+
+    pub fn set_items_gauge(
+        &mut self,
+        page_idx: usize,
+        ids: &[usize],
+        new_gauge: Option<String>,
+    ) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let normalized = new_gauge
+            .map(|g| g.trim().to_owned())
+            .filter(|g| !g.is_empty());
+        let id_set: BTreeSet<usize> = ids.iter().copied().collect();
+        let will_change = self
+            .document
+            .pages
+            .get(page_idx)
+            .map(|page| {
+                page.items
+                    .iter()
+                    .filter(|item| id_set.contains(&item.id) && item.gauge != normalized)
+                    .count()
+            })
+            .unwrap_or(0);
+        if will_change == 0 {
+            return 0;
+        }
+        self.push_undo_snapshot(format!("계측기 변경 ({will_change}건)"));
+        let Some(page) = self.document.pages.get_mut(page_idx) else {
+            return 0;
+        };
+        let mut changed = 0usize;
+        for item in &mut page.items {
+            if id_set.contains(&item.id) && item.gauge != normalized {
+                item.gauge = normalized.clone();
+                item.manual_override = item.gauge != item.auto_gauge;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.dirty = true;
+        }
+        changed
+    }
+
     pub fn set_item_gauge(
         &mut self,
         page_idx: usize,
         item_id: usize,
         new_gauge: Option<String>,
     ) -> bool {
-        let Some(item) = self.find_item_mut(page_idx, item_id) else {
-            return false;
-        };
-        let normalized = new_gauge
-            .map(|g| g.trim().to_owned())
-            .filter(|g| !g.is_empty());
-        if item.gauge == normalized {
-            return false;
+        self.set_items_gauge(page_idx, &[item_id], new_gauge) > 0
+    }
+
+    pub fn set_items_status(
+        &mut self,
+        page_idx: usize,
+        ids: &[usize],
+        status: InspectionStatus,
+    ) -> usize {
+        if ids.is_empty() {
+            return 0;
         }
-        item.gauge = normalized;
-        item.manual_override = item.gauge != item.auto_gauge;
-        self.dirty = true;
-        true
+        let id_set: BTreeSet<usize> = ids.iter().copied().collect();
+        let will_change = self
+            .document
+            .pages
+            .get(page_idx)
+            .map(|page| {
+                page.items
+                    .iter()
+                    .filter(|item| id_set.contains(&item.id) && item.status != status)
+                    .count()
+            })
+            .unwrap_or(0);
+        if will_change == 0 {
+            return 0;
+        }
+        self.push_undo_snapshot(format!("상태 변경 ({will_change}건)"));
+        let Some(page) = self.document.pages.get_mut(page_idx) else {
+            return 0;
+        };
+        let mut changed = 0usize;
+        for item in &mut page.items {
+            if id_set.contains(&item.id) && item.status != status {
+                item.status = status;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.dirty = true;
+        }
+        changed
     }
 
     pub fn set_item_status(
@@ -665,31 +797,47 @@ impl ReviewSession {
         item_id: usize,
         status: InspectionStatus,
     ) -> bool {
-        let Some(item) = self.find_item_mut(page_idx, item_id) else {
-            return false;
-        };
-        if item.status == status {
-            return false;
-        }
-        item.status = status;
-        self.dirty = true;
-        true
+        self.set_items_status(page_idx, &[item_id], status) > 0
     }
 
     pub fn set_item_note(&mut self, page_idx: usize, item_id: usize, note: Option<String>) -> bool {
+        let normalized = note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        let will_change = self
+            .document
+            .pages
+            .get(page_idx)
+            .and_then(|page| page.items.iter().find(|it| it.id == item_id))
+            .is_some_and(|item| item.inspector_note != normalized);
+        if !will_change {
+            return false;
+        }
+        self.push_undo_snapshot("메모 수정");
         let Some(item) = self.find_item_mut(page_idx, item_id) else {
             return false;
         };
-        let normalized = note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
-        if item.inspector_note == normalized {
-            return false;
-        }
         item.inspector_note = normalized;
         self.dirty = true;
         true
     }
 
     pub fn reset_item_to_auto(&mut self, page_idx: usize, item_id: usize) -> bool {
+        let will_change = self
+            .document
+            .pages
+            .get(page_idx)
+            .and_then(|page| page.items.iter().find(|it| it.id == item_id))
+            .is_some_and(|item| {
+                let auto_status = if item.review_reasons.is_empty() {
+                    InspectionStatus::Auto
+                } else {
+                    InspectionStatus::NeedsReview
+                };
+                item.gauge != item.auto_gauge || item.manual_override || item.status != auto_status
+            });
+        if !will_change {
+            return false;
+        }
+        self.push_undo_snapshot("자동 판정 복원");
         let Some(item) = self.find_item_mut(page_idx, item_id) else {
             return false;
         };
@@ -698,12 +846,50 @@ impl ReviewSession {
         } else {
             InspectionStatus::NeedsReview
         };
-        let changed =
-            item.gauge != item.auto_gauge || item.manual_override || item.status != auto_status;
         item.gauge = item.auto_gauge.clone();
         item.manual_override = false;
         item.status = auto_status;
-        if changed {
+        self.dirty = true;
+        true
+    }
+
+    pub fn unconfirm_items(&mut self, page_idx: usize, ids: &[usize]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let id_set: BTreeSet<usize> = ids.iter().copied().collect();
+        let will_change = self
+            .document
+            .pages
+            .get(page_idx)
+            .map(|page| {
+                page.items
+                    .iter()
+                    .filter(|item| {
+                        id_set.contains(&item.id) && item.status == InspectionStatus::Confirmed
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        if will_change == 0 {
+            return 0;
+        }
+        self.push_undo_snapshot(format!("확정 되돌리기 ({will_change}건)"));
+        let Some(page) = self.document.pages.get_mut(page_idx) else {
+            return 0;
+        };
+        let mut changed = 0usize;
+        for item in &mut page.items {
+            if id_set.contains(&item.id) && item.status == InspectionStatus::Confirmed {
+                item.status = if item.review_reasons.is_empty() && item.gauge.is_some() {
+                    InspectionStatus::Auto
+                } else {
+                    InspectionStatus::NeedsReview
+                };
+                changed += 1;
+            }
+        }
+        if changed > 0 {
             self.dirty = true;
         }
         changed
@@ -712,23 +898,24 @@ impl ReviewSession {
     /// Revert a `Confirmed` item back to editable state (`Auto` if no review reasons and gauge set,
     /// otherwise `NeedsReview`), keeping any chosen gauge and manual override flag.
     pub fn unconfirm_item(&mut self, page_idx: usize, item_id: usize) -> bool {
-        let Some(item) = self.find_item_mut(page_idx, item_id) else {
-            return false;
-        };
-        if item.status != InspectionStatus::Confirmed {
-            return false;
-        }
-        item.status = if item.review_reasons.is_empty() && item.gauge.is_some() {
-            InspectionStatus::Auto
-        } else {
-            InspectionStatus::NeedsReview
-        };
-        self.dirty = true;
-        true
+        self.unconfirm_items(page_idx, &[item_id]) > 0
     }
 
     /// Promote `Auto` items on the current page to `Confirmed`. `NeedsReview` is never auto-confirmed.
     pub fn confirm_current_page_auto(&mut self) -> usize {
+        let has_auto = self
+            .document
+            .pages
+            .get(self.current_page_idx)
+            .is_some_and(|page| {
+                page.items
+                    .iter()
+                    .any(|it| it.status == InspectionStatus::Auto)
+            });
+        if !has_auto {
+            return 0;
+        }
+        self.push_undo_snapshot("현재 쪽 일괄 확정");
         let Some(page) = self.document.pages.get_mut(self.current_page_idx) else {
             return 0;
         };
@@ -741,6 +928,15 @@ impl ReviewSession {
 
     /// Promote `Auto` items on all pages to `Confirmed`. `NeedsReview` is never auto-confirmed.
     pub fn confirm_all_auto(&mut self) -> usize {
+        let has_auto = self.document.pages.iter().any(|page| {
+            page.items
+                .iter()
+                .any(|it| it.status == InspectionStatus::Auto)
+        });
+        if !has_auto {
+            return 0;
+        }
+        self.push_undo_snapshot("전체 일괄 확정");
         let mut count = 0;
         for page in &mut self.document.pages {
             count += confirm_auto_in_page(page);
@@ -841,6 +1037,21 @@ impl ReviewSession {
             return 0;
         }
         let del_set: BTreeSet<usize> = ids.iter().copied().collect();
+        let would_remove = self
+            .document
+            .pages
+            .get(page_idx)
+            .map(|page| {
+                page.items
+                    .iter()
+                    .filter(|it| del_set.contains(&it.id))
+                    .count()
+            })
+            .unwrap_or(0);
+        if would_remove == 0 {
+            return 0;
+        }
+        self.push_undo_snapshot(format!("마킹 삭제 ({would_remove}건)"));
         let Some(page) = self.document.pages.get_mut(page_idx) else {
             return 0;
         };
@@ -1003,6 +1214,7 @@ impl ReviewSession {
 
         let recognized_text = item.raw_text.clone();
         let assigned_gauge = item.gauge.clone();
+        self.push_undo_snapshot("수동 마킹 추가");
         self.document.pages[page_idx].items.push(item);
         self.is_marked = true;
         self.dirty = true;

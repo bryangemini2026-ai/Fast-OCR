@@ -114,7 +114,9 @@ Fast-OCR Portable v$Version (Windows x64 오프라인 전용)
    - Enter             선택한 치수 확정(Confirmed)
    - 위/아래 방향키    치수 목록 이동
    - 좌/우 방향키      도면 페이지 이동
-   - F / V / H / T / 0   선택 확대 / 마킹 토글 / 집중 강조 / 배지 원문 표시 / 화면 맞춤
+   - F / O / H / T / 0   선택 확대 / 마킹 토글 / 집중 강조 / 배지 원문 표시 / 화면 맞춤
+   - Delete / Backspace  선택된 마킹 즉시 삭제 (팝업 없음)
+   - Ctrl + Z          마지막 마킹 삭제/수정 되돌리기 (롤백)
    - Ctrl + S          수정된 PNG / CSV / JSON 내보내기
 
 4. 주의

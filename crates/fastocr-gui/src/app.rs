@@ -107,13 +107,6 @@ struct PdfPasswordPrompt {
     wrong_password: bool,
 }
 
-#[derive(Clone)]
-struct DeleteConfirmPrompt {
-    page_idx: usize,
-    item_ids: Vec<usize>,
-    preview_lines: Vec<String>,
-}
-
 struct ListRow {
     id: usize,
     raw: String,
@@ -178,7 +171,6 @@ pub struct FastOcrApp {
     wheel_zoom_step_pct: f32,
     marquee_drag: Option<(Pos2, Pos2, bool)>,
     add_marking_drag: Option<(Pos2, Pos2)>,
-    confirm_delete_modal: Option<DeleteConfirmPrompt>,
     gauge_shortcuts: BTreeMap<String, char>,
     recording_shortcut_gauge: Option<String>,
     canvas_badge_menu: Option<(usize, usize)>,
@@ -272,7 +264,6 @@ impl FastOcrApp {
             wheel_zoom_step_pct: DEFAULT_WHEEL_ZOOM_STEP_PCT,
             marquee_drag: None,
             add_marking_drag: None,
-            confirm_delete_modal: None,
             gauge_shortcuts: initial_shortcuts,
             recording_shortcut_gauge: None,
             canvas_badge_menu: None,
@@ -545,6 +536,7 @@ impl FastOcrApp {
         // Reset existing items so live streaming reveals fresh page results cleanly.
         session.is_marked = false;
         session.clear_selection();
+        session.clear_undo_history();
         for page in &mut session.document.pages {
             page.items.clear();
         }
@@ -553,7 +545,6 @@ impl FastOcrApp {
         self.item_arrivals.clear();
         self.marquee_drag = None;
         self.add_marking_drag = None;
-        self.confirm_delete_modal = None;
         self.canvas_badge_menu = None;
         self.show_overlay = true;
         self.sidebar_tab = SidebarTab::Review;
@@ -985,7 +976,6 @@ impl FastOcrApp {
         self.item_arrivals.clear();
         self.marquee_drag = None;
         self.add_marking_drag = None;
-        self.confirm_delete_modal = None;
         self.canvas_badge_menu = None;
         self.hovered_list_item_id = None;
         self.scroll_list_to_selected = true;
@@ -1246,7 +1236,6 @@ impl FastOcrApp {
             self.loupe_cache = None;
             self.marquee_drag = None;
             self.add_marking_drag = None;
-            self.confirm_delete_modal = None;
             self.canvas_badge_menu = None;
             self.fit_next_frame = true;
             self.draft_key = None;
@@ -1254,12 +1243,12 @@ impl FastOcrApp {
         }
     }
 
-    fn request_delete_selected(&mut self) {
+    fn delete_selected_immediately(&mut self) {
         if self.is_busy() {
             return;
         }
         self.canvas_badge_menu = None;
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
         let page_idx = session.current_page_idx;
@@ -1267,27 +1256,51 @@ impl FastOcrApp {
         if item_ids.is_empty() {
             return;
         }
-        let Some(page) = session.document.pages.get(page_idx) else {
+        let removed = session.delete_items(page_idx, &item_ids);
+        if removed == 0 {
+            return;
+        }
+        for id in &item_ids {
+            self.item_arrivals.remove(&(page_idx, *id));
+        }
+        self.loupe_cache = None;
+        self.draft_key = None;
+        logger::log_info(&format!(
+            "마킹 즉시 삭제: page={} | removed={} | ids={:?}",
+            page_idx + 1,
+            removed,
+            item_ids
+        ));
+        self.status_message = format!("마킹 {removed}건 삭제됨 (Ctrl+Z로 되돌리기)");
+    }
+
+    fn undo_last_action(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        self.canvas_badge_menu = None;
+        let Some(session) = self.session.as_mut() else {
             return;
         };
-        let mut preview_lines: Vec<String> = item_ids
-            .iter()
-            .take(6)
-            .filter_map(|id| page.items.iter().find(|it| it.id == *id))
-            .map(|it| {
-                let raw = it.raw_text.as_deref().unwrap_or("(없음)");
-                let gauge = it.gauge.as_deref().unwrap_or("미할당");
-                format!("#{} · {} · {}", it.id, raw, gauge)
-            })
-            .collect();
-        if item_ids.len() > 6 {
-            preview_lines.push(format!("… 외 {}건", item_ids.len() - 6));
+        let prev_page_idx = session.current_page_idx;
+        match session.undo() {
+            Some(label) => {
+                if session.current_page_idx != prev_page_idx {
+                    self.main_texture = None;
+                    self.scaled_texture_logged_page = None;
+                    self.fit_next_frame = true;
+                }
+                self.loupe_cache = None;
+                self.draft_key = None;
+                self.scroll_list_to_selected = true;
+                let remain = session.undo_len();
+                logger::log_info(&format!("실행 취소(Ctrl+Z): {label} | 남은 이력={remain}"));
+                self.status_message = format!("되돌리기 완료: {label} (남은 이력 {remain}건)");
+            }
+            None => {
+                self.status_message = "되돌릴 작업 이력이 없습니다.".to_owned();
+            }
         }
-        self.confirm_delete_modal = Some(DeleteConfirmPrompt {
-            page_idx,
-            item_ids,
-            preview_lines,
-        });
     }
 
     fn configured_gauge_list(&self) -> Vec<String> {
@@ -1357,9 +1370,7 @@ impl FastOcrApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        for &id in &ids {
-            session.set_item_gauge(page_idx, id, normalized.clone());
-        }
+        session.set_items_gauge(page_idx, &ids, normalized.clone());
         self.custom_gauge_draft = normalized.clone().unwrap_or_default();
         self.draft_key = None;
         let label = normalized.as_deref().unwrap_or("미할당");
@@ -1496,13 +1507,11 @@ impl FastOcrApp {
         if self.is_busy()
             || self.show_help_modal
             || self.confirm_close_modal
-            || self.confirm_delete_modal.is_some()
             || self.pdf_password_modal.is_some()
         {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.show_help_modal = false;
                 self.confirm_close_modal = false;
-                self.confirm_delete_modal = None;
                 self.pdf_password_modal = None;
                 self.pdf_password_draft.clear();
             }
@@ -1521,6 +1530,10 @@ impl FastOcrApp {
             return;
         }
         if typing {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
+            self.undo_last_action();
             return;
         }
 
@@ -1576,7 +1589,7 @@ impl FastOcrApp {
                     .as_ref()
                     .is_some_and(|s| s.selected_count() > 0)
                 {
-                    self.request_delete_selected();
+                    self.delete_selected_immediately();
                 }
             } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.canvas_badge_menu = None;
@@ -1601,12 +1614,8 @@ impl FastOcrApp {
                     let ids = session.selected_ids_sorted();
                     let page_idx = session.current_page_idx;
                     if ids.len() > 1 {
-                        let mut changed = 0usize;
-                        for id in &ids {
-                            if session.set_item_status(page_idx, *id, InspectionStatus::Confirmed) {
-                                changed += 1;
-                            }
-                        }
+                        let changed =
+                            session.set_items_status(page_idx, &ids, InspectionStatus::Confirmed);
                         self.status_message = format!("선택 {changed}건 확정 완료");
                     } else if let Some(item_id) = ids.first().copied() {
                         session.set_item_status(page_idx, item_id, InspectionStatus::Confirmed);
@@ -2579,34 +2588,28 @@ impl FastOcrApp {
         if inline_confirm && let Some(session) = self.session.as_mut() {
             let ids = session.selected_ids_sorted();
             let pidx = session.current_page_idx;
-            let mut changed = 0usize;
-            for id in &ids {
-                if session.set_item_status(pidx, *id, InspectionStatus::Confirmed) {
-                    changed += 1;
-                }
-            }
+            let changed = session.set_items_status(pidx, &ids, InspectionStatus::Confirmed);
             self.status_message = if ids.len() > 1 {
                 format!("선택 {changed}건 확정 완료")
+            } else if let Some(first_id) = ids.first().copied() {
+                format!("항목 #{first_id} 확정 완료")
             } else {
-                format!("항목 #{} 확정 완료", ids[0])
+                String::new()
             };
         } else if inline_unconfirm && let Some(session) = self.session.as_mut() {
             let ids = session.selected_ids_sorted();
             let pidx = session.current_page_idx;
-            let mut reverted = 0usize;
-            for id in &ids {
-                if session.unconfirm_item(pidx, *id) {
-                    reverted += 1;
-                }
-            }
+            let reverted = session.unconfirm_items(pidx, &ids);
             self.status_message = if ids.len() > 1 {
                 format!("선택 {reverted}건 확정을 되돌렸습니다.")
+            } else if let Some(first_id) = ids.first().copied() {
+                format!("항목 #{first_id} 확정을 되돌렸습니다.")
             } else {
-                format!("항목 #{} 확정을 되돌렸습니다.", ids[0])
+                String::new()
             };
         }
         if inline_delete {
-            self.request_delete_selected();
+            self.delete_selected_immediately();
         } else if inline_clear && let Some(session) = self.session.as_mut() {
             session.clear_selection();
             self.draft_key = None;
@@ -2790,23 +2793,14 @@ impl FastOcrApp {
                 self.apply_gauge_to_selected(new_gauge);
             }
             if request_confirm && let Some(session) = self.session.as_mut() {
-                let mut changed = 0usize;
-                for id in &selected_ids {
-                    if session.set_item_status(page_idx, *id, InspectionStatus::Confirmed) {
-                        changed += 1;
-                    }
-                }
+                let changed =
+                    session.set_items_status(page_idx, &selected_ids, InspectionStatus::Confirmed);
                 self.status_message = format!("선택 {changed}건 확정 완료");
             } else if request_unconfirm && let Some(session) = self.session.as_mut() {
-                let mut reverted = 0usize;
-                for id in &selected_ids {
-                    if session.unconfirm_item(page_idx, *id) {
-                        reverted += 1;
-                    }
-                }
+                let reverted = session.unconfirm_items(page_idx, &selected_ids);
                 self.status_message = format!("선택 {reverted}건 확정을 되돌렸습니다.");
             } else if request_del {
-                self.request_delete_selected();
+                self.delete_selected_immediately();
             } else if request_clear && let Some(session) = self.session.as_mut() {
                 session.clear_selection();
                 self.draft_key = None;
@@ -2905,7 +2899,9 @@ impl FastOcrApp {
                                         .add(Button::new(
                                             RichText::new("삭제").size(11.5).color(pal.danger),
                                         ))
-                                        .on_hover_text("선택된 마킹 삭제 (Del / Backspace)")
+                                        .on_hover_text(
+                                            "선택된 마킹 즉시 삭제 (Del / Backspace · Ctrl+Z 복구)",
+                                        )
                                         .clicked()
                                     {
                                         delete_requested = true;
@@ -3184,7 +3180,7 @@ impl FastOcrApp {
             self.focus_selected_item();
         }
         if delete_requested {
-            self.request_delete_selected();
+            self.delete_selected_immediately();
         }
     }
 
@@ -4796,16 +4792,11 @@ impl FastOcrApp {
                         } else if do_confirm {
                             if let Some(session) = self.session.as_mut() {
                                 let ids = session.selected_ids_sorted();
-                                let mut changed = 0usize;
-                                for id in &ids {
-                                    if session.set_item_status(
-                                        page_idx,
-                                        *id,
-                                        InspectionStatus::Confirmed,
-                                    ) {
-                                        changed += 1;
-                                    }
-                                }
+                                let changed = session.set_items_status(
+                                    page_idx,
+                                    &ids,
+                                    InspectionStatus::Confirmed,
+                                );
                                 self.status_message = if ids.len() > 1 {
                                     format!("선택 {changed}건 확정 완료")
                                 } else {
@@ -4815,7 +4806,7 @@ impl FastOcrApp {
                             self.canvas_badge_menu = None;
                         } else if do_delete {
                             self.canvas_badge_menu = None;
-                            self.request_delete_selected();
+                            self.delete_selected_immediately();
                         } else if do_clear {
                             if let Some(session) = self.session.as_mut() {
                                 session.clear_selection();
@@ -4896,10 +4887,8 @@ impl FastOcrApp {
                                     "Alt + 드래그",
                                     "우측 도면 영역 지정해 수동 마킹 추가 (단건 OCR)",
                                 ),
-                                (
-                                    "Delete / Backspace",
-                                    "선택된 마킹 삭제 (확인 팝업 · Enter 삭제)",
-                                ),
+                                ("Delete / Backspace", "선택된 마킹 즉시 삭제 (팝업 없음)"),
+                                ("Ctrl + Z", "마지막 마킹 삭제/수정 되돌리기 (롤백)"),
                                 (
                                     "마우스 휠 / 드래그 / 더블클릭",
                                     "줌(휠 감도 1~25% 조절) / 팬 / 화면 맞춤(0)",
@@ -4936,87 +4925,6 @@ impl FastOcrApp {
                     );
                 });
             self.show_help_modal = open;
-        }
-
-        if let Some(prompt) = self.confirm_delete_modal.clone() {
-            let count = prompt.item_ids.len();
-            let mut action = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-                Some(true)
-            } else {
-                None
-            };
-            egui::Window::new("마킹 삭제 확인")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(format!("선택한 마킹 {count}건을 삭제하시겠습니까?"))
-                            .strong()
-                            .size(13.5),
-                    );
-                    ui.add_space(6.0);
-                    Frame::NONE
-                        .fill(pal.surface_subtle)
-                        .stroke(Stroke::new(1.0, pal.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_min_width(280.0);
-                            for line in &prompt.preview_lines {
-                                ui.label(RichText::new(line).monospace().size(11.5));
-                            }
-                        });
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("삭제된 마킹은 내보내기(PNG·CSV·JSON)에서도 제외됩니다.")
-                            .size(12.0)
-                            .color(pal.muted),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(format!("삭제 ({count}건 · Enter)"))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(pal.danger),
-                            )
-                            .clicked()
-                        {
-                            action = Some(true);
-                        }
-                        if ui.button("취소 (Esc)").clicked() {
-                            action = Some(false);
-                        }
-                    });
-                });
-            match action {
-                Some(true) => {
-                    if let Some(session) = self.session.as_mut() {
-                        let removed = session.delete_items(prompt.page_idx, &prompt.item_ids);
-                        for id in &prompt.item_ids {
-                            self.item_arrivals.remove(&(prompt.page_idx, *id));
-                        }
-                        self.loupe_cache = None;
-                        self.draft_key = None;
-                        logger::log_info(&format!(
-                            "마킹 삭제 완료: page={} | removed={} | ids={:?}",
-                            prompt.page_idx + 1,
-                            removed,
-                            prompt.item_ids
-                        ));
-                        self.status_message = format!("선택된 마킹 {removed}건을 삭제했습니다.");
-                    }
-                    self.confirm_delete_modal = None;
-                }
-                Some(false) => {
-                    self.confirm_delete_modal = None;
-                }
-                None => {}
-            }
         }
 
         if self.confirm_close_modal {
