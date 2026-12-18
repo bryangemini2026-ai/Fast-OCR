@@ -1428,9 +1428,14 @@ name = "fastocr-preprocess"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "fax",
+ "flate2",
  "image",
  "thiserror 2.0.21",
  "tiff",
+ "weezl",
+ "windows",
+ "zune-jpeg",
 ]
 
 [[package]]

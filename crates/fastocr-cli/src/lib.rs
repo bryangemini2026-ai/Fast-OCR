@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::OcrEngine;
 use fastocr_parse::{ParsedDimension, parse_dimension};
-use fastocr_preprocess::pages;
+use fastocr_preprocess::pages_with_password;
 use fastocr_render::{
     ADVISORY_NOTICE, AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus,
     PageAnnotation, Point, RenderOptions, render_page_overlay, write_csv_file,
@@ -28,6 +28,7 @@ pub struct RunArgs {
     pub rules_path: PathBuf,
     pub assets_dir: PathBuf,
     pub font_path: Option<PathBuf>,
+    pub pdf_password: Option<String>,
     pub force: bool,
 }
 
@@ -65,17 +66,18 @@ pub fn usage_text() -> &'static str {
 Fast-OCR — 도면 치수 OCR 및 계측기 후보 판정 CLI (자동 판정은 참고용)
 
 사용법:
-  fastocr run --input <TIFF>... --output <DIR> [옵션]
+  fastocr run --input <FILE>... --output <DIR> [옵션]
   fastocr update --bundle <DIR> [--target <DIR>] [--verify-only] [--overwrite-config]
   fastocr update --url <HTTPS_URL>
   fastocr --help
 
 run 옵션:
-  --input <PATH>        입력 .tif/.tiff 파일 (다중 지정 시 반복 가능)
+  --input <PATH>        입력 도면 파일(TIFF/PDF/PNG/JPG 등, 다중 지정 시 반복 가능)
   --output <DIR>        출력 디렉터리 (page-NNNN.png, results.csv, results.json)
   --rules <YAML>        계측기 규칙 YAML 경로 (기본값: config/gauge_rules.yaml)
   --assets <DIR>        오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: local-assets)
   --font <TTF>          라벨 렌더링용 TrueType 폰트 경로 (기본값: 시스템 malgun.ttf)
+  --pdf-password <PW>   암호화된 PDF 열기 암호
   --force               비어 있지 않은 출력 디렉터리 덮어쓰기 허용
 
 update 옵션:
@@ -92,16 +94,17 @@ update 옵션:
 Fast-OCR — 도면 치수 OCR 및 계측기 후보 판정 CLI (자동 판정은 참고용)
 
 사용법:
-  fastocr run --input <TIFF>... --output <DIR> [옵션]
+  fastocr run --input <FILE>... --output <DIR> [옵션]
   fastocr update --bundle <DIR> [--target <DIR>] [--verify-only] [--overwrite-config]
   fastocr --help
 
 run 옵션:
-  --input <PATH>        입력 .tif/.tiff 파일 (다중 지정 시 반복 가능)
+  --input <PATH>        입력 도면 파일(TIFF/PDF/PNG/JPG 등, 다중 지정 시 반복 가능)
   --output <DIR>        출력 디렉터리 (page-NNNN.png, results.csv, results.json)
   --rules <YAML>        계측기 규칙 YAML 경로 (기본값: config/gauge_rules.yaml)
   --assets <DIR>        오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: local-assets)
   --font <TTF>          라벨 렌더링용 TrueType 폰트 경로 (기본값: 시스템 malgun.ttf)
+  --pdf-password <PW>   암호화된 PDF 열기 암호
   --force               비어 있지 않은 출력 디렉터리 덮어쓰기 허용
 
 update 옵션:
@@ -139,6 +142,7 @@ fn parse_run_args(mut iter: impl Iterator<Item = OsString>) -> Result<Command> {
     let mut rules_path: Option<PathBuf> = None;
     let mut assets_dir: Option<PathBuf> = None;
     let mut font_path: Option<PathBuf> = None;
+    let mut pdf_password: Option<String> = None;
     let mut force = false;
 
     while let Some(arg) = iter.next() {
@@ -171,12 +175,22 @@ fn parse_run_args(mut iter: impl Iterator<Item = OsString>) -> Result<Command> {
                 }
                 font_path = Some(PathBuf::from(next_value(&mut iter, "--font")?));
             }
+            "--pdf-password" => {
+                if pdf_password.is_some() {
+                    bail!("--pdf-password 옵션은 한 번만 지정할 수 있습니다.");
+                }
+                let raw = next_value(&mut iter, "--pdf-password")?;
+                let pw = raw.into_string().map_err(|_| {
+                    anyhow::anyhow!("--pdf-password 값은 유효한 UTF-8 문자열이어야 합니다.")
+                })?;
+                pdf_password = Some(pw);
+            }
             other => bail!("알 수 없는 옵션 '{other}'. `fastocr --help`를 확인하세요."),
         }
     }
 
     if inputs.is_empty() {
-        bail!("--input <TIFF>를 하나 이상 지정하세요.");
+        bail!("--input <FILE>를 하나 이상 지정하세요.");
     }
     let output_dir = output_dir.context("--output <DIR>를 지정하세요.")?;
 
@@ -186,6 +200,7 @@ fn parse_run_args(mut iter: impl Iterator<Item = OsString>) -> Result<Command> {
         rules_path: rules_path.unwrap_or_else(|| PathBuf::from(DEFAULT_RULES_PATH)),
         assets_dir: assets_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_ASSETS_DIR)),
         font_path,
+        pdf_password,
         force,
     }))
 }
@@ -269,6 +284,29 @@ pub fn run_pipeline(
     output_dir: &Path,
     force: bool,
 ) -> Result<Vec<DocumentSummary>> {
+    run_pipeline_with_password(
+        engine,
+        rules,
+        font,
+        inputs,
+        rules_label,
+        output_dir,
+        force,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_pipeline_with_password(
+    engine: &dyn OcrEngine,
+    rules: &RuleEngine,
+    font: &FontFace,
+    inputs: &[PathBuf],
+    rules_label: &str,
+    output_dir: &Path,
+    force: bool,
+    pdf_password: Option<&str>,
+) -> Result<Vec<DocumentSummary>> {
     if inputs.is_empty() {
         bail!("입력 파일이 비어 있습니다.");
     }
@@ -280,8 +318,15 @@ pub fn run_pipeline(
 
     let mut summaries = Vec::with_capacity(inputs.len());
     for (input_path, target_dir) in inputs.iter().zip(targets.iter()) {
-        let summary =
-            process_single_document(engine, rules, font, input_path, rules_label, target_dir)?;
+        let summary = process_single_document(
+            engine,
+            rules,
+            font,
+            input_path,
+            rules_label,
+            target_dir,
+            pdf_password,
+        )?;
         summaries.push(summary);
     }
 
@@ -403,9 +448,10 @@ fn process_single_document(
     input_path: &Path,
     rules_label: &str,
     target_dir: &Path,
+    pdf_password: Option<&str>,
 ) -> Result<DocumentSummary> {
     let file = File::open(input_path)
-        .with_context(|| format!("입력 TIFF를 열 수 없습니다: {}", input_path.display()))?;
+        .with_context(|| format!("입력 도면 파일을 열 수 없습니다: {}", input_path.display()))?;
     let mut guard = CleanupGuard::new();
     guard.ensure_dir(target_dir)?;
 
@@ -416,11 +462,11 @@ fn process_single_document(
 
     let render_options = RenderOptions::default();
 
-    for page_result in pages(file)? {
+    for page_result in pages_with_password(file, pdf_password)? {
         let page = page_result?;
         let regions = engine
             .recognize(&page.image)
-            .with_context(|| format!("TIFF {}페이지 OCR 실패", page.number))?;
+            .with_context(|| format!("{}페이지 OCR 실패", page.number))?;
 
         let parsed_dims: Vec<ParsedDimension<'_>> = regions
             .iter()
