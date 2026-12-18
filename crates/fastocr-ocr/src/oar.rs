@@ -426,11 +426,13 @@ fn restore_hangul_spaces_from_pixels(text: &str, crop: &RgbImage) -> String {
         }
         let expected_x = min_x as f32 + ink_span * (cum_weight / total_weight);
         let radius = (0.20 * ink_span).max(4.0);
-        let lo = ((expected_x - radius).floor() as isize).max(min_x as isize) as usize;
+        let lo = (((expected_x - radius).floor() as isize).max(min_x as isize) as usize).min(max_x);
         let hi = ((expected_x + radius).ceil() as isize).min(max_x as isize) as usize;
-        let max_gap = widest_blank_run(&col_has_ink[lo..=hi]);
-        if (max_gap as f32) >= 0.24 * ink_h {
-            out.push(' ');
+        if lo <= hi && hi < col_has_ink.len() {
+            let max_gap = widest_blank_run(&col_has_ink[lo..=hi]);
+            if (max_gap as f32) >= 0.24 * ink_h {
+                out.push(' ');
+            }
         }
     }
     out

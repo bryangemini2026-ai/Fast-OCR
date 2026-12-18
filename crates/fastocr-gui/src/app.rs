@@ -342,38 +342,56 @@ impl FastOcrApp {
         self.last_error = None;
         self.status_message = format!("도면 파일 불러오는 중: {target_name}");
 
-        thread::spawn(move || {
-            let outcome = (|| -> anyhow::Result<ReviewSession> {
-                let rules = RuleEngine::from_yaml_file(&rules_path)?;
-                ReviewSession::open_unmarked_with_password(
-                    &drawing_path,
-                    rules_path,
-                    &rules,
-                    pdf_password.as_deref(),
-                )
-            })();
-            if let Err(err) = &outcome {
-                let pw_status = err.chain().find_map(|cause| match cause
-                    .downcast_ref::<fastocr_preprocess::DecodeError>(
-                ) {
-                    Some(fastocr_preprocess::DecodeError::WrongPassword) => Some(true),
-                    Some(fastocr_preprocess::DecodeError::PasswordRequired) => Some(false),
-                    _ => None,
-                });
-                if let Some(wrong_password) = pw_status {
-                    let _ = tx.send(LoadEvent::PasswordNeeded {
-                        path: target_for_pw,
-                        wrong_password,
-                    });
-                    ctx_clone.request_repaint();
-                    return;
+        let worker = move || {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (|| -> anyhow::Result<ReviewSession> {
+                    let rules = RuleEngine::from_yaml_file(&rules_path)?;
+                    ReviewSession::open_unmarked_with_password(
+                        &drawing_path,
+                        rules_path,
+                        &rules,
+                        pdf_password.as_deref(),
+                    )
+                })()
+            }));
+            match caught {
+                Ok(outcome) => {
+                    if let Err(err) = &outcome {
+                        let pw_status = err.chain().find_map(|cause| {
+                            match cause.downcast_ref::<fastocr_preprocess::DecodeError>() {
+                                Some(fastocr_preprocess::DecodeError::WrongPassword) => Some(true),
+                                Some(fastocr_preprocess::DecodeError::PasswordRequired) => {
+                                    Some(false)
+                                }
+                                _ => None,
+                            }
+                        });
+                        if let Some(wrong_password) = pw_status {
+                            let _ = tx.send(LoadEvent::PasswordNeeded {
+                                path: target_for_pw,
+                                wrong_password,
+                            });
+                            ctx_clone.request_repaint();
+                            return;
+                        }
+                    }
+                    let _ = tx.send(LoadEvent::Finished(Box::new(
+                        outcome.map_err(|err| format!("{err:#}")),
+                    )));
+                }
+                Err(payload) => {
+                    let msg = panic_payload_message(payload);
+                    let _ = tx.send(LoadEvent::Finished(Box::new(Err(format!(
+                        "내부 오류(패닉): {msg}"
+                    )))));
                 }
             }
-            let _ = tx.send(LoadEvent::Finished(Box::new(
-                outcome.map_err(|err| format!("{err:#}")),
-            )));
             ctx_clone.request_repaint();
-        });
+        };
+        if let Err(err) = spawn_worker("fastocr-load", worker) {
+            self.pending_load = None;
+            self.set_error(err);
+        }
     }
 
     fn start_marking(&mut self, ctx: &egui::Context) {
@@ -431,46 +449,60 @@ impl FastOcrApp {
         });
         self.status_message = "계측기 마킹을 시작합니다...".to_owned();
 
-        thread::spawn(move || {
-            let outcome = (|| -> anyhow::Result<Arc<OarEngine>> {
-                let _ = tx.send(MarkingEvent::LoadingModel);
-                ctx_clone.request_repaint();
-
-                let rules = RuleEngine::from_yaml_file(&rules_path)?;
-                let engine = match reusable_engine {
-                    Some(existing) => existing,
-                    None => Arc::new(OarEngine::load(&assets_dir)?),
-                };
-
-                for (page_idx, loaded_page, dpi) in page_inputs {
-                    let _ = tx.send(MarkingEvent::ScanningPage {
-                        page_idx,
-                        total_pages,
-                    });
+        let worker = move || {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (|| -> anyhow::Result<Arc<OarEngine>> {
+                    let _ = tx.send(MarkingEvent::LoadingModel);
                     ctx_clone.request_repaint();
 
-                    let page_annotation =
-                        ReviewSession::recognize_page(&loaded_page, dpi, &rules, engine.as_ref())?;
-                    let _ = tx.send(MarkingEvent::PageMarked {
-                        page_idx,
-                        page_annotation,
-                    });
-                    ctx_clone.request_repaint();
-                }
+                    let rules = RuleEngine::from_yaml_file(&rules_path)?;
+                    let engine = match reusable_engine {
+                        Some(existing) => existing,
+                        None => Arc::new(OarEngine::load(&assets_dir)?),
+                    };
 
-                Ok(engine)
-            })();
+                    for (page_idx, loaded_page, dpi) in page_inputs {
+                        let _ = tx.send(MarkingEvent::ScanningPage {
+                            page_idx,
+                            total_pages,
+                        });
+                        ctx_clone.request_repaint();
 
-            match outcome {
-                Ok(engine) => {
+                        let page_annotation = ReviewSession::recognize_page(
+                            &loaded_page,
+                            dpi,
+                            &rules,
+                            engine.as_ref(),
+                        )?;
+                        let _ = tx.send(MarkingEvent::PageMarked {
+                            page_idx,
+                            page_annotation,
+                        });
+                        ctx_clone.request_repaint();
+                    }
+
+                    Ok(engine)
+                })()
+            }));
+
+            match caught {
+                Ok(Ok(engine)) => {
                     let _ = tx.send(MarkingEvent::Finished(engine));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = tx.send(MarkingEvent::Failed(format!("{err:#}")));
+                }
+                Err(payload) => {
+                    let msg = panic_payload_message(payload);
+                    let _ = tx.send(MarkingEvent::Failed(format!("내부 오류(패닉): {msg}")));
                 }
             }
             ctx_clone.request_repaint();
-        });
+        };
+        if let Err(err) = spawn_worker("fastocr-marking", worker) {
+            self.pending_marking = None;
+            self.set_error(err);
+        }
     }
 
     fn poll_background_jobs(&mut self, ctx: &egui::Context) {
@@ -543,22 +575,14 @@ impl FastOcrApp {
         let mut clear_job = false;
         let mut cached_engine_update: Option<Arc<OarEngine>> = None;
         let mut error_msg: Option<String> = None;
-        let mut events = Vec::new();
 
-        if let Some(job) = self.pending_marking.as_ref() {
-            loop {
-                match job.rx.try_recv() {
-                    Ok(ev) => events.push(ev),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        error_msg = Some(
-                            "계측기 마킹 작업 스레드가 예기치 않게 종료되었습니다.".to_owned(),
-                        );
-                        clear_job = true;
-                        break;
-                    }
-                }
-            }
+        let (events, unexpected_disconnect) = match self.pending_marking.as_ref() {
+            Some(job) => drain_marking_rx(&job.rx),
+            None => (Vec::new(), false),
+        };
+        if unexpected_disconnect {
+            error_msg = Some("계측기 마킹 작업 스레드가 예기치 않게 종료되었습니다.".to_owned());
+            clear_job = true;
         }
 
         let now = ctx.input(|i| i.time);
@@ -628,6 +652,7 @@ impl FastOcrApp {
 
         if let Some(engine) = cached_engine_update {
             self.cached_engine = Some((self.assets_dir.clone(), engine));
+            self.last_error = None;
             if let Some(session) = self.session.as_mut() {
                 session.is_marked = true;
                 if session.document.pages.len() > 1 && session.current_page_idx != 0 {
@@ -3183,5 +3208,71 @@ fn format_conf(score: Option<f32>) -> String {
     match score {
         Some(v) if v.is_finite() => format!("{v:.3}"),
         _ => "없음".to_owned(),
+    }
+}
+
+fn drain_marking_rx(rx: &Receiver<MarkingEvent>) -> (Vec<MarkingEvent>, bool) {
+    let mut events = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(ev) => {
+                let is_terminal = matches!(ev, MarkingEvent::Finished(_) | MarkingEvent::Failed(_));
+                events.push(ev);
+                if is_terminal {
+                    return (events, false);
+                }
+            }
+            Err(TryRecvError::Empty) => return (events, false),
+            Err(TryRecvError::Disconnected) => return (events, true),
+        }
+    }
+}
+
+fn spawn_worker(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(f)
+        .map(|_| ())
+        .map_err(|err| format!("작업 스레드 시작 실패: {err}"))
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "알 수 없는 패닉".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_marking_rx_preserves_terminal_event_after_sender_drops() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(MarkingEvent::LoadingModel).unwrap();
+        tx.send(MarkingEvent::Failed("bad asset".to_owned()))
+            .unwrap();
+        drop(tx);
+
+        let (events, unexpected_disconnect) = drain_marking_rx(&rx);
+        assert!(!unexpected_disconnect);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[1], MarkingEvent::Failed(msg) if msg == "bad asset"));
+    }
+
+    #[test]
+    fn drain_marking_rx_reports_disconnect_when_worker_drops_without_terminal_event() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(MarkingEvent::LoadingModel).unwrap();
+        drop(tx);
+
+        let (events, unexpected_disconnect) = drain_marking_rx(&rx);
+        assert!(unexpected_disconnect);
+        assert_eq!(events.len(), 1);
     }
 }
