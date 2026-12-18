@@ -787,7 +787,7 @@ pub fn paint_item_polygon(
         return;
     }
 
-    let base_color = pal.status_fg(item.status);
+    let base_color = pal.gauge_color(item.gauge.as_deref());
     let draw_color = scale_color_alpha(base_color, ease);
 
     let points: Vec<Pos2> = item

@@ -9,7 +9,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::OcrEngine;
 use fastocr_parse::{
-    ParsedDimension, is_border_position_label, is_dimension_related, parse_dimension,
+    ParsedDimension, TextRegionBox, detect_notes_zones, is_border_position_label,
+    is_dimension_related, parse_dimension, promote_adjacent_gdt_frames,
 };
 use fastocr_preprocess::pages_with_password;
 use fastocr_render::{
@@ -470,7 +471,34 @@ fn process_single_document(
             .recognize(&page.image)
             .with_context(|| format!("{}페이지 OCR 실패", page.number))?;
 
-        let parsed_dims: Vec<ParsedDimension<'_>> = regions
+        let all_boxes: Vec<TextRegionBox<'_>> = regions
+            .iter()
+            .map(|r| {
+                let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                );
+                let mut any = false;
+                for pt in &r.polygon {
+                    if pt.x.is_finite() && pt.y.is_finite() {
+                        any = true;
+                        min_x = min_x.min(pt.x);
+                        min_y = min_y.min(pt.y);
+                        max_x = max_x.max(pt.x);
+                        max_y = max_y.max(pt.y);
+                    }
+                }
+                let bbox = if any {
+                    (min_x, min_y, max_x, max_y)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+                (r.text.as_deref(), bbox)
+            })
+            .collect();
+        let mut parsed_dims: Vec<ParsedDimension<'_>> = regions
             .iter()
             .map(|r| {
                 parse_dimension(
@@ -480,7 +508,13 @@ fn process_single_document(
                 )
             })
             .collect();
+        promote_adjacent_gdt_frames(&all_boxes, &mut parsed_dims);
         let decisions = rules.evaluate_page(&parsed_dims);
+        let notes_zones = detect_notes_zones(
+            &all_boxes,
+            page.image.width() as f32,
+            page.image.height() as f32,
+        );
 
         let mut items = Vec::with_capacity(regions.len());
         for ((region, parsed), decision) in
@@ -489,7 +523,10 @@ fn process_single_document(
             let n = region.polygon.len().max(1) as f64;
             let cx = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
             let cy = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
-            if !is_dimension_related(parsed)
+            if notes_zones
+                .iter()
+                .any(|zone| zone.contains_center(cx as f32, cy as f32))
+                || !is_dimension_related(parsed)
                 || is_border_position_label(
                     region.text.as_deref(),
                     cx,

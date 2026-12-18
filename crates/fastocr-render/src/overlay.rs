@@ -4,12 +4,39 @@ use image::{Rgb, RgbImage};
 
 use crate::{AnnotationItem, FontFace, InspectionStatus, Point};
 
-const AUTO_COLOR: Rgb<u8> = Rgb([0, 114, 178]);
-const NEEDS_REVIEW_COLOR: Rgb<u8> = Rgb([213, 94, 0]);
-const CONFIRMED_COLOR: Rgb<u8> = Rgb([0, 158, 115]);
 const WHITE: Rgb<u8> = Rgb([255, 255, 255]);
 const LEGEND_TEXT_COLOR: Rgb<u8> = Rgb([30, 30, 30]);
 const LEGEND_BORDER_COLOR: Rgb<u8> = Rgb([90, 90, 90]);
+const CANONICAL_GAUGE_ORDER: [&str; 6] = ["V.C", "M.M", "R.G", "C.G", "3차원", "줄자"];
+const CUSTOM_GAUGE_PALETTE: [[u8; 3]; 6] = [
+    [15, 118, 110],
+    [67, 56, 202],
+    [147, 51, 234],
+    [161, 98, 7],
+    [3, 105, 161],
+    [159, 18, 57],
+];
+
+/// Canonical high-contrast RGB color for each gauge (white foreground text legible on all entries).
+pub fn gauge_rgb(gauge: Option<&str>) -> [u8; 3] {
+    match gauge.map(str::trim).filter(|g| !g.is_empty()) {
+        Some("V.C") => [2, 119, 189],
+        Some("M.M") => [198, 40, 40],
+        Some("R.G") => [21, 128, 61],
+        Some("C.G") => [180, 83, 9],
+        Some("3차원") => [124, 58, 237],
+        Some("줄자") => [190, 24, 93],
+        Some(other) => {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in other.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            CUSTOM_GAUGE_PALETTE[(hash as usize) % CUSTOM_GAUGE_PALETTE.len()]
+        }
+        None => [100, 116, 139],
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
@@ -129,7 +156,7 @@ pub fn render_page_overlay(
 
     if options.draw_legend {
         let existing_flat: Vec<Rect> = dim_obstacles.iter().flatten().copied().collect();
-        let legend_rect = draw_legend(&mut canvas, font, font_size, &existing_flat);
+        let legend_rect = draw_legend(&mut canvas, font, font_size, items, &existing_flat);
         legend_obstacle = legend_rect.map(|r| r.padded(4));
     }
 
@@ -152,7 +179,7 @@ pub fn render_page_overlay(
     let _ = &mut dim_obstacles;
 
     for (idx, (item, maybe_bbox)) in items.iter().zip(item_boxes.iter()).enumerate() {
-        let color = status_color(item.status);
+        let color = Rgb(gauge_rgb(item.gauge.as_deref()));
         draw_polygon_outline(&mut canvas, &item.polygon, color);
 
         let Some(bbox) = *maybe_bbox else {
@@ -243,14 +270,6 @@ pub fn render_page_overlay(
     }
 
     canvas
-}
-
-fn status_color(status: InspectionStatus) -> Rgb<u8> {
-    match status {
-        InspectionStatus::Auto => AUTO_COLOR,
-        InspectionStatus::NeedsReview => NEEDS_REVIEW_COLOR,
-        InspectionStatus::Confirmed => CONFIRMED_COLOR,
-    }
 }
 
 fn badge_label(item: &AnnotationItem) -> String {
@@ -491,6 +510,7 @@ fn draw_legend(
     canvas: &mut RgbImage,
     font: &FontFace,
     badge_font_size: f32,
+    items: &[AnnotationItem],
     occupied: &[Rect],
 ) -> Option<Rect> {
     let img_w = i32::try_from(canvas.width()).unwrap_or(i32::MAX);
@@ -499,11 +519,31 @@ fn draw_legend(
     let scale = PxScale::from(legend_size);
     let font_ref = font.as_font();
 
-    let entries = [
-        (AUTO_COLOR, "Auto"),
-        (NEEDS_REVIEW_COLOR, "검토필요"),
-        (CONFIRMED_COLOR, "확정"),
-    ];
+    let mut entries: Vec<(Rgb<u8>, String)> = Vec::new();
+    for canonical in CANONICAL_GAUGE_ORDER {
+        if items
+            .iter()
+            .any(|it| it.gauge.as_deref() == Some(canonical))
+        {
+            entries.push((Rgb(gauge_rgb(Some(canonical))), canonical.to_owned()));
+        }
+    }
+    for item in items {
+        if let Some(g) = item.gauge.as_deref()
+            && !CANONICAL_GAUGE_ORDER.contains(&g)
+            && !entries.iter().any(|(_, name)| name == g)
+        {
+            entries.push((Rgb(gauge_rgb(Some(g))), g.to_owned()));
+        }
+    }
+    if items.iter().any(|it| it.gauge.is_none()) {
+        entries.push((Rgb(gauge_rgb(None)), "미할당".to_owned()));
+    }
+    if entries.is_empty() {
+        for canonical in CANONICAL_GAUGE_ORDER {
+            entries.push((Rgb(gauge_rgb(Some(canonical))), canonical.to_owned()));
+        }
+    }
     let suffix = "| 자동 판정은 참고용";
     let swatch = (legend_size * 0.68).round().clamp(10.0, 14.0) as i32;
     let pad_x = 10;
@@ -512,7 +552,7 @@ fn draw_legend(
 
     let mut content_w = 0;
     let mut max_h = swatch;
-    for (_, text) in entries {
+    for (_, text) in &entries {
         let (tw, th) = measure_text(font_ref, scale, text);
         content_w += swatch + 5 + tw + gap;
         max_h = max_h.max(th);
@@ -555,11 +595,11 @@ fn draw_legend(
     let text_y = chosen.y0 + pad_y;
     let swatch_y = chosen.y0 + (box_h - swatch) / 2;
 
-    for (color, text) in entries {
+    for (color, text) in &entries {
         fill_rect_alpha(
             canvas,
             Rect::from_xywh(cursor_x, swatch_y, swatch, swatch),
-            color,
+            *color,
             1.0,
         );
         cursor_x += swatch + 5;

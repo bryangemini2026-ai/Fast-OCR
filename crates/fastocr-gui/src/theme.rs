@@ -1,6 +1,6 @@
 //! Commercial CAD workbench color palette, light/dark themes, and spacing defaults.
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
-use fastocr_render::InspectionStatus;
+use fastocr_render::{InspectionStatus, gauge_rgb};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -10,6 +10,7 @@ pub enum ThemeMode {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub mode: ThemeMode,
     pub canvas_bg: Color32,
     pub panel_bg: Color32,
     pub card_bg: Color32,
@@ -37,6 +38,7 @@ impl Palette {
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Light => Self {
+                mode,
                 canvas_bg: Color32::from_rgb(220, 227, 236),
                 panel_bg: Color32::from_rgb(247, 249, 252),
                 card_bg: Color32::from_rgb(255, 255, 255),
@@ -60,6 +62,7 @@ impl Palette {
                 danger_bg: Color32::from_rgb(253, 236, 236),
             },
             ThemeMode::Dark => Self {
+                mode,
                 canvas_bg: Color32::from_rgb(15, 20, 27),
                 panel_bg: Color32::from_rgb(22, 29, 39),
                 card_bg: Color32::from_rgb(30, 39, 54),
@@ -99,6 +102,30 @@ impl Palette {
             InspectionStatus::NeedsReview => self.review_bg,
             InspectionStatus::Confirmed => self.confirmed_bg,
         }
+    }
+
+    pub fn gauge_color(&self, gauge: Option<&str>) -> Color32 {
+        let [r, g, b] = gauge_rgb(gauge);
+        Color32::from_rgb(r, g, b)
+    }
+
+    pub fn gauge_soft_bg(&self, gauge: Option<&str>) -> Color32 {
+        let fg = self.gauge_color(gauge);
+        let base = self.card_bg;
+        let weight = match self.mode {
+            ThemeMode::Light => 0.14_f32,
+            ThemeMode::Dark => 0.25_f32,
+        };
+        let blend = |a: u8, b: u8| -> u8 {
+            ((f32::from(a) * weight + f32::from(b) * (1.0 - weight))
+                .round()
+                .clamp(0.0, 255.0)) as u8
+        };
+        Color32::from_rgb(
+            blend(fg.r(), base.r()),
+            blend(fg.g(), base.g()),
+            blend(fg.b(), base.b()),
+        )
     }
 }
 

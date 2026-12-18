@@ -9,8 +9,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::{OcrEngine, OcrProgress, Region};
 use fastocr_parse::{
-    Kind, ParsedDimension, ReviewReason, Tolerance, is_border_position_label, is_dimension_related,
-    parse_dimension,
+    ExclusionZone, Kind, ParsedDimension, ReviewReason, TextRegionBox, Tolerance,
+    detect_notes_zones, is_border_position_label, is_dimension_related, parse_dimension,
+    promote_adjacent_gdt_frames,
 };
 use fastocr_preprocess::{pages, pages_with_password};
 use fastocr_render::{
@@ -195,6 +196,7 @@ impl ReviewSession {
             None => RuleContext::default(),
         };
         let mut next_id = 1usize;
+        let mut stream_regions: Vec<Region> = Vec::new();
 
         let regions = engine
             .recognize_streaming(&page.raw_image, &mut |progress| match progress {
@@ -220,7 +222,13 @@ impl ReviewSession {
                     processed,
                     total,
                 } => {
-                    let chunk_parsed: Vec<ParsedDimension<'_>> = regions
+                    let batch_start = stream_regions.len();
+                    stream_regions.extend(regions.iter().cloned());
+                    let all_boxes: Vec<TextRegionBox<'_>> = stream_regions
+                        .iter()
+                        .map(|r| (r.text.as_deref(), region_bbox_tuple(&r.polygon)))
+                        .collect();
+                    let mut all_parsed: Vec<ParsedDimension<'_>> = stream_regions
                         .iter()
                         .map(|r| {
                             parse_dimension(
@@ -230,9 +238,16 @@ impl ReviewSession {
                             )
                         })
                         .collect();
+                    promote_adjacent_gdt_frames(&all_boxes, &mut all_parsed);
+                    let live_notes_zones = if filter_non_dimensions {
+                        detect_notes_zones(&all_boxes, pw as f32, ph as f32)
+                    } else {
+                        Vec::new()
+                    };
+                    let chunk_parsed = &all_parsed[batch_start..];
 
                     if !has_override {
-                        for parsed in &chunk_parsed {
+                        for parsed in chunk_parsed {
                             if parsed.kind == Kind::GeneralTolerance
                                 && let Some(tol) = parsed.tolerance
                             {
@@ -255,7 +270,14 @@ impl ReviewSession {
 
                     let mut new_items = Vec::new();
                     for (region, parsed) in regions.iter().zip(chunk_parsed.iter()) {
-                        if !should_keep_region(region, parsed, pw, ph, filter_non_dimensions) {
+                        if !should_keep_region(
+                            region,
+                            parsed,
+                            pw,
+                            ph,
+                            filter_non_dimensions,
+                            &live_notes_zones,
+                        ) {
                             continue;
                         }
                         let decision = rules.evaluate(parsed, &live_ctx);
@@ -286,7 +308,11 @@ impl ReviewSession {
             })
             .with_context(|| format!("도면 {}페이지 OCR 실패", page.page))?;
 
-        let parsed_dims: Vec<ParsedDimension<'_>> = regions
+        let all_boxes: Vec<TextRegionBox<'_>> = regions
+            .iter()
+            .map(|r| (r.text.as_deref(), region_bbox_tuple(&r.polygon)))
+            .collect();
+        let mut parsed_dims: Vec<ParsedDimension<'_>> = regions
             .iter()
             .map(|r| {
                 parse_dimension(
@@ -296,15 +322,21 @@ impl ReviewSession {
                 )
             })
             .collect();
+        promote_adjacent_gdt_frames(&all_boxes, &mut parsed_dims);
         let decisions =
             rules.evaluate_page_with_general_tolerance(&parsed_dims, general_tolerance_override);
+        let notes_zones = if filter_non_dimensions {
+            detect_notes_zones(&all_boxes, pw as f32, ph as f32)
+        } else {
+            Vec::new()
+        };
 
         let mut items = Vec::with_capacity(regions.len());
         let mut filtered_out = 0usize;
         for ((region, parsed), decision) in
             regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
         {
-            if !should_keep_region(region, parsed, pw, ph, filter_non_dimensions) {
+            if !should_keep_region(region, parsed, pw, ph, filter_non_dimensions, &notes_zones) {
                 filtered_out += 1;
                 continue;
             }
@@ -1326,12 +1358,35 @@ impl Drop for CleanupGuard {
     }
 }
 
+fn region_bbox_tuple(polygon: &[fastocr_ocr::Point]) -> (f32, f32, f32, f32) {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut any = false;
+    for pt in polygon {
+        if pt.x.is_finite() && pt.y.is_finite() {
+            any = true;
+            min_x = min_x.min(pt.x);
+            min_y = min_y.min(pt.y);
+            max_x = max_x.max(pt.x);
+            max_y = max_y.max(pt.y);
+        }
+    }
+    if any {
+        (min_x, min_y, max_x, max_y)
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    }
+}
+
 fn should_keep_region(
     region: &Region,
     parsed: &ParsedDimension<'_>,
     img_w: u32,
     img_h: u32,
     filter_non_dimensions: bool,
+    notes_zones: &[ExclusionZone],
 ) -> bool {
     if !filter_non_dimensions {
         return true;
@@ -1339,6 +1394,12 @@ fn should_keep_region(
     let n = region.polygon.len().max(1) as f64;
     let cx = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
     let cy = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
+    if notes_zones
+        .iter()
+        .any(|zone| zone.contains_center(cx as f32, cy as f32))
+    {
+        return false;
+    }
     is_dimension_related(parsed)
         && !is_border_position_label(
             region.text.as_deref(),

@@ -12,7 +12,7 @@ use fastocr_gui::{
 };
 use fastocr_ocr::{OcrEngine, OcrError, OcrProgress, Point, Region};
 use fastocr_parse::ReviewReason;
-use fastocr_render::{FontFace, InspectionStatus, RenderError};
+use fastocr_render::{FontFace, InspectionStatus, RenderError, gauge_rgb};
 use fastocr_rules::{DecisionReason, RuleEngine};
 use image::RgbImage;
 use tiff::encoder::{TiffEncoder, colortype};
@@ -265,14 +265,17 @@ fn session_editing_hit_test_batch_confirm_yaml_reload_and_export_roundtrip() {
     // Overwrite protection refuses non-empty out_dir without force
     assert!(session.export_to_dir(&out_dir, &font, false).is_err());
 
-    // Rendered page 1 must have green Confirmed pixels [0, 158, 115]
+    // Rendered page 1 must have V.C and CUSTOM-R per-gauge colored pixels
     let p1_img = image::open(out_dir.join("page-0001.png"))
         .unwrap()
         .into_rgb8();
-    let confirmed_px = p1_img.pixels().filter(|p| p.0 == [0, 158, 115]).count();
+    let vc_rgb = gauge_rgb(Some("V.C"));
+    let custom_rgb = gauge_rgb(Some("CUSTOM-R"));
+    let vc_px = p1_img.pixels().filter(|p| p.0 == vc_rgb).count();
+    let custom_px = p1_img.pixels().filter(|p| p.0 == custom_rgb).count();
     assert!(
-        confirmed_px > 200,
-        "expected green Confirmed pixels, got {confirmed_px}"
+        vc_px > 200 && custom_px > 200,
+        "expected V.C ({vc_px}) and CUSTOM-R ({custom_px}) colored pixels"
     );
 
     let csv_text = fs::read_to_string(out_dir.join("results.csv")).unwrap();
@@ -1032,6 +1035,94 @@ fn add_manual_item_from_bbox_handles_manual_ocr_override_and_id_allocation() {
         .unwrap();
     assert_eq!(tape_item.item_id, 3);
     assert_eq!(tape_item.assigned_gauge.as_deref(), Some("줄자"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streaming_page_assigns_cmm_to_gdt_and_excludes_notes_zone_numbers() {
+    struct GdtAndNotesMock;
+
+    impl OcrEngine for GdtAndNotesMock {
+        fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+            Ok(vec![
+                Region {
+                    text: Some("Ø0.1M".to_owned()),
+                    polygon: box_poly(120.0, 80.0, 220.0, 110.0),
+                    detection_confidence: Some(0.86),
+                    recognition_confidence: Some(0.90),
+                },
+                Region {
+                    text: Some("2xM8 관통".to_owned()),
+                    polygon: box_poly(300.0, 80.0, 420.0, 108.0),
+                    detection_confidence: Some(0.89),
+                    recognition_confidence: Some(0.90),
+                },
+                Region {
+                    text: Some("φ0.3".to_owned()),
+                    polygon: box_poly(305.0, 106.0, 415.0, 136.0),
+                    detection_confidence: Some(0.85),
+                    recognition_confidence: Some(0.85),
+                },
+                Region {
+                    text: Some("00.4".to_owned()),
+                    polygon: box_poly(120.0, 200.0, 220.0, 230.0),
+                    detection_confidence: Some(0.88),
+                    recognition_confidence: Some(0.95),
+                },
+                Region {
+                    text: Some("주기".to_owned()),
+                    polygon: box_poly(600.0, 250.0, 660.0, 275.0),
+                    detection_confidence: Some(0.95),
+                    recognition_confidence: Some(0.99),
+                },
+                Region {
+                    text: Some("1".to_owned()),
+                    polygon: box_poly(610.0, 300.0, 625.0, 322.0),
+                    detection_confidence: Some(0.90),
+                    recognition_confidence: Some(0.99),
+                },
+                Region {
+                    text: Some("2".to_owned()),
+                    polygon: box_poly(610.0, 330.0, 625.0, 352.0),
+                    detection_confidence: Some(0.90),
+                    recognition_confidence: Some(0.99),
+                },
+                Region {
+                    text: Some("50.0".to_owned()),
+                    polygon: box_poly(150.0, 350.0, 220.0, 380.0),
+                    detection_confidence: Some(0.95),
+                    recognition_confidence: Some(0.99),
+                },
+            ])
+        }
+    }
+
+    let dir = fresh_temp_dir("gdt-notes");
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let tiff_path = dir.join("gdt_notes.tif");
+    write_two_page_tiff(&tiff_path);
+
+    let session =
+        ReviewSession::from_tiff(&tiff_path, rules_path, &rules, &GdtAndNotesMock).unwrap();
+    let items = &session.document.pages[0].items;
+    let kept_texts: Vec<&str> = items
+        .iter()
+        .filter_map(|it| it.raw_text.as_deref())
+        .collect();
+    assert!(!kept_texts.contains(&"1"));
+    assert!(!kept_texts.contains(&"2"));
+    assert!(!kept_texts.contains(&"주기"));
+
+    for gdt in ["Ø0.1M", "φ0.3", "00.4"] {
+        let found = items
+            .iter()
+            .find(|it| it.raw_text.as_deref() == Some(gdt))
+            .unwrap_or_else(|| panic!("expected GD&T item '{gdt}' to remain"));
+        assert_eq!(found.kind, fastocr_parse::Kind::GdtFrame);
+        assert_eq!(found.gauge.as_deref(), Some("3차원"));
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

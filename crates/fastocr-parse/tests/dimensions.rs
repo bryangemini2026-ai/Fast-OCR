@@ -1,5 +1,6 @@
 use fastocr_parse::{
-    Kind, ParsedDimension, ReviewReason, Status, Tolerance, is_dimension_related, parse_dimension,
+    Kind, ParsedDimension, ReviewReason, Status, Tolerance, detect_notes_zones,
+    is_dimension_related, is_notes_section_header, parse_dimension, promote_adjacent_gdt_frames,
 };
 
 fn read(text: &str) -> ParsedDimension<'_> {
@@ -341,6 +342,8 @@ fn dimension_related_filter_keeps_dimensions_and_excludes_non_dimension_text() {
         "A",
         "R",
         "NaN",
+        "주기 2. 다.1) 항 적용",
+        "( 주기 3. 나 , 다항 적용 제외 )",
     ];
     for text in excluded {
         let parsed = parse_dimension(Some(text), Some(0.95), Some(0.95));
@@ -350,4 +353,88 @@ fn dimension_related_filter_keeps_dimensions_and_excludes_non_dimension_text() {
             parsed.kind
         );
     }
+}
+
+#[test]
+fn gdt_callouts_without_unicode_symbol_parse_as_gdt_frame() {
+    for raw in [
+        "Ø0.1M",
+        "∅0.5M",
+        "∅0.1A",
+        "S0.5M",
+        "00.1",
+        "00.3",
+        "00.4",
+        "( 관통 금지)φ0.1",
+        "Ø0.5(관통 금지)",
+        "0.05 A",
+        "|Ø0.1|A|B|",
+        "// 0.05 A",
+    ] {
+        let result = read(raw);
+        assert_eq!(result.kind, Kind::GdtFrame, "expected GdtFrame for '{raw}'");
+        assert_eq!(result.nominal, None);
+        assert_eq!(result.status, Status::NeedsReview);
+        assert_eq!(result.review_reasons, [ReviewReason::RequiresContext]);
+        assert!(is_dimension_related(&result));
+    }
+
+    // Preserve ambiguous leading-zero multi-digit values and plain decimals
+    assert_eq!(
+        read("0015.0").review_reasons,
+        [ReviewReason::AmbiguousLeadingZero]
+    );
+    assert_eq!(
+        read("0610.0").review_reasons,
+        [ReviewReason::AmbiguousLeadingZero]
+    );
+    assert_eq!(read("0.05").kind, Kind::Length);
+}
+
+#[test]
+fn adjacent_gdt_promotion_handles_split_frames_and_hole_sublines() {
+    let items = vec![
+        (Some("2xM8 관통"), (5706.0, 2303.0, 5968.0, 2367.0)),
+        (Some("φ0.3"), (5723.0, 2363.0, 5964.0, 2447.0)),
+        (Some("④"), (1200.0, 1000.0, 1260.0, 1060.0)),
+        (Some("0.05"), (1270.0, 1002.0, 1390.0, 1062.0)),
+        (Some("23.0"), (3305.0, 958.0, 3434.0, 1030.0)),
+    ];
+    let mut parsed: Vec<ParsedDimension<'_>> = items
+        .iter()
+        .map(|(t, _)| parse_dimension(*t, Some(0.92), Some(0.92)))
+        .collect();
+
+    promote_adjacent_gdt_frames(&items, &mut parsed);
+    assert_eq!(parsed[1].kind, Kind::GdtFrame);
+    assert_eq!(parsed[3].kind, Kind::GdtFrame);
+    assert_eq!(parsed[4].kind, Kind::Length);
+}
+
+#[test]
+fn notes_zone_detector_excludes_notes_block_and_preserves_body() {
+    assert!(is_notes_section_header(Some("주기")));
+    assert!(is_notes_section_header(Some("주 기 :")));
+    assert!(is_notes_section_header(Some("NOTES:")));
+    assert!(!is_notes_section_header(Some("주기 2. 다.1) 항 적용")));
+
+    let regions = vec![
+        (Some("주기"), (7968.0, 3268.0, 8178.0, 3374.0)),
+        (Some("1. 재질"), (7947.0, 3418.0, 8294.0, 3477.0)),
+        (Some("2. 용접"), (7940.0, 3900.0, 8108.0, 3960.0)),
+        (Some("3. 도장"), (8006.0, 4350.0, 8195.0, 4410.0)),
+        (Some("7. 리스트"), (7941.0, 4763.0, 8312.0, 4828.0)),
+        (Some("1"), (8052.0, 4921.0, 8102.0, 4979.0)),
+        (Some("5"), (8054.0, 5192.0, 8105.0, 5250.0)),
+        // Distant title block bottom-right must NOT be absorbed
+        (Some("8"), (8811.0, 6560.0, 8861.0, 6615.0)),
+        // Main drawing dimension on the left must NOT be inside zone
+        (Some("260.0±0.2"), (1689.0, 2396.0, 1910.0, 2459.0)),
+    ];
+    let zones = detect_notes_zones(&regions, 9921.0, 7015.0);
+    assert_eq!(zones.len(), 1);
+    assert!(zones[0].contains_center(8077.0, 4950.0));
+    assert!(zones[0].contains_center(8079.0, 5221.0));
+    assert!(!zones[0].contains_center(8836.0, 6587.0));
+    assert!(!zones[0].contains_center(1800.0, 2427.0));
 }

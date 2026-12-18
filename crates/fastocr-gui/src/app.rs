@@ -16,7 +16,7 @@ use std::{
 use eframe::{
     CreationContext,
     egui::{
-        self, Align, Align2, Area, Button, Color32, ComboBox, CornerRadius, DragValue, FontData,
+        self, Align, Align2, Area, Button, Color32, CornerRadius, DragValue, FontData,
         FontDefinitions, FontFamily, FontId, Frame, Grid, Id, Key, Layout, Margin, Modifiers,
         Order, Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense, Slider, Stroke, StrokeKind,
         TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
@@ -2400,8 +2400,9 @@ impl FastOcrApp {
                                         } else {
                                             gauge_label.to_owned()
                                         };
+                                        let chip_fill = pal.gauge_color(row.gauge.as_deref());
                                         Frame::NONE
-                                            .fill(pal.status_bg(row.status))
+                                            .fill(chip_fill)
                                             .corner_radius(CornerRadius::same(4))
                                             .inner_margin(Margin::symmetric(6, 2))
                                             .show(ui, |ui| {
@@ -2409,7 +2410,7 @@ impl FastOcrApp {
                                                     RichText::new(chip_text)
                                                         .strong()
                                                         .size(11.5)
-                                                        .color(fg),
+                                                        .color(Color32::WHITE),
                                                 );
                                             });
                                     });
@@ -2419,32 +2420,27 @@ impl FastOcrApp {
 
                             if show_inline_menu {
                                 ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    let sel_label = if selected_set.len() > 1 {
-                                        inline_common_gauge.as_str()
-                                    } else {
-                                        row.gauge.as_deref().unwrap_or("미할당")
-                                    };
-                                    ComboBox::from_id_salt(("list_row_gauge_combo", row.id))
-                                        .width(116.0)
-                                        .selected_text(sel_label)
-                                        .show_ui(ui, |ui| {
-                                            for g in &inline_gauges {
-                                                let active = sel_label == *g;
-                                                let label = self.format_gauge_with_shortcut(g);
-                                                if ui.selectable_label(active, label).clicked() {
-                                                    inline_picked_gauge = Some(Some(g.clone()));
-                                                }
-                                            }
-                                            if ui
-                                                .selectable_label(sel_label == "미할당", "(미할당)")
-                                                .clicked()
-                                            {
-                                                inline_picked_gauge = Some(None);
-                                            }
-                                        });
+                                let sel_label = if selected_set.len() > 1 {
+                                    inline_common_gauge.as_str()
+                                } else {
+                                    row.gauge.as_deref().unwrap_or("미할당")
+                                };
+                                if let Some(picked) = self.render_uniform_gauge_buttons(
+                                    ui,
+                                    &inline_gauges,
+                                    sel_label,
+                                    23.0,
+                                    pal,
+                                ) {
+                                    inline_picked_gauge = Some(picked);
+                                }
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    let action_w =
+                                        ((ui.available_width() - 6.0) * 0.5).clamp(70.0, 140.0);
                                     if ui
-                                        .add(
+                                        .add_sized(
+                                            Vec2::new(action_w, 22.0),
                                             Button::new(
                                                 RichText::new("확정")
                                                     .strong()
@@ -2458,7 +2454,8 @@ impl FastOcrApp {
                                         inline_confirm = true;
                                     }
                                     if ui
-                                        .add(
+                                        .add_sized(
+                                            Vec2::new(action_w, 22.0),
                                             Button::new(
                                                 RichText::new("삭제")
                                                     .strong()
@@ -2630,29 +2627,21 @@ impl FastOcrApp {
                         }
                     });
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("계측기 변경:").size(12.0));
-                        ComboBox::from_id_salt("sidebar_multi_gauge_combo")
-                            .width(180.0)
-                            .selected_text(&common_gauge_label)
-                            .show_ui(ui, |ui| {
-                                for g in &available_gauges {
-                                    let label = self.format_gauge_with_shortcut(g);
-                                    if ui
-                                        .selectable_label(common_gauge_label == *g, label)
-                                        .clicked()
-                                    {
-                                        batch_gauge = Some(Some(g.clone()));
-                                    }
-                                }
-                                if ui
-                                    .selectable_label(common_gauge_label == "미할당", "(미할당)")
-                                    .clicked()
-                                {
-                                    batch_gauge = Some(None);
-                                }
-                            });
-                    });
+                    ui.label(
+                        RichText::new("계측기 일괄 선택")
+                            .size(12.0)
+                            .color(pal.muted),
+                    );
+                    ui.add_space(3.0);
+                    if let Some(picked) = self.render_uniform_gauge_buttons(
+                        ui,
+                        &available_gauges,
+                        &common_gauge_label,
+                        26.0,
+                        pal,
+                    ) {
+                        batch_gauge = Some(picked);
+                    }
                     ui.add_space(6.0);
                     let del_btn = Button::new(
                         RichText::new(format!("선택 마킹 {}건 삭제 (Del)", selected_ids.len()))
@@ -2912,66 +2901,19 @@ impl FastOcrApp {
                         }
 
                         ui.add_space(5.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("계측기:").size(12.0).color(pal.muted));
-                            let current_label = item.gauge.as_deref().unwrap_or("미할당");
-                            ComboBox::from_id_salt("sidebar_single_gauge_combo")
-                                .width(180.0)
-                                .selected_text(current_label)
-                                .show_ui(ui, |ui| {
-                                    for g in &available_gauges {
-                                        let active = item.gauge.as_deref() == Some(g.as_str());
-                                        let label = self.format_gauge_with_shortcut(g);
-                                        if ui.selectable_label(active, label).clicked() {
-                                            clicked_gauge = Some(Some(g.clone()));
-                                        }
-                                    }
-                                    if ui
-                                        .selectable_label(item.gauge.is_none(), "(미할당)")
-                                        .clicked()
-                                    {
-                                        clicked_gauge = Some(None);
-                                    }
-                                });
-                        });
+                        ui.label(RichText::new("계측기 선택").size(12.0).color(pal.muted));
                         ui.add_space(3.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for g in &available_gauges {
-                                let active = item.gauge.as_deref() == Some(g.as_str());
-                                let label = self.format_gauge_with_shortcut(g);
-                                let btn = Button::new(
-                                    RichText::new(label).strong().size(12.0).color(if active {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text
-                                    }),
-                                )
-                                .fill(if active {
-                                    pal.accent
-                                } else {
-                                    pal.panel_bg
-                                });
-                                if ui.add(btn).clicked() {
-                                    clicked_gauge = Some(Some(g.clone()));
-                                }
-                            }
-                            let none_active = item.gauge.is_none();
-                            let none_btn = Button::new(RichText::new("(미할당)").size(11.5).color(
-                                if none_active {
-                                    pal.accent_text
-                                } else {
-                                    pal.muted
-                                },
-                            ))
-                            .fill(if none_active {
-                                pal.accent
-                            } else {
-                                pal.panel_bg
-                            });
-                            if ui.add(none_btn).clicked() {
-                                clicked_gauge = Some(None);
-                            }
-                        });
+                        let current_label = item.gauge.as_deref().unwrap_or("미할당");
+                        if let Some(picked) = self.render_uniform_gauge_buttons(
+                            ui,
+                            &available_gauges,
+                            current_label,
+                            26.0,
+                            pal,
+                        ) {
+                            clicked_gauge = Some(picked);
+                        }
+                        ui.add_space(4.0);
 
                         ui.horizontal(|ui| {
                             ui.add_sized(
@@ -3079,6 +3021,65 @@ impl FastOcrApp {
         if delete_requested {
             self.request_delete_selected();
         }
+    }
+
+    /// Render a 3-column grid of equal-sized, gauge-colored selection buttons (all configured gauges + 미할당).
+    fn render_uniform_gauge_buttons(
+        &self,
+        ui: &mut Ui,
+        gauges: &[String],
+        active_gauge_label: &str,
+        button_height: f32,
+        pal: Palette,
+    ) -> Option<Option<String>> {
+        let mut clicked: Option<Option<String>> = None;
+        let gap = 5.0_f32;
+        let cols = 3usize;
+        let btn_w = ((ui.available_width().max(180.0) - gap * ((cols - 1) as f32)) / cols as f32)
+            .floor()
+            .max(54.0);
+        let btn_size = Vec2::new(btn_w, button_height);
+
+        let mut entries: Vec<Option<&str>> = gauges.iter().map(|g| Some(g.as_str())).collect();
+        entries.push(None);
+
+        for chunk in entries.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &entry in chunk {
+                    let g_color = pal.gauge_color(entry);
+                    let active = match entry {
+                        Some(g) => active_gauge_label == g,
+                        None => active_gauge_label == "미할당",
+                    };
+                    let label = match entry {
+                        Some(g) => self.format_gauge_with_shortcut(g),
+                        None => "미할당".to_owned(),
+                    };
+                    let text_color = if active { Color32::WHITE } else { g_color };
+                    let fill = if active {
+                        g_color
+                    } else {
+                        pal.gauge_soft_bg(entry)
+                    };
+                    let stroke = if active {
+                        Stroke::new(1.5, pal.selected)
+                    } else {
+                        Stroke::new(1.0, g_color)
+                    };
+                    let btn =
+                        Button::new(RichText::new(label).strong().size(11.5).color(text_color))
+                            .fill(fill)
+                            .stroke(stroke);
+                    if ui.add_sized(btn_size, btn).clicked() {
+                        clicked = Some(entry.map(str::to_owned));
+                    }
+                }
+            });
+            ui.add_space(3.0);
+        }
+
+        clicked
     }
 
     fn render_sidebar_pages_tab(&mut self, ui: &mut Ui, pal: Palette) {
@@ -3908,7 +3909,7 @@ impl FastOcrApp {
                             screen_box,
                             layout,
                             galley,
-                            color: pal.status_fg(item.status),
+                            color: pal.gauge_color(item.gauge.as_deref()),
                         });
                     }
                     for (idx, item, reveal) in deferred_dimmed {
@@ -3943,7 +3944,7 @@ impl FastOcrApp {
                                 screen_box,
                                 layout,
                                 galley,
-                                color: pal.status_fg(item.status),
+                                color: pal.gauge_color(item.gauge.as_deref()),
                             });
                         }
                     }
@@ -4537,39 +4538,45 @@ impl FastOcrApp {
                                         ui.separator();
                                         for g in &gauges {
                                             let active = common_gauge == *g;
+                                            let g_color = pal.gauge_color(Some(g.as_str()));
                                             let label = self.format_gauge_with_shortcut(g);
                                             let btn = Button::new(
-                                                RichText::new(label).size(12.0).color(if active {
-                                                    pal.accent_text
-                                                } else {
-                                                    pal.text
-                                                }),
+                                                RichText::new(label).strong().size(12.0).color(
+                                                    if active {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        g_color
+                                                    },
+                                                ),
                                             )
                                             .fill(if active {
-                                                pal.accent
+                                                g_color
                                             } else {
-                                                pal.surface_subtle
+                                                pal.gauge_soft_bg(Some(g.as_str()))
                                             })
+                                            .stroke(Stroke::new(1.0, g_color))
                                             .min_size(Vec2::new(160.0, 22.0));
                                             if ui.add(btn).clicked() {
                                                 picked_gauge = Some(Some(g.clone()));
                                             }
                                         }
                                         let unassigned = common_gauge == "미할당";
+                                        let none_color = pal.gauge_color(None);
                                         let none_btn = Button::new(
-                                            RichText::new("(미할당)").size(11.5).color(
+                                            RichText::new("(미할당)").strong().size(11.5).color(
                                                 if unassigned {
-                                                    pal.accent_text
+                                                    Color32::WHITE
                                                 } else {
-                                                    pal.muted
+                                                    none_color
                                                 },
                                             ),
                                         )
                                         .fill(if unassigned {
-                                            pal.accent
+                                            none_color
                                         } else {
-                                            pal.surface_subtle
+                                            pal.gauge_soft_bg(None)
                                         })
+                                        .stroke(Stroke::new(1.0, none_color))
                                         .min_size(Vec2::new(160.0, 21.0));
                                         if ui.add(none_btn).clicked() {
                                             picked_gauge = Some(None);

@@ -128,9 +128,7 @@ fn parse_notation(text: Option<&str>) -> Result<ParsedDimension<'_>, ReviewReaso
         .replace('×', "X");
     let s = normalized.as_str();
     let mut value = empty(text);
-    if s.trim_start_matches(['|', ' ']).starts_with([
-        '⌖', '⏥', '⟂', '⊥', '∥', '◎', '⌭', '○', '⌒', '⌓', '↗', '⏤', '⌯', '⌰',
-    ]) {
+    if is_gdt_callout(raw, s) {
         value.kind = Kind::GdtFrame;
         return Ok(value);
     }
@@ -286,13 +284,14 @@ fn tolerance(input: &str, angle: bool) -> Result<Tolerance, ReviewReason> {
     Ok(Tolerance { lower, upper })
 }
 
-const GDT_SYMBOLS: [char; 14] = [
-    '⌖', '⏥', '⟂', '⊥', '∥', '◎', '⌭', '○', '⌒', '⌓', '↗', '⏤', '⌯', '⌰',
+const GDT_SYMBOLS: [char; 15] = [
+    '⌖', '⏥', '⟂', '⊥', '∥', '◎', '⌭', '○', '⌒', '⌓', '↗', '⏤', '⌯', '⌰', '⊕',
 ];
+const DIAMETER_CHARS: [char; 7] = ['Ø', 'ø', '⌀', '∅', 'Φ', 'φ', 'ϕ'];
 const DIM_SYMBOLS: [char; 13] = [
     'Ø', 'ø', '⌀', '∅', 'Φ', 'φ', 'ϕ', '±', '°', '□', '⌴', '⌵', '↧',
 ];
-const KOREAN_NON_DIM_KEYWORDS: [&str; 35] = [
+const KOREAN_NON_DIM_KEYWORDS: [&str; 46] = [
     "도면",
     "도번",
     "품명",
@@ -324,6 +323,17 @@ const KOREAN_NON_DIM_KEYWORDS: [&str; 35] = [
     "상세",
     "비고",
     "주석",
+    "주기",
+    "용접",
+    "피막",
+    "방사선",
+    "색상",
+    "리스트",
+    "거칠기",
+    "전처리",
+    "초벌",
+    "육안검사",
+    "대체",
     "페이지",
     "시트",
     "규격",
@@ -365,6 +375,442 @@ const ASCII_DIM_QUALIFIERS: [&str; 18] = [
 ];
 const DIM_WORD_PREFIXES: [&str; 6] = ["DEPTH", "MAX", "MIN", "REF", "SQ", "DP"];
 const PIPE_THREAD_PREFIXES: [&str; 8] = ["NPT", "PT", "PF", "PS", "RC", "RP", "TR", "G"];
+const GDT_NON_DATUM_TOKENS: [&str; 22] = [
+    "MM", "CM", "IN", "SQ", "DP", "EQ", "SP", "RA", "RZ", "RY", "NO", "ID", "OD", "PCD", "BCD",
+    "MAX", "MIN", "REF", "TYP", "UNC", "UNF", "PT",
+];
+const NOTES_SECTION_HEADERS: [&str; 11] = [
+    "주기",
+    "주석",
+    "비고",
+    "특기사항",
+    "일반사항",
+    "주의사항",
+    "참고사항",
+    "NOTE",
+    "NOTES",
+    "GENERALNOTE",
+    "GENERALNOTES",
+];
+
+/// Axis-aligned pixel bounding box `(x0, y0, x1, y1)`.
+pub type BBox = (f32, f32, f32, f32);
+
+/// OCR region text paired with its axis-aligned bounding box.
+pub type TextRegionBox<'a> = (Option<&'a str>, BBox);
+
+/// Axis-aligned exclusion rectangle in page pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExclusionZone {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl ExclusionZone {
+    pub fn contains_center(&self, cx: f32, cy: f32) -> bool {
+        cx.is_finite()
+            && cy.is_finite()
+            && cx >= self.x0
+            && cx <= self.x1
+            && cy >= self.y0
+            && cy <= self.y1
+    }
+}
+
+fn strip_non_modifier_parens(s: &str) -> (String, bool) {
+    let mut out = String::with_capacity(s.len());
+    let mut stripped = false;
+    let mut rest = s;
+    while let Some(open_idx) = rest.find('(') {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        if let Some(close_idx) = after_open.find(')') {
+            let inner = after_open[..close_idx].trim();
+            if matches!(inner, "M" | "L" | "P" | "S") {
+                out.push('(');
+                out.push_str(inner);
+                out.push(')');
+            } else {
+                out.push(' ');
+                stripped = true;
+            }
+            rest = &after_open[close_idx + 1..];
+        } else {
+            out.push('(');
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    (out, stripped)
+}
+
+fn is_gdt_modifier_or_datum_tail(tail: &str) -> bool {
+    let trimmed = tail.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut any_tok = false;
+    for tok in trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, '|' | '-'))
+        .filter(|t| !t.is_empty())
+    {
+        any_tok = true;
+        if matches!(tok, "(M)" | "(L)" | "(P)" | "(S)" | "Ⓜ" | "Ⓛ") {
+            continue;
+        }
+        let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')'));
+        if clean.is_empty()
+            || clean.len() > 3
+            || !clean.bytes().all(|b| b.is_ascii_uppercase())
+            || GDT_NON_DATUM_TOKENS.contains(&clean)
+        {
+            return false;
+        }
+    }
+    any_tok
+}
+
+fn is_gdt_tolerance_cell(cell: &str) -> bool {
+    let trimmed = cell.trim();
+    let num_part = trimmed
+        .strip_prefix(DIAMETER_CHARS)
+        .or_else(|| trimmed.strip_prefix('S'))
+        .unwrap_or(trimmed)
+        .trim_start();
+    let end = num_part
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(num_part.len());
+    let num_str = &num_part[..end];
+    let tail = num_part[end..].trim();
+    if !num_str.contains('.') {
+        return false;
+    }
+    let Ok(val) = num_str.parse::<f64>() else {
+        return false;
+    };
+    val > 0.0 && val < 5.0 && (tail.is_empty() || is_gdt_modifier_or_datum_tail(tail))
+}
+
+fn is_gdt_callout(raw: &str, s: &str) -> bool {
+    if raw.chars().any(|c| GDT_SYMBOLS.contains(&c)) {
+        return true;
+    }
+    if let Some(after_slash) = s.trim_start_matches(['|', ' ']).strip_prefix("//") {
+        let rest = after_slash.trim_start();
+        if rest.starts_with(DIAMETER_CHARS)
+            || rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+
+    if s.contains('|') {
+        let cells: Vec<&str> = s
+            .split('|')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect();
+        if (2..=6).contains(&cells.len()) {
+            let tol_idx = cells.iter().position(|c| is_gdt_tolerance_cell(c));
+            if let Some(ti) = tol_idx {
+                let others_ok = cells.iter().enumerate().all(|(idx, c)| {
+                    idx == ti
+                        || is_gdt_modifier_or_datum_tail(c)
+                        || (*c == "//")
+                        || (!c.bytes().any(|b| b.is_ascii_digit()) && c.chars().count() <= 3)
+                });
+                if others_ok {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let (cleaned, stripped_note) = strip_non_modifier_parens(s);
+    let core = cleaned.trim_matches(|c: char| c.is_whitespace() || matches!(c, '|' | '[' | ']'));
+    if core.is_empty() {
+        return false;
+    }
+
+    // 3a / 3d: Diameter prefix + sub-5mm decimal (+ modifier/datum tail OR stripped note).
+    if let Some(after_dia) = core.strip_prefix(DIAMETER_CHARS) {
+        let rest = after_dia.trim_start();
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let num_str = &rest[..end];
+        let tail = &rest[end..];
+        if num_str.contains('.')
+            && let Ok(val) = num_str.parse::<f64>()
+            && val > 0.0
+            && val < 5.0
+        {
+            if !tail.trim().is_empty() && is_gdt_modifier_or_datum_tail(tail) {
+                return true;
+            }
+            if stripped_note && val < 1.0 && tail.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+
+    // 3b: OCR 'S' replacing 'Ø' in GD&T frame (e.g. "S0.5M", "S0.1A").
+    if let Some(after_s) = core.strip_prefix("S0.")
+        && after_s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        let end = after_s
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_s.len());
+        let tail = &after_s[end..];
+        if let Ok(val) = format!("0.{}", &after_s[..end]).parse::<f64>()
+            && val > 0.0
+            && val < 1.0
+            && is_gdt_modifier_or_datum_tail(tail)
+        {
+            return true;
+        }
+    }
+
+    // 3c: OCR "00.<digits>" replacing "Ø0.<digits>" inside a feature control frame (e.g. "00.4", "00.1M").
+    if let Some(after_00) = core.strip_prefix("00.")
+        && after_00.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        let end = after_00
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_00.len());
+        let tail = after_00[end..].trim();
+        if let Ok(val) = format!("0.{}", &after_00[..end]).parse::<f64>()
+            && val > 0.0
+            && val < 1.0
+            && (tail.is_empty() || is_gdt_modifier_or_datum_tail(tail))
+        {
+            return true;
+        }
+    }
+
+    // 3e: "0.<digits> <DATUM/MODIFIER>" (requires whitespace so bare "0.05" stays Length).
+    if core.starts_with("0.") {
+        let end = core
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(core.len());
+        let num_str = &core[..end];
+        let tail = &core[end..];
+        if let Ok(val) = num_str.parse::<f64>()
+            && val > 0.0
+            && val < 5.0
+            && tail.chars().next().is_some_and(char::is_whitespace)
+            && is_gdt_modifier_or_datum_tail(tail)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Promote standalone small tolerance regions (`0.<d>` or `Ø0.<d>`, value < 1.0, no explicit tolerance)
+/// to `Kind::GdtFrame` when an adjacent left GD&T symbol compartment sits on the same baseline
+/// OR when a bare sub-millimeter diameter (`Ø0.x` / `φ0.x`) sits directly below a hole/thread callout.
+pub fn promote_adjacent_gdt_frames(
+    regions: &[TextRegionBox<'_>],
+    parsed: &mut [ParsedDimension<'_>],
+) {
+    let n = regions.len().min(parsed.len());
+    let mut promote = vec![false; n];
+
+    for i in 0..n {
+        if !matches!(parsed[i].kind, Kind::Length | Kind::Diameter)
+            || parsed[i].tolerance.is_some()
+            || !parsed[i].nominal.is_some_and(|v| v > 0.0 && v < 1.0)
+            || !parsed[i].raw_text.is_some_and(|t| t.contains('.'))
+        {
+            continue;
+        }
+        let (x0, y0, x1, y1) = regions[i].1;
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            continue;
+        }
+        let h = (y1 - y0).max(8.0);
+        let cy = (y0 + y1) * 0.5;
+
+        let mut matched = false;
+        for (j, (other_text, (jx0, jy0, jx1, jy1))) in regions.iter().enumerate().take(n) {
+            if j == i
+                || !jx0.is_finite()
+                || !jy0.is_finite()
+                || !jx1.is_finite()
+                || !jy1.is_finite()
+            {
+                continue;
+            }
+            let ot = other_text.map(str::trim).unwrap_or_default();
+            if ot.is_empty() {
+                continue;
+            }
+
+            // Condition A: left GD&T symbol/frame compartment on the same baseline.
+            let jcy = (jy0 + jy1) * 0.5;
+            let h_gap = x0 - jx1;
+            let jw = jx1 - jx0;
+            let char_len = ot.chars().count();
+            let is_symbol_compartment = char_len <= 3
+                && (!ot.bytes().any(|b| b.is_ascii_digit())
+                    || ot.chars().any(|c| !c.is_ascii_alphanumeric()));
+            if is_symbol_compartment
+                && (jcy - cy).abs() <= h * 0.65
+                && h_gap >= -h * 0.35
+                && h_gap <= h * 1.4
+                && jw <= h * 2.2
+            {
+                matched = true;
+                break;
+            }
+
+            // Condition B: bare `Kind::Diameter` < 1.0 directly under a hole/thread callout.
+            if parsed[i].kind == Kind::Diameter {
+                let v_gap = y0 - jy1;
+                let h_overlap = x1.min(*jx1) - x0.max(*jx0);
+                let min_w = (x1 - x0).min(jx1 - jx0).max(1.0);
+                if v_gap >= -h * 0.35 && v_gap <= h * 1.4 && h_overlap >= min_w * 0.40 {
+                    let ot_upper = ot.to_ascii_uppercase();
+                    let has_hole_indicator = ot.contains("관통")
+                        || ot_upper.contains("THRU")
+                        || ot_upper.contains("UNC")
+                        || ot_upper.contains("UNF")
+                        || ot.chars().any(|c| DIAMETER_CHARS.contains(&c))
+                        || ot_upper.contains('X')
+                        || ot.contains('×');
+                    if has_hole_indicator {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        promote[i] = matched;
+    }
+
+    for (i, &should_promote) in promote.iter().enumerate() {
+        if should_promote {
+            parsed[i].kind = Kind::GdtFrame;
+            parsed[i].nominal = None;
+            if !parsed[i]
+                .review_reasons
+                .contains(&ReviewReason::RequiresContext)
+            {
+                parsed[i].review_reasons.push(ReviewReason::RequiresContext);
+            }
+            parsed[i].status = Status::NeedsReview;
+        }
+    }
+}
+
+/// True when `raw_text` is a standalone drawing notes section heading (`주기`, `주석`, `비고`, `NOTES`, etc.).
+pub fn is_notes_section_header(raw_text: Option<&str>) -> bool {
+    let raw = raw_text.map(str::trim).unwrap_or_default();
+    if raw.is_empty() {
+        return false;
+    }
+    let normalized: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    ':' | '.'
+                        | '-'
+                        | '_'
+                        | '※'
+                        | '*'
+                        | '['
+                        | ']'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '【'
+                        | '】'
+                        | '「'
+                        | '」'
+                )
+        })
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    NOTES_SECTION_HEADERS.contains(&normalized.as_str())
+}
+
+/// Detect contiguous rectangular notes zones anchored at `주기` / `NOTES` section headers.
+pub fn detect_notes_zones(
+    regions: &[TextRegionBox<'_>],
+    page_w: f32,
+    page_h: f32,
+) -> Vec<ExclusionZone> {
+    if !page_w.is_finite() || !page_h.is_finite() || page_w <= 0.0 || page_h <= 0.0 {
+        return Vec::new();
+    }
+    let mut zones = Vec::new();
+    for (header_text, (hx0, hy0, hx1, hy1)) in regions {
+        if !is_notes_section_header(*header_text)
+            || !hx0.is_finite()
+            || !hy0.is_finite()
+            || !hx1.is_finite()
+            || !hy1.is_finite()
+        {
+            continue;
+        }
+        let line_h = (hy1 - hy0).max(16.0);
+        let zone_x0 = (hx0 - (page_w * 0.025).max(line_h * 1.5)).max(0.0);
+        let right_side = *hx0 >= page_w * 0.55;
+        let mut zone_x1 = if right_side {
+            page_w
+        } else {
+            (hx1 + (page_w * 0.25).max(line_h * 12.0)).min(page_w)
+        };
+        let mut zone_y1 = hy1 + line_h * 0.35;
+
+        let mut candidates: Vec<(f32, f32, f32, f32)> = regions
+            .iter()
+            .filter_map(|(_, (rx0, ry0, rx1, ry1))| {
+                if !rx0.is_finite() || !ry0.is_finite() || !rx1.is_finite() || !ry1.is_finite() {
+                    return None;
+                }
+                let rcx = (rx0 + rx1) * 0.5;
+                if *ry0 >= hy0 - line_h * 0.5
+                    && ((*rx0 >= zone_x0 && *rx0 <= zone_x1) || (rcx >= zone_x0 && rcx <= zone_x1))
+                {
+                    Some((*rx0, *ry0, *rx1, *ry1))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+        let max_gap = (line_h * 4.5).max(page_h * 0.045);
+        for (_, ry0, rx1, ry1) in candidates {
+            if ry0 <= zone_y1 + max_gap {
+                zone_y1 = zone_y1.max(ry1 + line_h * 0.35);
+                if !right_side {
+                    zone_x1 = zone_x1
+                        .max(rx1 + line_h)
+                        .min((hx0 + page_w * 0.45).min(page_w));
+                }
+            } else {
+                break;
+            }
+        }
+
+        zones.push(ExclusionZone {
+            x0: zone_x0,
+            y0: (hy0 - line_h * 0.3).max(0.0),
+            x1: zone_x1,
+            y1: zone_y1,
+        });
+    }
+    zones
+}
 
 /// Return `true` only when a parsed OCR region represents or plausibly depicts a drawing dimension,
 /// tolerance, thread, or GD&T callout—filtering out title-block labels, notes, materials, and noise.
@@ -377,7 +823,7 @@ pub fn is_border_position_label(
     page_w: f64,
     page_h: f64,
 ) -> bool {
-    const BORDER_FRACTION: f64 = 0.06;
+    const BORDER_FRACTION: f64 = 0.068;
     let raw = raw_text.map(str::trim).unwrap_or_default();
     let n = raw.chars().count();
     if n == 0
@@ -400,7 +846,7 @@ pub fn is_dimension_related(parsed: &ParsedDimension<'_>) -> bool {
     if raw.is_empty() {
         return false;
     }
-    if raw.chars().any(|c| GDT_SYMBOLS.contains(&c)) {
+    if parsed.kind == Kind::GdtFrame || raw.chars().any(|c| GDT_SYMBOLS.contains(&c)) {
         return true;
     }
     if !raw.bytes().any(|b| b.is_ascii_digit()) {
@@ -473,8 +919,12 @@ fn is_numbered_note(raw: &str) -> bool {
 }
 
 fn is_non_dimension_metadata(raw: &str, upper: &str) -> bool {
-    if !raw.contains("일반공차")
-        && (KOREAN_NON_DIM_KEYWORDS.iter().any(|kw| raw.contains(kw)) || raw.contains("회사"))
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if !compact.contains("일반공차")
+        && (KOREAN_NON_DIM_KEYWORDS
+            .iter()
+            .any(|kw| raw.contains(kw) || compact.contains(kw))
+            || compact.contains("회사"))
     {
         return true;
     }
@@ -831,6 +1281,7 @@ mod border_label_tests {
         assert!(b(Some("3"), 500.0, 20.0, 10000.0, 7000.0));
         assert!(b(Some("B"), 30.0, 3000.0, 10000.0, 7000.0));
         assert!(b(Some("12"), 9900.0, 3000.0, 10000.0, 7000.0));
+        assert!(b(Some("8"), 8836.0, 6587.5, 9921.0, 7015.0));
         assert!(!b(Some("3"), 5000.0, 3500.0, 10000.0, 7000.0));
         assert!(!b(Some("25.4"), 500.0, 20.0, 10000.0, 7000.0));
         assert!(!b(Some("123"), 500.0, 20.0, 10000.0, 7000.0));

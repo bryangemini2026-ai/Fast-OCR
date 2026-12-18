@@ -6,8 +6,8 @@ use std::{
 use fastocr_parse::{Kind, Tolerance, parse_dimension};
 use fastocr_render::{
     ADVISORY_NOTICE, AnnotationItem, CSV_HEADERS, DocumentAnnotation, FontFace, InspectionStatus,
-    PageAnnotation, Point, RenderError, RenderOptions, SCHEMA_VERSION, render_page_overlay,
-    write_csv,
+    PageAnnotation, Point, RenderError, RenderOptions, SCHEMA_VERSION, gauge_rgb,
+    render_page_overlay, write_csv,
 };
 use fastocr_rules::{Decision, DecisionReason, MatchedBy, ReviewStatus};
 use image::{Rgb, RgbImage};
@@ -180,25 +180,31 @@ fn overlay_renders_korean_badges_and_handles_edge_polygons() {
     let rendered = render_page_overlay(&canvas, &items, &font, &RenderOptions::default());
     assert_eq!(rendered.dimensions(), canvas.dimensions());
 
-    let mut auto_px = 0usize;
-    let mut review_px = 0usize;
-    let mut confirmed_px = 0usize;
+    let tape_rgb = gauge_rgb(Some("줄자"));
+    let cmm_rgb = gauge_rgb(Some("3차원"));
+    let vc_rgb = gauge_rgb(Some("V.C"));
+    let none_rgb = gauge_rgb(None);
+    let mut tape_px = 0usize;
+    let mut cmm_px = 0usize;
+    let mut vc_px = 0usize;
+    let mut none_px = 0usize;
     for px in rendered.pixels() {
-        match px.0 {
-            [0, 114, 178] => auto_px += 1,
-            [213, 94, 0] => review_px += 1,
-            [0, 158, 115] => confirmed_px += 1,
-            _ => {}
+        if px.0 == tape_rgb {
+            tape_px += 1;
+        } else if px.0 == cmm_rgb {
+            cmm_px += 1;
+        } else if px.0 == vc_rgb {
+            vc_px += 1;
+        } else if px.0 == none_rgb {
+            none_px += 1;
         }
     }
-    assert!(auto_px > 200, "expected Auto colored pixels, got {auto_px}");
+    assert!(tape_px > 150, "expected 줄자 colored pixels, got {tape_px}");
+    assert!(cmm_px > 150, "expected 3차원 colored pixels, got {cmm_px}");
+    assert!(vc_px > 150, "expected V.C colored pixels, got {vc_px}");
     assert!(
-        review_px > 200,
-        "expected NeedsReview colored pixels, got {review_px}"
-    );
-    assert!(
-        confirmed_px > 200,
-        "expected Confirmed colored pixels, got {confirmed_px}"
+        none_px > 150,
+        "expected 미할당 colored pixels, got {none_px}"
     );
 }
 
@@ -445,9 +451,10 @@ fn dense_adjacent_dimensions_avoid_neighbor_boxes_and_draw_leader_lines() {
     }
 
     // Leader lines (exact solid color) and offset badges (96% blended) extend cleanly outside dim boxes.
+    let vc_rgb = gauge_rgb(Some("V.C"));
     let leader_side_pixels = (160..390)
         .flat_map(|y| (240..356).chain(445..580).map(move |x| (x, y)))
-        .filter(|&(x, y)| rendered.get_pixel(x, y).0 == [0, 114, 178])
+        .filter(|&(x, y)| rendered.get_pixel(x, y).0 == vc_rgb)
         .count();
     let offset_colored_pixels = (150..410)
         .flat_map(|y| (220..580).map(move |x| (x, y)))
