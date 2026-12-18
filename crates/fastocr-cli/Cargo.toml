@@ -9,6 +9,10 @@ publish.workspace = true
 name = "fastocr"
 path = "src/main.rs"
 
+[features]
+default = []
+online-update = ["fastocr-update/online-update"]
+
 [dependencies]
 anyhow.workspace = true
 fastocr-ocr.workspace = true
@@ -16,6 +20,7 @@ fastocr-parse.workspace = true
 fastocr-preprocess.workspace = true
 fastocr-render.workspace = true
 fastocr-rules.workspace = true
+fastocr-update.workspace = true
 image = { workspace = true, features = ["png"] }
 serde_json.workspace = true
 

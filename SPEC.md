@@ -16,6 +16,7 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - `crates/fastocr-render`는 OCR/TIFF 의존성 없이 주석 결과 JSON 모델(`DocumentAnnotation`), 시스템 폰트(`malgun.ttf`) 런타임 로딩, 오버레이 PNG 렌더링, UTF-8 BOM CSV 내보내기를 제공하는 라이브러리다. M5부터 기본 검사 대상에 포함된다.
 - `crates/fastocr-cli`는 멀티페이지 TIFF를 페이지별로 스트리밍 OCR→파싱→YAML 규칙 평가→오버레이 PNG·CSV·JSON으로 출력하는 `fastocr` 실행 바이너리다. M5부터 기본 검사 대상에 포함된다.
 - `crates/fastocr-gui`는 `eframe`/`egui` 기반 데스크톱 확인·수정 UI(`fastocr-gui`)와 GUI 비의존 세션 로직(`ReviewSession`)을 제공한다. M6부터 기본 검사 대상에 포함된다.
+- `crates/fastocr-update`는 오프라인 릴리스 번들의 `SHA256SUMS.txt` 전수 검증과 롤백·설정 보존 업데이트 적용을 제공하며, 온라인 업데이트 보조 코드는 `--features online-update`일 때만 컴파일된다. M7부터 기본 검사 대상에 포함된다.
 
 ## 가정
 - C.G = Chamfer Gauge. 공차 구간은 예시값
@@ -42,6 +43,9 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - GUI에서 `규칙 YAML 선택` 또는 `규칙 재적용`을 실행하면 이미 `Confirmed`이거나 수동 수정된(`manual_override: true`) 항목의 계측기·상태·메모는 보존하고 미확정·비수동 항목만 새 규칙으로 재평가한다.
 - GUI 일괄 확정(`현재 쪽 Auto 확정` / `전체 Auto 확정`)은 `Auto` 상태 항목만 `Confirmed`로 올리며 `NeedsReview` 항목은 자동 확정하지 않는다. 상단 배너는 `"자동 판정은 참고용이며 최종 확정은 검사 담당자 승인이 필요합니다."`를 항상 표시한다.
 - GUI 기본 빌드는 `eframe`의 `glow`·`default_fonts`·`accesskit`·`clipboard`와 `rfd` 기본 기능만 활성화하고 `links`/`wgpu`/HTTP/TLS/웹브라우저 의존성을 포함하지 않으며, 시스템 `malgun.ttf`를 런타임에 읽어 UI 폰트와 내보내기 폰트에 사용한다.
+- M7 오프라인 번들 업데이트(`fastocr update --bundle`)는 번들 디렉터리 내 모든 정규 파일을 `SHA256SUMS.txt`와 대조해 누락·미등록 파일·체크섬 불일치·경로 이탈(`..`/심볼릭 링크/드라이브 문자)이 있으면 대상 디렉터리를 수정하지 않고 중단한다.
+- M7 업데이트 시 대상 디렉터리에 `config/gauge_rules.yaml`이 이미 존재하고 `--overwrite-config`가 없으면 기존 사내 규칙 파일을 유지한 채 새 템플릿을 `config/gauge_rules.yaml.new`로 저장한다.
+- 기본(`default`) 워크스페이스 빌드에는 `online-update` 및 네트워크 크레이트가 컴파일되지 않으며, 릴리스 ZIP(`dist/fastocr-vX.Y.Z-windows-x64.zip`)은 로컬 OCR 모델·DLL·폰트·도면 파일을 포함하지 않는다.
 
 ## 릴리스
 - 태그 vX.Y.Z → CI가 Windows 빌드와 Release 생성(dist)

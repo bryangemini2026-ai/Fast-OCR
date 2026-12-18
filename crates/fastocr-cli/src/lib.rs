@@ -15,6 +15,7 @@ use fastocr_render::{
     PageAnnotation, Point, RenderOptions, render_page_overlay, write_csv_file,
 };
 use fastocr_rules::RuleEngine;
+use fastocr_update::{ApplyOptions, apply_offline_bundle, verify_bundle};
 use image::ImageFormat;
 
 const DEFAULT_RULES_PATH: &str = "config/gauge_rules.yaml";
@@ -31,8 +32,19 @@ pub struct RunArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateArgs {
+    pub bundle_dir: PathBuf,
+    pub target_dir: Option<PathBuf>,
+    pub verify_only: bool,
+    pub overwrite_config: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Run(RunArgs),
+    Update(UpdateArgs),
+    #[cfg(feature = "online-update")]
+    OnlineUpdate(String),
     Help,
 }
 
@@ -47,21 +59,58 @@ pub struct DocumentSummary {
 }
 
 pub fn usage_text() -> &'static str {
-    "\
+    #[cfg(feature = "online-update")]
+    {
+        "\
 Fast-OCR — 도면 치수 OCR 및 계측기 후보 판정 CLI (자동 판정은 참고용)
 
 사용법:
   fastocr run --input <TIFF>... --output <DIR> [옵션]
+  fastocr update --bundle <DIR> [--target <DIR>] [--verify-only] [--overwrite-config]
+  fastocr update --url <HTTPS_URL>
   fastocr --help
 
-옵션:
-  --input <PATH>    입력 .tif/.tiff 파일 (다중 지정 시 반복 가능)
-  --output <DIR>    출력 디렉터리 (page-NNNN.png, results.csv, results.json)
-  --rules <YAML>    계측기 규칙 YAML 경로 (기본값: config/gauge_rules.yaml)
-  --assets <DIR>    오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: local-assets)
-  --font <TTF>      라벨 렌더링용 TrueType 폰트 경로 (기본값: 시스템 malgun.ttf)
-  --force           비어 있지 않은 출력 디렉터리 덮어쓰기 허용
-  -h, --help        도움말 출력"
+run 옵션:
+  --input <PATH>        입력 .tif/.tiff 파일 (다중 지정 시 반복 가능)
+  --output <DIR>        출력 디렉터리 (page-NNNN.png, results.csv, results.json)
+  --rules <YAML>        계측기 규칙 YAML 경로 (기본값: config/gauge_rules.yaml)
+  --assets <DIR>        오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: local-assets)
+  --font <TTF>          라벨 렌더링용 TrueType 폰트 경로 (기본값: 시스템 malgun.ttf)
+  --force               비어 있지 않은 출력 디렉터리 덮어쓰기 허용
+
+update 옵션:
+  --bundle <DIR>        SHA256SUMS.txt가 포함된 오프라인 업데이트 번들 디렉터리
+  --target <DIR>        업데이트를 반영할 설치 디렉터리 (--verify-only 아닐 때 필수)
+  --verify-only         파일 복사 없이 번들 SHA-256 무결성만 검사
+  --overwrite-config    기존 config/gauge_rules.yaml 덮어쓰기 (기본: .new로 보존)
+  --url <HTTPS_URL>     온라인 업데이트 확인 URL (online-update feature 활성 시)
+  -h, --help            도움말 출력"
+    }
+    #[cfg(not(feature = "online-update"))]
+    {
+        "\
+Fast-OCR — 도면 치수 OCR 및 계측기 후보 판정 CLI (자동 판정은 참고용)
+
+사용법:
+  fastocr run --input <TIFF>... --output <DIR> [옵션]
+  fastocr update --bundle <DIR> [--target <DIR>] [--verify-only] [--overwrite-config]
+  fastocr --help
+
+run 옵션:
+  --input <PATH>        입력 .tif/.tiff 파일 (다중 지정 시 반복 가능)
+  --output <DIR>        출력 디렉터리 (page-NNNN.png, results.csv, results.json)
+  --rules <YAML>        계측기 규칙 YAML 경로 (기본값: config/gauge_rules.yaml)
+  --assets <DIR>        오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: local-assets)
+  --font <TTF>          라벨 렌더링용 TrueType 폰트 경로 (기본값: 시스템 malgun.ttf)
+  --force               비어 있지 않은 출력 디렉터리 덮어쓰기 허용
+
+update 옵션:
+  --bundle <DIR>        SHA256SUMS.txt가 포함된 오프라인 업데이트 번들 디렉터리
+  --target <DIR>        업데이트를 반영할 설치 디렉터리 (--verify-only 아닐 때 필수)
+  --verify-only         파일 복사 없이 번들 SHA-256 무결성만 검사
+  --overwrite-config    기존 config/gauge_rules.yaml 덮어쓰기 (기본: .new로 보존)
+  -h, --help            도움말 출력"
+    }
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<Command>
@@ -76,13 +125,15 @@ where
         return Ok(Command::Help);
     };
     let subcmd_str = subcmd.to_string_lossy();
-    if matches!(subcmd_str.as_ref(), "-h" | "--help" | "help") {
-        return Ok(Command::Help);
+    match subcmd_str.as_ref() {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "run" => parse_run_args(iter),
+        "update" => parse_update_args(iter),
+        other => bail!("알 수 없는 하위 명령 '{other}'. `fastocr --help`를 확인하세요."),
     }
-    if subcmd_str != "run" {
-        bail!("알 수 없는 하위 명령 '{subcmd_str}'. `fastocr --help`를 확인하세요.");
-    }
+}
 
+fn parse_run_args(mut iter: impl Iterator<Item = OsString>) -> Result<Command> {
     let mut inputs = Vec::new();
     let mut output_dir: Option<PathBuf> = None;
     let mut rules_path: Option<PathBuf> = None;
@@ -136,6 +187,65 @@ where
         assets_dir: assets_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_ASSETS_DIR)),
         font_path,
         force,
+    }))
+}
+
+fn parse_update_args(mut iter: impl Iterator<Item = OsString>) -> Result<Command> {
+    let mut bundle_dir: Option<PathBuf> = None;
+    let mut target_dir: Option<PathBuf> = None;
+    let mut verify_only = false;
+    let mut overwrite_config = false;
+    #[cfg(feature = "online-update")]
+    let mut online_url: Option<String> = None;
+
+    while let Some(arg) = iter.next() {
+        let flag = arg.to_string_lossy().into_owned();
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--verify-only" => verify_only = true,
+            "--overwrite-config" => overwrite_config = true,
+            "--bundle" => {
+                if bundle_dir.is_some() {
+                    bail!("--bundle 옵션은 한 번만 지정할 수 있습니다.");
+                }
+                bundle_dir = Some(PathBuf::from(next_value(&mut iter, "--bundle")?));
+            }
+            "--target" => {
+                if target_dir.is_some() {
+                    bail!("--target 옵션은 한 번만 지정할 수 있습니다.");
+                }
+                target_dir = Some(PathBuf::from(next_value(&mut iter, "--target")?));
+            }
+            #[cfg(feature = "online-update")]
+            "--url" => {
+                if online_url.is_some() {
+                    bail!("--url 옵션은 한 번만 지정할 수 있습니다.");
+                }
+                let raw = next_value(&mut iter, "--url")?;
+                online_url = Some(raw.to_string_lossy().into_owned());
+            }
+            other => bail!("알 수 없는 옵션 '{other}'. `fastocr --help`를 확인하세요."),
+        }
+    }
+
+    #[cfg(feature = "online-update")]
+    if let Some(url) = online_url {
+        if bundle_dir.is_some() || target_dir.is_some() || verify_only {
+            bail!("--url과 --bundle/--target/--verify-only는 함께 사용할 수 없습니다.");
+        }
+        return Ok(Command::OnlineUpdate(url));
+    }
+
+    let bundle_dir = bundle_dir.context("--bundle <DIR>를 지정하세요.")?;
+    if !verify_only && target_dir.is_none() {
+        bail!("--target <DIR> 또는 --verify-only를 지정하세요.");
+    }
+
+    Ok(Command::Update(UpdateArgs {
+        bundle_dir,
+        target_dir,
+        verify_only,
+        overwrite_config,
     }))
 }
 
@@ -415,4 +525,40 @@ pub fn format_summary_line(summary: &DocumentSummary) -> String {
 
 pub fn advisory_notice() -> &'static str {
     ADVISORY_NOTICE
+}
+
+pub fn run_update(args: &UpdateArgs) -> Result<String> {
+    if args.verify_only {
+        let verified = verify_bundle(&args.bundle_dir)?;
+        return Ok(format!(
+            "번들 무결성 확인 완료: {} ({}개 파일 SHA-256 일치)",
+            verified.root.display(),
+            verified.entries.len()
+        ));
+    }
+    let target = args
+        .target_dir
+        .as_deref()
+        .context("--target <DIR>를 지정하세요.")?;
+    let report = apply_offline_bundle(
+        &args.bundle_dir,
+        target,
+        &ApplyOptions {
+            overwrite_config: args.overwrite_config,
+        },
+    )?;
+    if report.preserved_configs.is_empty() {
+        Ok(format!(
+            "오프라인 업데이트 완료: {} ({}개 파일 반영)",
+            target.display(),
+            report.updated_files.len()
+        ))
+    } else {
+        Ok(format!(
+            "오프라인 업데이트 완료: {} ({}개 파일 반영, 기존 설정 보존: {} -> .new 저장)",
+            target.display(),
+            report.updated_files.len(),
+            report.preserved_configs.join(", ")
+        ))
+    }
 }

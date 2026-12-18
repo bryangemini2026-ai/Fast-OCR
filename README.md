@@ -1,5 +1,10 @@
 # Fast-OCR
 
+## M7 · Windows 릴리스 번들 및 오프라인 업데이트
+
+[scripts/build-dist.ps1](scripts/build-dist.ps1)는 `fastocr.exe`, `fastocr-gui.exe`, [계측기 규칙 초안](config/gauge_rules.yaml), [자산 SHA-256](crates/fastocr-ocr/assets.sha256), [CHANGELOG](CHANGELOG.md), [서드파티 라이선스](THIRD_PARTY_LICENSES.md)를 묶어 `dist/fastocr-v<버전>-windows-x64.zip`과 `SHA256SUMS.txt`를 생성한다 (`v*.*.*` 태그 푸시 시 [릴리스 워크플로](.github/workflows/release.yml) 자동 실행).
+폐쇄망 PC에서는 `fastocr update --bundle <번들폴더> --target <설치폴더>`로 전체 SHA-256 검증 후 기존 `config/gauge_rules.yaml`을 보존하며 안전하게 업데이트할 수 있다. [M7 실행 방법과 검증 결과](docs/m7-report.md)
+
 ## M6 · 확인/수정 데스크톱 GUI (`fastocr-gui`)
 
 [fastocr-gui](crates/fastocr-gui)는 `.tif/.tiff` 도면(백그라운드 오프라인 OCR) 또는 CLI가 생성한 `results.json`을 열어 줌/팬, 치수 클릭 선택, YAML 기반 계측기 수정, 검사 상태(`Auto`/`NeedsReview`/`Confirmed`)·메모 편집, YAML 규칙 재적용, 수정된 오버레이 PNG/CSV/JSON 내보내기를 수행한다.

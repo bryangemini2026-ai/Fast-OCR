@@ -5,10 +5,11 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use fastocr_cli::{Command, parse_args, run_pipeline};
+use fastocr_cli::{Command, UpdateArgs, parse_args, run_pipeline, run_update};
 use fastocr_ocr::{OcrEngine, OcrError, Point, Region};
 use fastocr_render::{CSV_HEADERS, DocumentAnnotation, FontFace, InspectionStatus, RenderError};
 use fastocr_rules::RuleEngine;
+use fastocr_update::{MANIFEST_FILE, sha256_file};
 use image::RgbImage;
 use tiff::encoder::{TiffEncoder, colortype};
 
@@ -305,6 +306,89 @@ fn multi_input_uses_unique_subdirectories_and_error_cleans_up() {
     .unwrap_err();
     assert!(err.to_string().contains("2페이지 OCR 실패"));
     assert!(!fail_dir.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parses_and_executes_offline_update_subcommand() {
+    let cmd = parse_args([
+        "fastocr",
+        "update",
+        "--bundle",
+        "dist/pkg",
+        "--target",
+        "install",
+        "--overwrite-config",
+    ])
+    .unwrap();
+    assert_eq!(
+        cmd,
+        Command::Update(UpdateArgs {
+            bundle_dir: PathBuf::from("dist/pkg"),
+            target_dir: Some(PathBuf::from("install")),
+            verify_only: false,
+            overwrite_config: true,
+        })
+    );
+    assert!(parse_args(["fastocr", "update"]).is_err());
+    assert!(parse_args(["fastocr", "update", "--bundle", "dist/pkg"]).is_err());
+
+    #[cfg(not(feature = "online-update"))]
+    assert!(
+        parse_args([
+            "fastocr",
+            "update",
+            "--url",
+            "https://example.invalid/SHA256SUMS.txt"
+        ])
+        .is_err()
+    );
+
+    let dir = fresh_temp_dir("update-cmd");
+    let bundle = dir.join("bundle");
+    let target = dir.join("target");
+    fs::create_dir_all(bundle.join("config")).unwrap();
+    fs::write(bundle.join("README.md"), b"readme\n").unwrap();
+    fs::write(bundle.join("config/gauge_rules.yaml"), b"version: 1\n").unwrap();
+
+    let h1 = sha256_file(&bundle.join("README.md")).unwrap();
+    let h2 = sha256_file(&bundle.join("config/gauge_rules.yaml")).unwrap();
+    fs::write(
+        bundle.join(MANIFEST_FILE),
+        format!("{h1}  README.md\n{h2}  config/gauge_rules.yaml\n"),
+    )
+    .unwrap();
+
+    let verify_msg = run_update(&UpdateArgs {
+        bundle_dir: bundle.clone(),
+        target_dir: None,
+        verify_only: true,
+        overwrite_config: false,
+    })
+    .unwrap();
+    assert!(verify_msg.contains("2개 파일 SHA-256 일치"));
+
+    let apply_msg = run_update(&UpdateArgs {
+        bundle_dir: bundle.clone(),
+        target_dir: Some(target.clone()),
+        verify_only: false,
+        overwrite_config: false,
+    })
+    .unwrap();
+    assert!(apply_msg.contains("2개 파일 반영"));
+    assert!(target.join("README.md").exists());
+
+    fs::write(bundle.join("README.md"), b"tampered\n").unwrap();
+    assert!(
+        run_update(&UpdateArgs {
+            bundle_dir: bundle,
+            target_dir: Some(target),
+            verify_only: false,
+            overwrite_config: false,
+        })
+        .is_err()
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

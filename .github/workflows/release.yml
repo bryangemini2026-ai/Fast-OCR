@@ -1,0 +1,96 @@
+name: Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0)'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+
+      - name: Format
+        run: cargo +stable fmt --all --check
+
+      - name: Clippy
+        run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo +stable test --locked --workspace
+
+      - name: Defense Air-Gap Feature Audit
+        run: |
+          $tree = cargo +stable tree --locked --workspace -e features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bad = $tree | Select-String -Pattern 'online-update|download-binaries|auto-download|\b(reqwest|ureq|hyper|webbrowser|rustls|native-tls)\b'
+          if ($bad) {
+            $bad | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          cargo +stable clippy --locked -p fastocr-update -p fastocr-cli --features online-update --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --locked -p fastocr-update --features online-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows Distribution Bundle
+        run: |
+          $ver = if ('${{ github.ref_type }}' -eq 'tag') {
+            '${{ github.ref_name }}'.TrimStart('v')
+          } else {
+            '${{ inputs.version }}'.TrimStart('v')
+          }
+          .\scripts\build-dist.ps1 -Version $ver -OutRoot .\dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "DIST_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Smoke Test Packaged Binaries and Offline Bundle Update
+        run: |
+          $bundle = ".\dist\fastocr-v$env:DIST_VERSION-windows-x64"
+          & "$bundle\fastocr.exe" --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$bundle\fastocr-gui.exe" --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$bundle\fastocr.exe" update --bundle $bundle --verify-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$bundle\fastocr.exe" update --bundle $bundle --target .\verify-install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\verify-install\fastocr.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Artifacts on Manual Dispatch
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b5231d9c747d441 # v4.6.2
+        with:
+          name: fastocr-windows-dist
+          path: |
+            dist/fastocr-v*-windows-x64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $zip = ".\dist\fastocr-v$env:DIST_VERSION-windows-x64.zip"
+          gh release create $tag $zip .\dist\SHA256SUMS.txt --title "Fast-OCR $tag" --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
