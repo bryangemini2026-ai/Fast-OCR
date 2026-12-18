@@ -19,6 +19,4 @@ fastocr-render.workspace = true
 fastocr-rules.workspace = true
 image = { workspace = true, features = ["png"] }
 rfd.workspace = true
-
-[dev-dependencies]
 tiff.workspace = true
