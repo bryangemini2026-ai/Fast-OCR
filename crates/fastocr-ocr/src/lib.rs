@@ -9,6 +9,22 @@ use thiserror::Error;
 
 pub use oar::{OarEngine, REQUIRED_ASSET_FILES};
 
+/// Incremental progress emitted during single-page OCR recognition.
+#[derive(Debug, Clone)]
+pub enum OcrProgress {
+    /// Text-region detection completed; polygons are ordered top-to-bottom in scan order.
+    Detected {
+        polygons: Vec<Vec<Point>>,
+        chunk_size: usize,
+    },
+    /// One spatial chunk finished recognition, orientation, fallback, and topology verification.
+    Batch {
+        regions: Vec<Region>,
+        processed: usize,
+        total: usize,
+    },
+}
+
 /// Pixel coordinates in the input image, measured from the top left.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Point {
@@ -55,6 +71,29 @@ pub enum OcrError {
 /// Implementations own their model sessions and can be reused across pages.
 pub trait OcrEngine {
     fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError>;
+
+    /// Streaming recognition emitting detection candidates and progressive recognized batches.
+    fn recognize_streaming(
+        &self,
+        image: &RgbImage,
+        on_progress: &mut dyn FnMut(OcrProgress),
+    ) -> Result<Vec<Region>, OcrError> {
+        let regions = self.recognize(image)?;
+        let total = regions.len();
+        if total > 0 {
+            let polygons = regions.iter().map(|r| r.polygon.clone()).collect();
+            on_progress(OcrProgress::Detected {
+                polygons,
+                chunk_size: total,
+            });
+            on_progress(OcrProgress::Batch {
+                regions: regions.clone(),
+                processed: total,
+                total,
+            });
+        }
+        Ok(regions)
+    }
 }
 
 #[derive(Debug, Error)]

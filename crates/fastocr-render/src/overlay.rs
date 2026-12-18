@@ -94,6 +94,8 @@ impl Rect {
     }
 }
 
+type Segment = ((i32, i32), (i32, i32));
+
 /// Draw bounding polygons, status badges, and an advisory legend onto a copy of the page image.
 pub fn render_page_overlay(
     image: &RgbImage,
@@ -119,20 +121,37 @@ pub fn render_page_overlay(
         .map(|item| polygon_bbox(&item.polygon, img_w, img_h))
         .collect();
 
-    let mut occupied: Vec<Rect> = item_boxes
+    let mut dim_obstacles: Vec<Option<Rect>> = item_boxes
         .iter()
-        .flatten()
-        .map(|bbox| bbox.padded(3))
+        .map(|opt| opt.map(|b| b.padded(5)))
         .collect();
+    let mut legend_obstacle: Option<Rect> = None;
 
     if options.draw_legend {
-        let legend_rect = draw_legend(&mut canvas, font, font_size, &occupied);
-        if let Some(rect) = legend_rect {
-            occupied.push(rect.padded(4));
-        }
+        let existing_flat: Vec<Rect> = dim_obstacles.iter().flatten().copied().collect();
+        let legend_rect = draw_legend(&mut canvas, font, font_size, &existing_flat);
+        legend_obstacle = legend_rect.map(|r| r.padded(4));
     }
 
-    for (item, maybe_bbox) in items.iter().zip(item_boxes.iter()) {
+    // Pass 1: draw polygon outlines and plan all badge/leader placements against ALL dimension boxes.
+    let mut badge_obstacles: Vec<Rect> = Vec::with_capacity(items.len());
+    if let Some(leg) = legend_obstacle {
+        badge_obstacles.push(leg);
+    }
+    let mut placed_leaders: Vec<Segment> = Vec::with_capacity(items.len() * 2);
+    struct PlannedOverlay {
+        label: String,
+        color: Rgb<u8>,
+        badge: Rect,
+        leader: Vec<(i32, i32)>,
+        draw_leader: bool,
+    }
+    let mut planned = Vec::with_capacity(items.len());
+
+    // Ensure dim_obstacles slice stays aligned with `items` indices.
+    let _ = &mut dim_obstacles;
+
+    for (idx, (item, maybe_bbox)) in items.iter().zip(item_boxes.iter()).enumerate() {
         let color = status_color(item.status);
         draw_polygon_outline(&mut canvas, &item.polygon, color);
 
@@ -146,25 +165,81 @@ pub fn render_page_overlay(
         let bw = (text_w + pad_x * 2).min((img_w - 4).max(8));
         let bh = (text_h + pad_y * 2).min((img_h - 4).max(8));
 
-        let badge = choose_badge_rect(bbox, bw, bh, img_w, img_h, &occupied);
-        if bbox.distance_sq_to(badge) > 10 * 10 {
-            let ((px, py), (qx, qy)) = bbox.nearest_points(badge);
-            draw_thick_line(&mut canvas, px, py, qx, qy, color, 1);
+        let badge = choose_badge_rect(
+            bbox,
+            bw,
+            bh,
+            img_w,
+            img_h,
+            idx,
+            &dim_obstacles,
+            &badge_obstacles,
+            &placed_leaders,
+        );
+        let draw_leader = bbox.distance_sq_to(badge) > 1;
+        let leader = if draw_leader {
+            compute_leader_points(bbox, badge)
+        } else {
+            Vec::new()
+        };
+        for seg in leader.windows(2) {
+            placed_leaders.push((seg[0], seg[1]));
         }
+        badge_obstacles.push(badge.padded(3));
+        planned.push(PlannedOverlay {
+            label,
+            color,
+            badge,
+            leader,
+            draw_leader,
+        });
+    }
 
+    // Pass 2: draw all CAD leader lines + anchor dots underneath badges.
+    for entry in &planned {
+        if entry.draw_leader && entry.leader.len() >= 2 {
+            for seg in entry.leader.windows(2) {
+                draw_thick_line(
+                    &mut canvas,
+                    seg[0].0,
+                    seg[0].1,
+                    seg[1].0,
+                    seg[1].1,
+                    WHITE,
+                    3,
+                );
+            }
+            for seg in entry.leader.windows(2) {
+                draw_thick_line(
+                    &mut canvas,
+                    seg[0].0,
+                    seg[0].1,
+                    seg[1].0,
+                    seg[1].1,
+                    entry.color,
+                    2,
+                );
+            }
+            let anchor = entry.leader[0];
+            draw_filled_circle(&mut canvas, anchor.0, anchor.1, 4, WHITE);
+            draw_filled_circle(&mut canvas, anchor.0, anchor.1, 3, entry.color);
+        }
+    }
+
+    // Pass 3: draw all badges on top of leader lines so text is never obscured.
+    for entry in &planned {
         // White 1px outer halo keeps badges legible when crossing dark CAD lines.
-        fill_rect_alpha(&mut canvas, badge.padded(1), WHITE, 0.92);
-        fill_rect_alpha(&mut canvas, badge, color, 0.96);
+        fill_rect_alpha(&mut canvas, entry.badge.padded(1), WHITE, 0.92);
+        fill_rect_alpha(&mut canvas, entry.badge, entry.color, 0.96);
         draw_text(
             &mut canvas,
             font.as_font(),
             scale,
-            &label,
-            badge.x0 + pad_x,
-            badge.y0 + pad_y,
+            &entry.label,
+            entry.badge.x0 + 7,
+            entry.badge.y0 + 3,
             WHITE,
         );
-        occupied.push(badge.padded(2));
     }
 
     canvas
@@ -233,62 +308,183 @@ fn draw_polygon_outline(canvas: &mut RgbImage, polygon: &[Point], color: Rgb<u8>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_badge_rect(
     bbox: Rect,
     bw: i32,
     bh: i32,
     img_w: i32,
     img_h: i32,
-    occupied: &[Rect],
+    own_idx: usize,
+    dim_obstacles: &[Option<Rect>],
+    badge_obstacles: &[Rect],
+    existing_leaders: &[Segment],
 ) -> Rect {
-    let max_x = (img_w - bw - 2).max(2);
-    let max_y = (img_h - bh - 2).max(2);
-    let clamp_rect = |x: i32, y: i32| Rect::from_xywh(x.clamp(2, max_x), y.clamp(2, max_y), bw, bh);
+    let max_x = (img_w - bw - 4).max(4);
+    let max_y = (img_h - bh - 4).max(4);
+    let clamp_rect = |x: i32, y: i32| Rect::from_xywh(x.clamp(4, max_x), y.clamp(4, max_y), bw, bh);
 
-    let mut candidates = Vec::with_capacity(28);
-    let gap = 6;
+    let base_gap = (bh / 2).max(16);
+    let step_y = bh + 10;
+    let step_x = (bw / 2).max(20);
     let center_x = (bbox.x0 + bbox.x1 - bw) / 2;
     let center_y = (bbox.y0 + bbox.y1 - bh) / 2;
-    let step_y = bh + 6;
-    let step_x = (bw / 2).max(16);
 
-    for layer in 0..=2 {
-        let extra = layer * step_y;
-        // Above & below
-        candidates.push(clamp_rect(bbox.x0, bbox.y0 - gap - bh - extra));
-        candidates.push(clamp_rect(center_x, bbox.y0 - gap - bh - extra));
-        candidates.push(clamp_rect(bbox.x1 - bw, bbox.y0 - gap - bh - extra));
-        candidates.push(clamp_rect(bbox.x0, bbox.y1 + gap + extra));
-        candidates.push(clamp_rect(center_x, bbox.y1 + gap + extra));
-        candidates.push(clamp_rect(bbox.x1 - bw, bbox.y1 + gap + extra));
-        // Right & left
-        let extra_x = layer * step_x;
-        candidates.push(clamp_rect(bbox.x1 + gap + extra_x, center_y));
-        candidates.push(clamp_rect(bbox.x1 + gap + extra_x, bbox.y0));
-        candidates.push(clamp_rect(bbox.x0 - gap - bw - extra_x, center_y));
-        candidates.push(clamp_rect(bbox.x0 - gap - bw - extra_x, bbox.y0));
-    }
-    // Horizontal fallback shifts above/below when neighboring regions sit tightly stacked.
-    for shift in [step_x, -step_x] {
-        candidates.push(clamp_rect(bbox.x0 + shift, bbox.y0 - gap - bh));
-        candidates.push(clamp_rect(bbox.x0 + shift, bbox.y1 + gap));
-    }
+    let mut best = clamp_rect(bbox.x1 + base_gap, bbox.y0 - base_gap - bh);
+    let mut best_score = (i64::MAX, i64::MAX, i64::MAX);
 
-    let mut best = clamp_rect(bbox.x0, bbox.y0 - gap - bh);
-    let mut best_score = (i64::MAX, i64::MAX);
-    for cand in candidates {
-        let overlap: i64 = occupied.iter().map(|occ| cand.overlap_area(*occ)).sum();
-        let dist = cand.distance_sq_to(bbox);
-        let score = (overlap, dist);
-        if score < best_score {
-            best_score = score;
-            best = cand;
-            if overlap == 0 && dist <= i64::from(gap * gap) {
-                break;
+    for ring in 0..=6 {
+        let gap_y = base_gap + ring * step_y;
+        let gap_x = base_gap + ring * step_x;
+        let candidates = [
+            // Diagonals first (classic CAD callout positions): NE, NW, SE, SW
+            clamp_rect(bbox.x1 + gap_x / 2, bbox.y0 - gap_y - bh),
+            clamp_rect(bbox.x0 - bw - gap_x / 2, bbox.y0 - gap_y - bh),
+            clamp_rect(bbox.x1 + gap_x / 2, bbox.y1 + gap_y),
+            clamp_rect(bbox.x0 - bw - gap_x / 2, bbox.y1 + gap_y),
+            // Cardinal above, below, right, left
+            clamp_rect(center_x, bbox.y0 - gap_y - bh),
+            clamp_rect(center_x, bbox.y1 + gap_y),
+            clamp_rect(bbox.x1 + gap_x, center_y),
+            clamp_rect(bbox.x0 - bw - gap_x, center_y),
+            // Shifted above/below for crowded horizontal clusters
+            clamp_rect(bbox.x0 + step_x, bbox.y0 - gap_y - bh),
+            clamp_rect(bbox.x0 - step_x, bbox.y0 - gap_y - bh),
+            clamp_rect(bbox.x0 + step_x, bbox.y1 + gap_y),
+            clamp_rect(bbox.x0 - step_x, bbox.y1 + gap_y),
+        ];
+
+        for cand in candidates {
+            let dim_overlap: i64 = dim_obstacles
+                .iter()
+                .flatten()
+                .map(|occ| cand.overlap_area(*occ))
+                .sum();
+            let badge_overlap: i64 = badge_obstacles
+                .iter()
+                .map(|occ| cand.overlap_area(*occ))
+                .sum();
+            let overlap_penalty = dim_overlap * 10 + badge_overlap * 8;
+
+            let leader = compute_leader_points(bbox, cand);
+            let mut crossings = 0i64;
+            let mut hits_other_dim = 0i64;
+            for seg in leader.windows(2) {
+                for &other in existing_leaders {
+                    if segments_intersect(seg[0], seg[1], other.0, other.1) {
+                        crossings += 1;
+                    }
+                }
+                for (oi, maybe_dim) in dim_obstacles.iter().enumerate() {
+                    if oi == own_idx {
+                        continue;
+                    }
+                    if let Some(other_dim) = maybe_dim
+                        && segment_hits_rect(seg[0], seg[1], *other_dim)
+                    {
+                        hits_other_dim += 1;
+                    }
+                }
+            }
+
+            let dist = cand.distance_sq_to(bbox);
+            let score = (overlap_penalty, crossings * 4 + hits_other_dim, dist);
+            if score < best_score {
+                best_score = score;
+                best = cand;
+                if ring == 0 && overlap_penalty == 0 && crossings == 0 && hits_other_dim == 0 {
+                    return best;
+                }
             }
         }
     }
     best
+}
+
+fn compute_leader_points(bbox: Rect, badge: Rect) -> Vec<(i32, i32)> {
+    let badge_cx = (badge.x0 + badge.x1) / 2;
+    let badge_cy = (badge.y0 + badge.y1) / 2;
+    let bbox_cx = (bbox.x0 + bbox.x1) / 2;
+    let anchor = (
+        badge_cx.clamp(bbox.x0, bbox.x1.max(bbox.x0)),
+        badge_cy.clamp(bbox.y0, bbox.y1.max(bbox.y0)),
+    );
+
+    if badge.x0 - bbox.x1 >= 8 && badge_cx > bbox_cx {
+        let gap = badge.x0 - anchor.0;
+        let shoulder = gap.clamp(0, 10);
+        let attach = (badge.x0, badge_cy);
+        let elbow = (badge.x0 - shoulder, badge_cy);
+        if elbow == attach {
+            vec![anchor, attach]
+        } else {
+            vec![anchor, elbow, attach]
+        }
+    } else if bbox.x0 - badge.x1 >= 8 && badge_cx < bbox_cx {
+        let gap = anchor.0 - badge.x1;
+        let shoulder = gap.clamp(0, 10);
+        let attach = (badge.x1, badge_cy);
+        let elbow = (badge.x1 + shoulder, badge_cy);
+        if elbow == attach {
+            vec![anchor, attach]
+        } else {
+            vec![anchor, elbow, attach]
+        }
+    } else {
+        let (p0, p1) = bbox.nearest_points(badge);
+        vec![p0, p1]
+    }
+}
+
+fn segments_intersect(a0: (i32, i32), a1: (i32, i32), b0: (i32, i32), b1: (i32, i32)) -> bool {
+    if a0.0.max(a1.0) < b0.0.min(b1.0)
+        || b0.0.max(b1.0) < a0.0.min(a1.0)
+        || a0.1.max(a1.1) < b0.1.min(b1.1)
+        || b0.1.max(b1.1) < a0.1.min(a1.1)
+    {
+        return false;
+    }
+    let orient = |p: (i32, i32), q: (i32, i32), r: (i32, i32)| -> i64 {
+        i64::from(q.0 - p.0) * i64::from(r.1 - p.1) - i64::from(q.1 - p.1) * i64::from(r.0 - p.0)
+    };
+    let o1 = orient(a0, a1, b0);
+    let o2 = orient(a0, a1, b1);
+    let o3 = orient(b0, b1, a0);
+    let o4 = orient(b0, b1, a1);
+    (o1.signum() * o2.signum() <= 0) && (o3.signum() * o4.signum() <= 0)
+}
+
+fn segment_hits_rect(p0: (i32, i32), p1: (i32, i32), r: Rect) -> bool {
+    if p0.0.max(p1.0) < r.x0
+        || p0.0.min(p1.0) > r.x1
+        || p0.1.max(p1.1) < r.y0
+        || p0.1.min(p1.1) > r.y1
+    {
+        return false;
+    }
+    let inside = |p: (i32, i32)| p.0 >= r.x0 && p.0 <= r.x1 && p.1 >= r.y0 && p.1 <= r.y1;
+    if inside(p0) || inside(p1) {
+        return true;
+    }
+    let tl = (r.x0, r.y0);
+    let tr = (r.x1, r.y0);
+    let br = (r.x1, r.y1);
+    let bl = (r.x0, r.y1);
+    segments_intersect(p0, p1, tl, tr)
+        || segments_intersect(p0, p1, tr, br)
+        || segments_intersect(p0, p1, br, bl)
+        || segments_intersect(p0, p1, bl, tl)
+}
+
+fn draw_filled_circle(canvas: &mut RgbImage, cx: i32, cy: i32, radius: i32, color: Rgb<u8>) {
+    let r2 = radius * radius;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            if dx * dx + dy * dy <= r2 {
+                blend_pixel(canvas, cx + dx, cy + dy, color, 1.0);
+            }
+        }
+    }
 }
 
 fn draw_legend(

@@ -32,12 +32,13 @@ use rfd::FileDialog;
 use crate::{
     args::GuiArgs,
     canvas::{
-        LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PageRevealAnim, build_loupe_crop,
-        make_display_texture_image, make_thumbnail, paint_item_overlay, paint_scanline_overlay,
+        LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PlacedBadge, ScanHudState, build_loupe_crop,
+        compute_badge_layout, format_overlay_label, make_display_texture_image, make_thumbnail,
+        paint_cyber_scan_overlay, paint_item_badge, paint_item_leader, paint_item_polygon,
         paint_spotlight_dim,
     },
     logger,
-    session::{ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
+    session::{PageStreamUpdate, ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
     theme::{Palette, ThemeMode, apply_theme},
 };
 
@@ -66,6 +67,17 @@ enum MarkingEvent {
         page_idx: usize,
         total_pages: usize,
     },
+    PageDetected {
+        page_idx: usize,
+        polygons: Vec<Vec<fastocr_render::Point>>,
+        chunk_size: usize,
+    },
+    PageBatch {
+        page_idx: usize,
+        new_items: Vec<AnnotationItem>,
+        processed: usize,
+        total: usize,
+    },
     PageMarked {
         page_idx: usize,
         page_annotation: PageAnnotation,
@@ -79,6 +91,9 @@ struct MarkingJob {
     total_pages: usize,
     completed_pages: usize,
     scanning_page: Option<usize>,
+    page_processed: usize,
+    page_total: usize,
+    page_kept: usize,
     stage_text: String,
 }
 
@@ -112,7 +127,8 @@ pub struct FastOcrApp {
     cached_engine: Option<(PathBuf, Arc<OarEngine>)>,
     pending_load: Option<LoadJob>,
     pending_marking: Option<MarkingJob>,
-    page_reveals: HashMap<usize, PageRevealAnim>,
+    scan_hud: Option<(usize, ScanHudState)>,
+    item_arrivals: HashMap<(usize, usize), f64>,
     main_texture: Option<(usize, TextureHandle)>,
     scaled_texture_logged_page: Option<(usize, u32)>,
     thumb_textures: Vec<Option<TextureHandle>>,
@@ -191,7 +207,8 @@ impl FastOcrApp {
             cached_engine: None,
             pending_load: None,
             pending_marking: None,
-            page_reveals: HashMap::new(),
+            scan_hud: None,
+            item_arrivals: HashMap::new(),
             main_texture: None,
             scaled_texture_logged_page: None,
             thumb_textures: Vec::new(),
@@ -503,7 +520,11 @@ impl FastOcrApp {
         for page in &mut session.document.pages {
             page.items.clear();
         }
-        self.page_reveals.clear();
+        let now = ctx.input(|i| i.time);
+        self.scan_hud = Some((0, ScanHudState::new(now)));
+        self.item_arrivals.clear();
+        self.show_overlay = true;
+        self.sidebar_tab = SidebarTab::Review;
         self.loupe_cache = None;
         self.draft_key = None;
         self.hovered_list_item_id = None;
@@ -547,6 +568,9 @@ impl FastOcrApp {
             total_pages,
             completed_pages: 0,
             scanning_page: Some(0),
+            page_processed: 0,
+            page_total: 0,
+            page_kept: 0,
             stage_text: "오프라인 OCR 모델 준비 중...".to_owned(),
         });
         self.status_message = "계측기 마킹을 시작합니다...".to_owned();
@@ -586,13 +610,37 @@ impl FastOcrApp {
                         ));
                         let page_start = Instant::now();
                         let (page_annotation, filtered_out) =
-                            ReviewSession::recognize_page_with_options(
+                            ReviewSession::recognize_page_streaming(
                                 &loaded_page,
                                 dpi,
                                 &rules,
                                 engine.as_ref(),
                                 filter_non_dimensions,
                                 general_tolerance_override,
+                                |update| {
+                                    let ev = match update {
+                                        PageStreamUpdate::Detected {
+                                            polygons,
+                                            chunk_size,
+                                        } => MarkingEvent::PageDetected {
+                                            page_idx,
+                                            polygons,
+                                            chunk_size,
+                                        },
+                                        PageStreamUpdate::LiveBatch {
+                                            new_items,
+                                            processed,
+                                            total,
+                                        } => MarkingEvent::PageBatch {
+                                            page_idx,
+                                            new_items,
+                                            processed,
+                                            total,
+                                        },
+                                    };
+                                    let _ = tx.send(ev);
+                                    ctx_clone.request_repaint();
+                                },
                             )?;
                         let page_ms = page_start.elapsed().as_millis();
                         let kept = page_annotation.items.len();
@@ -652,8 +700,19 @@ impl FastOcrApp {
         self.poll_pending_marking(ctx);
 
         let now = ctx.input(|i| i.time);
-        self.page_reveals.retain(|_, anim| !anim.is_finished(now));
-        if self.pending_marking.is_some() || !self.page_reveals.is_empty() {
+        self.item_arrivals.retain(|_, start| now - *start < 0.42);
+        if self.pending_marking.is_none()
+            && self
+                .scan_hud
+                .as_ref()
+                .is_some_and(|(_, hud)| hud.completed_at.is_some_and(|done| now - done >= 0.55))
+        {
+            self.scan_hud = None;
+        }
+        if self.pending_marking.is_some()
+            || self.scan_hud.is_some()
+            || !self.item_arrivals.is_empty()
+        {
             ctx.request_repaint();
         }
     }
@@ -742,12 +801,13 @@ impl FastOcrApp {
                 } => {
                     if let Some(job) = self.pending_marking.as_mut() {
                         job.scanning_page = Some(page_idx);
-                        job.stage_text = format!(
-                            "{}/{}쪽 치수 검출 및 계측기 판정 중...",
-                            page_idx + 1,
-                            total_pages
-                        );
+                        job.page_processed = 0;
+                        job.page_total = 0;
+                        job.page_kept = 0;
+                        job.stage_text =
+                            format!("{}/{}쪽 치수 영역 스캔 중...", page_idx + 1, total_pages);
                     }
+                    self.scan_hud = Some((page_idx, ScanHudState::new(now)));
                     if let Some(session) = self.session.as_mut()
                         && session.current_page_idx != page_idx
                     {
@@ -758,7 +818,65 @@ impl FastOcrApp {
                         self.draft_key = None;
                     }
                     self.status_message =
-                        format!("{}/{}쪽 스캔 및 마킹 중...", page_idx + 1, total_pages);
+                        format!("{}/{}쪽 치수 영역 스캔 중...", page_idx + 1, total_pages);
+                }
+                MarkingEvent::PageDetected {
+                    page_idx,
+                    polygons,
+                    chunk_size,
+                } => {
+                    let total = polygons.len();
+                    if let Some(job) = self.pending_marking.as_mut() {
+                        job.page_total = total;
+                        job.stage_text = format!(
+                            "{}/{}쪽 후보 {total}건 검출 — 실시간 판독 중...",
+                            page_idx + 1,
+                            job.total_pages
+                        );
+                    }
+                    if let Some((hud_page, hud)) = self.scan_hud.as_mut()
+                        && *hud_page == page_idx
+                    {
+                        hud.detected_polygons = polygons;
+                        hud.chunk_size = chunk_size.max(1);
+                        hud.total = total;
+                    }
+                }
+                MarkingEvent::PageBatch {
+                    page_idx,
+                    new_items,
+                    processed,
+                    total,
+                } => {
+                    let added = new_items.len();
+                    if self.enable_marking_animation {
+                        for (idx, it) in new_items.iter().enumerate() {
+                            self.item_arrivals
+                                .insert((page_idx, it.id), now + (idx as f64) * 0.035);
+                        }
+                    }
+                    if let Some(session) = self.session.as_mut() {
+                        session.append_live_items(page_idx, new_items);
+                    }
+                    if let Some(job) = self.pending_marking.as_mut() {
+                        job.page_processed = processed;
+                        job.page_total = total;
+                        job.page_kept += added;
+                        job.stage_text = format!(
+                            "{}/{}쪽 실시간 판독 중 ({processed}/{total} · 치수 {}건)",
+                            page_idx + 1,
+                            job.total_pages,
+                            job.page_kept
+                        );
+                    }
+                    if let Some((hud_page, hud)) = self.scan_hud.as_mut()
+                        && *hud_page == page_idx
+                    {
+                        hud.processed = processed;
+                        hud.total = total;
+                        hud.kept_dims += added;
+                    }
+                    self.scroll_list_to_selected = true;
                 }
                 MarkingEvent::PageMarked {
                     page_idx,
@@ -767,16 +885,16 @@ impl FastOcrApp {
                     if let Some(job) = self.pending_marking.as_mut() {
                         job.completed_pages += 1;
                     }
+                    let kept = page_annotation.items.len();
                     if let Some(session) = self.session.as_mut() {
                         session.apply_marked_page(page_idx, page_annotation);
-                        if self.enable_marking_animation
-                            && let Some(items) =
-                                session.document.pages.get(page_idx).map(|p| &p.items)
-                            && !items.is_empty()
-                        {
-                            self.page_reveals
-                                .insert(page_idx, PageRevealAnim::from_items(items, now));
-                        }
+                    }
+                    if let Some((hud_page, hud)) = self.scan_hud.as_mut()
+                        && *hud_page == page_idx
+                    {
+                        hud.processed = hud.total;
+                        hud.kept_dims = kept;
+                        hud.completed_at = Some(now);
                     }
                     self.scroll_list_to_selected = true;
                     self.loupe_cache = None;
@@ -831,7 +949,8 @@ impl FastOcrApp {
         self.scaled_texture_logged_page = None;
         self.thumb_textures = vec![None; page_len];
         self.loupe_cache = None;
-        self.page_reveals.clear();
+        self.scan_hud = None;
+        self.item_arrivals.clear();
         self.hovered_list_item_id = None;
         self.scroll_list_to_selected = true;
         self.fit_next_frame = true;
@@ -1406,9 +1525,7 @@ impl FastOcrApp {
 
     fn render_marking_action_card(&mut self, ui: &mut Ui, pal: Palette) {
         let mut start_mark_clicked = false;
-        let mut skip_anim_clicked = false;
         let mut export_clicked = false;
-        let now = ui.ctx().input(|i| i.time);
 
         Frame::NONE
             .fill(pal.card_bg)
@@ -1437,52 +1554,29 @@ impl FastOcrApp {
                     });
                     ui.add_space(4.0);
                     let denom = job.total_pages.max(1) as f32;
-                    let ratio = (job.completed_pages as f32 / denom).clamp(0.05, 1.0);
+                    let page_frac = if job.page_total > 0 {
+                        0.15 + 0.85 * (job.page_processed as f32 / job.page_total as f32)
+                    } else {
+                        0.08
+                    };
+                    let ratio = ((job.completed_pages as f32 + page_frac) / denom).clamp(0.05, 1.0);
+                    let bar_text = if job.page_total > 0 {
+                        format!(
+                            "{}/{}쪽 · 실시간 {}/{}",
+                            job.completed_pages + 1,
+                            job.total_pages,
+                            job.page_processed,
+                            job.page_total
+                        )
+                    } else {
+                        format!("{}/{} 페이지 완료", job.completed_pages, job.total_pages)
+                    };
                     ui.add(
                         ProgressBar::new(ratio)
                             .desired_height(15.0)
                             .fill(pal.accent)
                             .corner_radius(CornerRadius::same(4))
-                            .text(format!(
-                                "{}/{} 페이지 완료",
-                                job.completed_pages, job.total_pages
-                            )),
-                    );
-                    return;
-                }
-
-                if !self.page_reveals.is_empty() {
-                    let cur_idx = self.session.as_ref().map_or(0, |s| s.current_page_idx);
-                    let (rev, tot) = self
-                        .page_reveals
-                        .get(&cur_idx)
-                        .map(|a| (a.revealed_count(now), a.total_count()))
-                        .unwrap_or((0, 0));
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(format!("도면에 실시간 마킹 표시 중 ({rev}/{tot})"))
-                                .strong()
-                                .size(12.5)
-                                .color(pal.accent),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("즉시 표시").clicked() {
-                                skip_anim_clicked = true;
-                            }
-                        });
-                    });
-                    let ratio = if tot > 0 {
-                        rev as f32 / tot as f32
-                    } else {
-                        1.0
-                    };
-                    ui.add_space(4.0);
-                    ui.add(
-                        ProgressBar::new(ratio)
-                            .desired_height(14.0)
-                            .fill(pal.confirmed)
-                            .corner_radius(CornerRadius::same(4)),
+                            .text(bar_text),
                     );
                     return;
                 }
@@ -1586,9 +1680,7 @@ impl FastOcrApp {
                 }
             });
 
-        if skip_anim_clicked {
-            self.page_reveals.clear();
-        } else if start_mark_clicked {
+        if start_mark_clicked {
             self.start_marking(ui.ctx());
         } else if export_clicked {
             self.pick_and_export();
@@ -1920,11 +2012,10 @@ impl FastOcrApp {
             };
             let pidx = session.current_page_idx;
             let sel = session.selected_item_id;
-            let anim_opt = self.page_reveals.get(&pidx);
             let rows: Vec<ListRow> = session
                 .visible_items_filtered(pidx, &self.search_query)
                 .into_iter()
-                .filter(|it| anim_opt.is_none_or(|anim| anim.item_progress(it.id, now).is_some()))
+                .filter(|it| live_reveal_progress(&self.item_arrivals, pidx, it.id, now).is_some())
                 .map(|it| {
                     let min_conf = match (it.detection_confidence, it.recognition_confidence) {
                         (Some(d), Some(r)) if d.is_finite() && r.is_finite() => Some(d.min(r)),
@@ -3029,14 +3120,6 @@ impl FastOcrApp {
                 }
 
                 let now = ui.ctx().input(|i| i.time);
-                let scanning_this_page = self
-                    .pending_marking
-                    .as_ref()
-                    .is_some_and(|job| job.scanning_page == Some(page_idx));
-                if scanning_this_page && self.enable_marking_animation {
-                    paint_scanline_overlay(&painter, img_rect, now, pal.accent);
-                }
-
                 let effective_hovered_id = hovered_canvas_item_id.or(self.hovered_list_item_id);
                 let mut hovered_tooltip: Option<(String, String, Option<f32>)> = None;
 
@@ -3050,11 +3133,11 @@ impl FastOcrApp {
                         )
                     };
 
-                    let anim_opt = self.page_reveals.get(&page_idx);
                     if self.spotlight_selected
                         && self.show_overlay
                         && let Some(sel_item) = session.selected_item()
-                        && anim_opt.is_none_or(|a| a.item_progress(sel_item.id, now).is_some())
+                        && live_reveal_progress(&self.item_arrivals, page_idx, sel_item.id, now)
+                            .is_some()
                         && let Some((bx0, by0, bx1, by1)) = finite_bbox(&sel_item.polygon)
                     {
                         let focus_screen =
@@ -3086,104 +3169,245 @@ impl FastOcrApp {
                         ));
                     }
 
-                    let mut placed_badges = Vec::new();
-                    let mut selected_item_ref: Option<(&AnnotationItem, f32)> = None;
-                    let mut hovered_item_ref: Option<(&AnnotationItem, f32)> = None;
+                    // Pre-compute every revealed dimension box so badges avoid ALL dimension texts.
+                    let dim_obstacles: Vec<Option<Rect>> = page
+                        .items
+                        .iter()
+                        .map(|it| {
+                            live_reveal_progress(&self.item_arrivals, page_idx, it.id, now)?;
+                            finite_bbox(&it.polygon).map(|(x0, y0, x1, y1)| {
+                                Rect::from_min_max(to_screen(x0, y0), to_screen(x1, y1)).expand(4.0)
+                            })
+                        })
+                        .collect();
 
+                    struct PreparedOverlay<'a> {
+                        item: &'a AnnotationItem,
+                        selected: bool,
+                        hovered: bool,
+                        reveal: f32,
+                        layout: PlacedBadge,
+                        galley: Arc<egui::Galley>,
+                        color: Color32,
+                    }
+
+                    let font_size = (13.0 * self.zoom.clamp(0.7, 1.3)).clamp(11.0, 17.5);
+                    let layout_bounds = img_rect.expand(56.0);
+                    let mut placed_badges: Vec<Rect> = Vec::with_capacity(page.items.len());
+                    let mut placed_leaders: Vec<(Pos2, Pos2)> =
+                        Vec::with_capacity(page.items.len() * 2);
+                    let mut prepared: Vec<PreparedOverlay<'_>> = Vec::with_capacity(page.items.len());
+                    let mut deferred_dimmed_focus = Vec::new();
+
+                    // Layer 1: Polygons (dimmed background items first, then active items).
                     for pass_dimmed in [true, false] {
                         for item in &page.items {
-                            let Some(reveal) = (match anim_opt {
-                                Some(anim) => anim.item_progress(item.id, now),
-                                None => Some(1.0),
-                            }) else {
+                            let Some(reveal) =
+                                live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
+                            else {
                                 continue;
                             };
-
                             let is_selected = session.selected_item_id == Some(item.id);
                             let is_hovered = effective_hovered_id == Some(item.id);
-                            if is_selected {
-                                selected_item_ref = Some((item, reveal));
-                                continue;
-                            }
-                            if is_hovered {
-                                hovered_item_ref = Some((item, reveal));
-                                continue;
-                            }
                             let is_dimmed = !visible_ids.contains(&item.id);
-                            if is_dimmed == pass_dimmed && self.show_overlay {
-                                paint_item_overlay(
+                            if !is_selected && !is_hovered && is_dimmed == pass_dimmed && self.show_overlay {
+                                paint_item_polygon(
                                     &painter,
                                     item,
                                     false,
                                     false,
                                     is_dimmed,
-                                    self.show_text_with_gauge,
                                     reveal,
-                                    self.zoom,
                                     pal,
-                                    avail_rect,
-                                    &mut placed_badges,
                                     &to_screen,
                                 );
                             }
                         }
                     }
 
-                    if let Some((hitem, hrev)) = hovered_item_ref
-                        && (self.show_overlay || effective_hovered_id == Some(hitem.id))
-                    {
-                        paint_item_overlay(
-                            &painter,
-                            hitem,
-                            false,
-                            true,
-                            false,
-                            self.show_text_with_gauge,
-                            hrev,
-                            self.zoom,
-                            pal,
-                            avail_rect,
-                            &mut placed_badges,
-                            &to_screen,
+                    // Deterministic badge placement across all visible non-dimmed items (hover/selection never shifts neighbors).
+                    for (idx, item) in page.items.iter().enumerate() {
+                        let Some(reveal) =
+                            live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
+                        else {
+                            continue;
+                        };
+                        let is_selected = session.selected_item_id == Some(item.id);
+                        let is_hovered = effective_hovered_id == Some(item.id);
+                        let is_dimmed = !visible_ids.contains(&item.id);
+                        if !self.show_overlay && !is_selected && !is_hovered {
+                            continue;
+                        }
+                        if is_dimmed {
+                            if is_selected || is_hovered {
+                                deferred_dimmed_focus.push((idx, item, is_selected, is_hovered, reveal));
+                            }
+                            continue;
+                        }
+                        let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon) else {
+                            continue;
+                        };
+                        let screen_box =
+                            Rect::from_min_max(to_screen(min_x, min_y), to_screen(max_x, max_y));
+                        let label = format_overlay_label(item, self.show_text_with_gauge);
+                        let galley = painter.layout_no_wrap(
+                            label,
+                            FontId::proportional(font_size),
+                            Color32::WHITE,
                         );
+                        let badge_size = galley.size() + Vec2::new(10.0, 4.0);
+                        let layout = compute_badge_layout(
+                            screen_box,
+                            badge_size,
+                            layout_bounds,
+                            idx,
+                            &dim_obstacles,
+                            &placed_badges,
+                            &placed_leaders,
+                        );
+                        placed_badges.push(layout.badge_rect);
+                        for seg in layout.leader_pts.windows(2) {
+                            placed_leaders.push((seg[0], seg[1]));
+                        }
+                        prepared.push(PreparedOverlay {
+                            item,
+                            selected: is_selected,
+                            hovered: is_hovered,
+                            reveal,
+                            layout,
+                            galley,
+                            color: pal.status_fg(item.status),
+                        });
+                    }
+                    for (idx, item, is_selected, is_hovered, reveal) in deferred_dimmed_focus {
+                        if let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon) {
+                            let screen_box =
+                                Rect::from_min_max(to_screen(min_x, min_y), to_screen(max_x, max_y));
+                            let label = format_overlay_label(item, self.show_text_with_gauge);
+                            let galley = painter.layout_no_wrap(
+                                label,
+                                FontId::proportional(font_size),
+                                Color32::WHITE,
+                            );
+                            let badge_size = galley.size() + Vec2::new(10.0, 4.0);
+                            let layout = compute_badge_layout(
+                                screen_box,
+                                badge_size,
+                                layout_bounds,
+                                idx,
+                                &dim_obstacles,
+                                &placed_badges,
+                                &placed_leaders,
+                            );
+                            placed_badges.push(layout.badge_rect);
+                            for seg in layout.leader_pts.windows(2) {
+                                placed_leaders.push((seg[0], seg[1]));
+                            }
+                            prepared.push(PreparedOverlay {
+                                item,
+                                selected: is_selected,
+                                hovered: is_hovered,
+                                reveal,
+                                layout,
+                                galley,
+                                color: pal.status_fg(item.status),
+                            });
+                        }
                     }
 
-                    if let Some((sitem, srev)) = selected_item_ref {
-                        paint_item_overlay(
+                    // Layer 2: Normal CAD leader lines underneath ALL badges.
+                    for entry in prepared.iter().filter(|e| !e.selected && !e.hovered) {
+                        paint_item_leader(
                             &painter,
-                            sitem,
-                            true,
-                            effective_hovered_id == Some(sitem.id),
+                            &entry.layout.leader_pts,
+                            entry.color,
                             false,
-                            self.show_text_with_gauge,
-                            srev,
-                            self.zoom,
-                            pal,
-                            avail_rect,
-                            &mut placed_badges,
-                            &to_screen,
+                            false,
+                            entry.reveal,
                         );
+                    }
+                    // Layer 3: Normal pill badges cleanly above all leaders.
+                    for entry in prepared.iter().filter(|e| !e.selected && !e.hovered) {
+                        paint_item_badge(
+                            &painter,
+                            entry.layout.badge_rect,
+                            Arc::clone(&entry.galley),
+                            entry.color,
+                            false,
+                            entry.reveal,
+                            pal,
+                        );
+                    }
+                    // Layer 4: Hovered, then Selected items (polygon + leader + badge) crisp on top.
+                    for pass_selected in [false, true] {
+                        for entry in prepared.iter().filter(|e| {
+                            if pass_selected {
+                                e.selected
+                            } else {
+                                e.hovered && !e.selected
+                            }
+                        }) {
+                            paint_item_polygon(
+                                &painter,
+                                entry.item,
+                                entry.selected,
+                                entry.hovered,
+                                false,
+                                entry.reveal,
+                                pal,
+                                &to_screen,
+                            );
+                            paint_item_leader(
+                                &painter,
+                                &entry.layout.leader_pts,
+                                entry.color,
+                                entry.selected,
+                                entry.hovered,
+                                entry.reveal,
+                            );
+                            paint_item_badge(
+                                &painter,
+                                entry.layout.badge_rect,
+                                Arc::clone(&entry.galley),
+                                entry.color,
+                                entry.selected,
+                                entry.reveal,
+                                pal,
+                            );
+                        }
                     }
                 }
 
-                // Non-intrusive translucent top-left live activity pill on canvas when busy/animating
-                let live_banner = if let Some(job) = self.pending_marking.as_ref() {
-                    Some((format!("● {}", job.stage_text), pal.accent))
-                } else {
-                    self.page_reveals.get(&page_idx).map(|anim| {
-                        (
-                            format!(
-                                "● 실시간 계측기 마킹 표시 ({}/{})",
-                                anim.revealed_count(now),
-                                anim.total_count()
-                            ),
-                            pal.confirmed,
+                let cyber_hud_active = if self.enable_marking_animation
+                    && let Some((hud_page, hud)) = self.scan_hud.as_mut()
+                    && *hud_page == page_idx
+                {
+                    let to_screen = |x: f32, y: f32| {
+                        Pos2::new(
+                            img_rect.min.x + x * self.zoom,
+                            img_rect.min.y + y * self.zoom,
                         )
-                    })
+                    };
+                    paint_cyber_scan_overlay(
+                        &painter,
+                        img_rect,
+                        avail_rect,
+                        img_dims.1,
+                        hud,
+                        now,
+                        &to_screen,
+                    );
+                    true
+                } else {
+                    false
                 };
-                if let Some((pill_text, dot_color)) = live_banner {
+
+                // Top-left live pill when cyber HUD animation is disabled (or scanning page differs).
+                if !cyber_hud_active
+                    && let Some(job) = self.pending_marking.as_ref()
+                {
                     let g = painter.layout_no_wrap(
-                        pill_text,
+                        format!("● {}", job.stage_text),
                         FontId::proportional(12.5),
                         Color32::WHITE,
                     );
@@ -3199,7 +3423,7 @@ impl FastOcrApp {
                     painter.rect_stroke(
                         pill_rect,
                         CornerRadius::same(14),
-                        Stroke::new(1.0, dot_color),
+                        Stroke::new(1.0, pal.accent),
                         StrokeKind::Outside,
                     );
                     painter.galley(pill_rect.min + Vec2::new(8.0, 5.0), g, Color32::WHITE);
@@ -3587,6 +3811,25 @@ fn format_conf(score: Option<f32>) -> String {
     match score {
         Some(v) if v.is_finite() => format!("{v:.3}"),
         _ => "없음".to_owned(),
+    }
+}
+
+fn live_reveal_progress(
+    arrivals: &HashMap<(usize, usize), f64>,
+    page_idx: usize,
+    item_id: usize,
+    now: f64,
+) -> Option<f32> {
+    match arrivals.get(&(page_idx, item_id)) {
+        Some(&start) => {
+            let age = now - start;
+            if age < 0.0 {
+                None
+            } else {
+                Some((age / 0.34).clamp(0.0, 1.0) as f32)
+            }
+        }
+        None => Some(1.0),
     }
 }
 

@@ -2,7 +2,7 @@
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2,
 };
-use fastocr_render::{AnnotationItem, InspectionStatus};
+use fastocr_render::{AnnotationItem, InspectionStatus, Point};
 use image::RgbImage;
 
 use crate::{session::finite_bbox, theme::Palette};
@@ -196,289 +196,589 @@ pub fn paint_spotlight_dim(
     }
 }
 
-/// Pick a non-overlapping pill position around `screen_box`, staying within `canvas_rect`.
-pub fn compute_badge_rect(
+/// Placement result for one dimension's badge and CAD callout leader polyline.
+#[derive(Debug, Clone)]
+pub struct PlacedBadge {
+    pub badge_rect: Rect,
+    pub leader_pts: Vec<Pos2>,
+}
+
+/// Pick an obstacle-aware CAD callout pill position around `screen_box` avoiding ALL dimension
+/// bounding boxes, previously placed badges, and minimizing leader-line crossings.
+pub fn compute_badge_layout(
     screen_box: Rect,
     badge_size: Vec2,
-    canvas_rect: Rect,
-    placed: &[Rect],
-) -> Rect {
-    let min_x = canvas_rect.min.x + 4.0;
-    let max_x = (canvas_rect.max.x - badge_size.x - 4.0).max(min_x);
-    let min_y = canvas_rect.min.y + 4.0;
-    let max_y = (canvas_rect.max.y - badge_size.y - 4.0).max(min_y);
+    bounds_rect: Rect,
+    own_idx: usize,
+    dim_obstacles: &[Option<Rect>],
+    placed_badges: &[Rect],
+    existing_leaders: &[(Pos2, Pos2)],
+) -> PlacedBadge {
+    let min_x = bounds_rect.min.x + 4.0;
+    let max_x = (bounds_rect.max.x - badge_size.x - 4.0).max(min_x);
+    let min_y = bounds_rect.min.y + 4.0;
+    let max_y = (bounds_rect.max.y - badge_size.y - 4.0).max(min_y);
+    let clamp_rect = |x: f32, y: f32| {
+        Rect::from_min_size(
+            Pos2::new(x.clamp(min_x, max_x), y.clamp(min_y, max_y)),
+            badge_size,
+        )
+    };
 
-    let candidates = [
-        Pos2::new(screen_box.min.x, screen_box.min.y - badge_size.y - 6.0),
-        Pos2::new(screen_box.max.x + 6.0, screen_box.min.y),
-        Pos2::new(screen_box.min.x, screen_box.max.y + 6.0),
-        Pos2::new(screen_box.min.x - badge_size.x - 6.0, screen_box.min.y),
-    ];
+    let base_gap = 18.0_f32;
+    let step_y = badge_size.y + 8.0;
+    let step_x = badge_size.x * 0.45 + 12.0;
+    let center_x = screen_box.center().x - badge_size.x * 0.5;
+    let center_y = screen_box.center().y - badge_size.y * 0.5;
 
-    for raw_pos in candidates {
-        let clamped = Pos2::new(raw_pos.x.clamp(min_x, max_x), raw_pos.y.clamp(min_y, max_y));
-        let rect = Rect::from_min_size(clamped, badge_size);
-        if placed
-            .iter()
-            .all(|other| !other.expand(2.0).intersects(rect))
-        {
-            return rect;
-        }
-    }
+    let mut best_rect = clamp_rect(
+        screen_box.max.x + base_gap,
+        screen_box.min.y - base_gap - badge_size.y,
+    );
+    let mut best_score = (i64::MAX, i64::MAX, i64::MAX);
 
-    // Fallback: nudge upward/downward from top edge until clear (bounded iterations).
-    let base_x = candidates[0].x.clamp(min_x, max_x);
-    let mut y = candidates[0].y.clamp(min_y, max_y);
-    let step = badge_size.y + 3.0;
-    for dir in [1.0_f32, -1.0_f32] {
-        let mut try_y = y;
-        for _ in 0..8 {
-            let rect =
-                Rect::from_min_size(Pos2::new(base_x, try_y.clamp(min_y, max_y)), badge_size);
-            if placed
+    'outer: for ring in 0..=8 {
+        let gap_y = base_gap + (ring as f32) * step_y;
+        let gap_x = base_gap + (ring as f32) * step_x;
+        let candidates = [
+            // Diagonals first (CAD callout style): NE, NW, SE, SW
+            clamp_rect(
+                screen_box.max.x + gap_x * 0.55,
+                screen_box.min.y - gap_y - badge_size.y,
+            ),
+            clamp_rect(
+                screen_box.min.x - badge_size.x - gap_x * 0.55,
+                screen_box.min.y - gap_y - badge_size.y,
+            ),
+            clamp_rect(screen_box.max.x + gap_x * 0.55, screen_box.max.y + gap_y),
+            clamp_rect(
+                screen_box.min.x - badge_size.x - gap_x * 0.55,
+                screen_box.max.y + gap_y,
+            ),
+            // Cardinal N, S, E, W
+            clamp_rect(center_x, screen_box.min.y - gap_y - badge_size.y),
+            clamp_rect(center_x, screen_box.max.y + gap_y),
+            clamp_rect(screen_box.max.x + gap_x, center_y),
+            clamp_rect(screen_box.min.x - badge_size.x - gap_x, center_y),
+            // Horizontal shifts above/below for crowded columns
+            clamp_rect(
+                screen_box.min.x + step_x,
+                screen_box.min.y - gap_y - badge_size.y,
+            ),
+            clamp_rect(
+                screen_box.min.x - step_x,
+                screen_box.min.y - gap_y - badge_size.y,
+            ),
+            clamp_rect(screen_box.min.x + step_x, screen_box.max.y + gap_y),
+            clamp_rect(screen_box.min.x - step_x, screen_box.max.y + gap_y),
+        ];
+
+        for cand in candidates {
+            let dim_overlap: f32 = dim_obstacles
                 .iter()
-                .all(|other| !other.expand(2.0).intersects(rect))
-            {
-                return rect;
-            }
-            try_y += dir * step;
-        }
-        y = candidates[0].y.clamp(min_y, max_y);
-    }
+                .flatten()
+                .map(|occ| rect_intersection_area(cand, *occ))
+                .sum();
+            let badge_overlap: f32 = placed_badges
+                .iter()
+                .map(|occ| rect_intersection_area(cand.expand(2.0), *occ))
+                .sum();
+            let overlap_penalty = (dim_overlap * 10.0 + badge_overlap * 8.0).round() as i64;
 
-    Rect::from_min_size(Pos2::new(base_x, y), badge_size)
-}
-
-/// Tracks real-time staggered pop-in reveal animation for one marked page.
-#[derive(Debug, Clone)]
-pub struct PageRevealAnim {
-    ordered_ids: Vec<usize>,
-    started_at: f64,
-    per_item_delay: f64,
-    pop_duration: f64,
-}
-
-impl PageRevealAnim {
-    /// Order page markings top-to-bottom (row-banded) then left-to-right for natural scanning reveal.
-    pub fn from_items(items: &[AnnotationItem], started_at: f64) -> Self {
-        let mut keyed: Vec<((i32, i32), usize)> = items
-            .iter()
-            .map(|item| {
-                let (band_y, band_x) = match finite_bbox(&item.polygon) {
-                    Some((min_x, min_y, _, _)) => {
-                        ((min_y / 32.0).floor() as i32, min_x.round() as i32)
+            let leader = compute_leader_polyline(screen_box, cand);
+            let mut crossings = 0i64;
+            let mut hits_other_dim = 0i64;
+            for seg in leader.windows(2) {
+                for &(o0, o1) in existing_leaders {
+                    if pos_segments_intersect(seg[0], seg[1], o0, o1) {
+                        crossings += 1;
                     }
-                    None => (i32::MAX, item.id as i32),
-                };
-                ((band_y, band_x), item.id)
-            })
-            .collect();
-        keyed.sort_by_key(|(pos, id)| (*pos, *id));
+                }
+                for (oi, maybe_dim) in dim_obstacles.iter().enumerate() {
+                    if oi == own_idx {
+                        continue;
+                    }
+                    if let Some(other_dim) = maybe_dim
+                        && pos_segment_hits_rect(seg[0], seg[1], *other_dim)
+                    {
+                        hits_other_dim += 1;
+                    }
+                }
+            }
 
-        let ordered_ids: Vec<usize> = keyed.into_iter().map(|(_, id)| id).collect();
-        let per_item_delay = (1.4 / ordered_ids.len().max(1) as f64).clamp(0.025, 0.085);
-        Self {
-            ordered_ids,
-            started_at,
-            per_item_delay,
-            pop_duration: 0.28,
+            let dist = rect_distance_sq(screen_box, cand).round() as i64;
+            let score = (overlap_penalty, crossings * 4 + hits_other_dim, dist);
+            if score < best_score {
+                best_score = score;
+                best_rect = cand;
+                if ring == 0 && overlap_penalty == 0 && crossings == 0 && hits_other_dim == 0 {
+                    break 'outer;
+                }
+            }
         }
     }
 
-    /// Return `None` before an item begins appearing, or `Some(0.0..=1.0)` once revealed.
-    pub fn item_progress(&self, item_id: usize, now: f64) -> Option<f32> {
-        let Some(pos) = self.ordered_ids.iter().position(|id| *id == item_id) else {
-            return Some(1.0);
-        };
-        let age = now - (self.started_at + (pos as f64) * self.per_item_delay);
-        if age < 0.0 {
-            None
-        } else {
-            Some((age / self.pop_duration).clamp(0.0, 1.0) as f32)
-        }
-    }
-
-    /// Count how many items have started or finished revealing at `now`.
-    pub fn revealed_count(&self, now: f64) -> usize {
-        if self.ordered_ids.is_empty() {
-            return 0;
-        }
-        let elapsed = now - self.started_at;
-        if elapsed < 0.0 {
-            return 0;
-        }
-        let started = (elapsed / self.per_item_delay).floor() as usize + 1;
-        started.min(self.ordered_ids.len())
-    }
-
-    pub fn total_count(&self) -> usize {
-        self.ordered_ids.len()
-    }
-
-    pub fn is_finished(&self, now: f64) -> bool {
-        if self.ordered_ids.is_empty() {
-            return true;
-        }
-        let end = self.started_at
-            + ((self.ordered_ids.len().saturating_sub(1)) as f64) * self.per_item_delay
-            + self.pop_duration;
-        now >= end
+    let leader_pts = compute_leader_polyline(screen_box, best_rect);
+    PlacedBadge {
+        badge_rect: best_rect,
+        leader_pts,
     }
 }
 
-/// Paint a cyberpunk-style scan effect (neon beam, glow trail, local grid, HUD brackets and
-/// readout) across `img_rect` while OCR is running on this page. Cheap: a few dozen shapes.
-pub fn paint_scanline_overlay(
+/// Build a crisp CAD callout leader polyline from the dimension box edge to the badge edge.
+pub fn compute_leader_polyline(screen_box: Rect, badge_rect: Rect) -> Vec<Pos2> {
+    let badge_c = badge_rect.center();
+    let bbox_c = screen_box.center();
+    let anchor = nearest_point_on_rect(badge_c, screen_box);
+
+    if badge_rect.min.x - screen_box.max.x >= 8.0 && badge_c.x > bbox_c.x {
+        let gap = (badge_rect.min.x - anchor.x).max(0.0);
+        let shoulder = gap.min(10.0);
+        let attach = Pos2::new(badge_rect.min.x, badge_c.y);
+        if shoulder >= 2.0 {
+            vec![
+                anchor,
+                Pos2::new(badge_rect.min.x - shoulder, badge_c.y),
+                attach,
+            ]
+        } else {
+            vec![anchor, attach]
+        }
+    } else if screen_box.min.x - badge_rect.max.x >= 8.0 && badge_c.x < bbox_c.x {
+        let gap = (anchor.x - badge_rect.max.x).max(0.0);
+        let shoulder = gap.min(10.0);
+        let attach = Pos2::new(badge_rect.max.x, badge_c.y);
+        if shoulder >= 2.0 {
+            vec![
+                anchor,
+                Pos2::new(badge_rect.max.x + shoulder, badge_c.y),
+                attach,
+            ]
+        } else {
+            vec![anchor, attach]
+        }
+    } else {
+        let attach = nearest_point_on_rect(anchor, badge_rect);
+        vec![anchor, attach]
+    }
+}
+
+fn rect_intersection_area(a: Rect, b: Rect) -> f32 {
+    let ox = (a.max.x.min(b.max.x) - a.min.x.max(b.min.x)).max(0.0);
+    let oy = (a.max.y.min(b.max.y) - a.min.y.max(b.min.y)).max(0.0);
+    ox * oy
+}
+
+fn rect_distance_sq(a: Rect, b: Rect) -> f32 {
+    let dx = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(0.0);
+    let dy = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0);
+    dx * dx + dy * dy
+}
+
+fn pos_segments_intersect(a0: Pos2, a1: Pos2, b0: Pos2, b1: Pos2) -> bool {
+    if a0.x.max(a1.x) < b0.x.min(b1.x)
+        || b0.x.max(b1.x) < a0.x.min(a1.x)
+        || a0.y.max(a1.y) < b0.y.min(b1.y)
+        || b0.y.max(b1.y) < a0.y.min(a1.y)
+    {
+        return false;
+    }
+    let orient = |p: Pos2, q: Pos2, r: Pos2| -> f32 {
+        (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+    };
+    let o1 = orient(a0, a1, b0);
+    let o2 = orient(a0, a1, b1);
+    let o3 = orient(b0, b1, a0);
+    let o4 = orient(b0, b1, a1);
+    o1 * o2 <= 0.0 && o3 * o4 <= 0.0
+}
+
+fn pos_segment_hits_rect(p0: Pos2, p1: Pos2, r: Rect) -> bool {
+    if p0.x.max(p1.x) < r.min.x
+        || p0.x.min(p1.x) > r.max.x
+        || p0.y.max(p1.y) < r.min.y
+        || p0.y.min(p1.y) > r.max.y
+    {
+        return false;
+    }
+    if r.contains(p0) || r.contains(p1) {
+        return true;
+    }
+    let tl = r.left_top();
+    let tr = r.right_top();
+    let br = r.right_bottom();
+    let bl = r.left_bottom();
+    pos_segments_intersect(p0, p1, tl, tr)
+        || pos_segments_intersect(p0, p1, tr, br)
+        || pos_segments_intersect(p0, p1, br, bl)
+        || pos_segments_intersect(p0, p1, bl, tl)
+}
+
+/// Real-time cybernetic scan telemetry state driven by incremental OCR events.
+#[derive(Debug, Clone)]
+pub struct ScanHudState {
+    pub detected_polygons: Vec<Vec<Point>>,
+    pub chunk_size: usize,
+    pub processed: usize,
+    pub total: usize,
+    pub kept_dims: usize,
+    pub smooth_scan_y: f32,
+    pub started_at: f64,
+    pub last_frame_at: f64,
+    pub completed_at: Option<f64>,
+}
+
+impl ScanHudState {
+    pub fn new(started_at: f64) -> Self {
+        Self {
+            detected_polygons: Vec::new(),
+            chunk_size: 8,
+            processed: 0,
+            total: 0,
+            kept_dims: 0,
+            smooth_scan_y: 0.0,
+            started_at,
+            last_frame_at: started_at,
+            completed_at: None,
+        }
+    }
+
+    /// Update and return normalized vertical beam position (`0.0..=1.0`) for `now`.
+    pub fn update_scan_y(&mut self, img_h: f32, now: f64) -> f32 {
+        let dt = (now - self.last_frame_at).clamp(0.0, 0.1) as f32;
+        self.last_frame_at = now;
+
+        if self.completed_at.is_some() {
+            let alpha = 1.0 - (-10.0 * dt).exp();
+            self.smooth_scan_y += (1.0 - self.smooth_scan_y) * alpha;
+            self.smooth_scan_y = self.smooth_scan_y.clamp(0.0, 1.0);
+            return self.smooth_scan_y;
+        }
+
+        if self.total == 0 {
+            let sweep = 0.5 - 0.5 * ((now - self.started_at) * 0.65 * std::f64::consts::PI).cos();
+            self.smooth_scan_y = sweep.clamp(0.0, 1.0) as f32;
+            return self.smooth_scan_y;
+        }
+
+        let start = self.processed.min(self.total);
+        let end = (start + self.chunk_size.max(1)).min(self.total);
+        let h_denom = img_h.max(1.0);
+        let mut sum_y = 0.0_f32;
+        let mut count = 0usize;
+        if let Some(slice) = self.detected_polygons.get(start..end) {
+            for poly in slice {
+                if let Some((_, y0, _, y1)) = finite_bbox(poly) {
+                    sum_y += (y0 + y1) * 0.5 / h_denom;
+                    count += 1;
+                }
+            }
+        }
+        let target = if count > 0 {
+            (sum_y / count as f32).clamp(0.0, 1.0)
+        } else {
+            (self.processed as f32 / self.total.max(1) as f32).clamp(0.0, 1.0)
+        };
+        let alpha = 1.0 - (-8.0 * dt).exp();
+        self.smooth_scan_y += (target - self.smooth_scan_y) * alpha;
+        self.smooth_scan_y = self.smooth_scan_y.clamp(0.0, 1.0);
+        self.smooth_scan_y
+    }
+}
+
+/// Paint a crisp, real-time cyber-optical scan HUD over `img_rect`:
+/// unscanned tactical veil, micro-grid near beam, wireframe candidate lock-on + laser tethers,
+/// multi-layer beam, corner HUD brackets, and top-center telemetry bar.
+pub fn paint_cyber_scan_overlay(
     painter: &egui::Painter,
     img_rect: Rect,
-    time_sec: f64,
-    _accent: Color32,
+    avail_rect: Rect,
+    img_h: f32,
+    state: &mut ScanHudState,
+    now: f64,
+    to_screen: &dyn Fn(f32, f32) -> Pos2,
 ) {
     if !img_rect.is_positive() {
         return;
     }
-    let cyan = |a: u8| Color32::from_rgba_unmultiplied(0, 255, 230, a);
-    let magenta = |a: u8| Color32::from_rgba_unmultiplied(255, 30, 200, a);
 
-    const PERIOD: f64 = 2.2;
-    let phase = ((time_sec % PERIOD) / PERIOD) as f32;
-    let scan_y = img_rect.min.y + img_rect.height() * phase;
-    let pulse = 0.5 + 0.5 * (time_sec * 9.0).sin() as f32;
+    let fade = match state.completed_at {
+        Some(done) => (1.0 - ((now - done) / 0.55) as f32).clamp(0.0, 1.0),
+        None => 1.0,
+    };
+    if fade <= 0.01 {
+        return;
+    }
 
-    // Neon frame, with a faint magenta outer echo.
-    painter.rect_stroke(
-        img_rect.expand(1.0),
-        CornerRadius::ZERO,
-        Stroke::new(2.0, cyan(110 + (pulse * 90.0) as u8)),
-        StrokeKind::Outside,
-    );
-    painter.rect_stroke(
-        img_rect.expand(5.0),
-        CornerRadius::ZERO,
-        Stroke::new(1.0, magenta(60)),
-        StrokeKind::Outside,
-    );
+    let sc = |a: f32| ((a * fade).round().clamp(0.0, 255.0)) as u8;
+    let cyan = |a: f32| Color32::from_rgba_unmultiplied(0, 229, 255, sc(a));
+    let ice = |a: f32| Color32::from_rgba_unmultiplied(56, 189, 248, sc(a));
+    let emerald = |a: f32| Color32::from_rgba_unmultiplied(0, 255, 163, sc(a));
+    let hot = |a: f32| Color32::from_rgba_unmultiplied(235, 252, 255, sc(a));
 
-    // Glow trail behind the beam: stacked bands fading upward.
-    let trail_h = 120.0_f32.min(img_rect.height() * 0.3);
-    const BANDS: usize = 12;
+    let norm_y = state.update_scan_y(img_h, now);
+    let scan_y = img_rect.min.y + img_rect.height() * norm_y;
+    let pulse = 0.5 + 0.5 * (now * 7.5).sin() as f32;
+
+    // 1. Tactical veil only over unscanned regions (Phase 1 covers page lightly; Phase 2 clears above beam).
+    let veil_color =
+        Color32::from_rgba_unmultiplied(6, 18, 34, sc(if state.total == 0 { 30.0 } else { 46.0 }));
+    if state.total == 0 {
+        painter.rect_filled(img_rect, CornerRadius::ZERO, veil_color);
+    } else if scan_y < img_rect.max.y {
+        let unscanned = Rect::from_min_max(
+            Pos2::new(img_rect.min.x, scan_y.max(img_rect.min.y)),
+            img_rect.max,
+        );
+        if unscanned.is_positive() {
+            painter.rect_filled(unscanned, CornerRadius::ZERO, veil_color);
+        }
+    }
+
+    // 2. Micro-grid localized within +/-90px of the active beam + edge ruler ticks.
+    let grid_half = 90.0_f32;
+    let g_top = (scan_y - grid_half).max(img_rect.min.y);
+    let g_bot = (scan_y + grid_half).min(img_rect.max.y);
+    if g_bot > g_top {
+        let step = (img_rect.width() / 26.0).clamp(18.0, 56.0);
+        let mut x = img_rect.min.x;
+        while x <= img_rect.max.x {
+            painter.line_segment(
+                [Pos2::new(x, g_top), Pos2::new(x, g_bot)],
+                Stroke::new(1.0, ice(22.0)),
+            );
+            x += step;
+        }
+        let mut y = img_rect.min.y + ((g_top - img_rect.min.y) / step).floor() * step;
+        while y <= g_bot {
+            if y >= g_top {
+                let falloff = (1.0 - ((y - scan_y).abs() / grid_half)).clamp(0.0, 1.0);
+                painter.line_segment(
+                    [Pos2::new(img_rect.min.x, y), Pos2::new(img_rect.max.x, y)],
+                    Stroke::new(1.0, cyan(34.0 * falloff)),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(img_rect.min.x, y),
+                        Pos2::new(img_rect.min.x + 8.0, y),
+                    ],
+                    Stroke::new(1.5, cyan(140.0 * falloff)),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(img_rect.max.x - 8.0, y),
+                        Pos2::new(img_rect.max.x, y),
+                    ],
+                    Stroke::new(1.5, cyan(140.0 * falloff)),
+                );
+            }
+            y += step;
+        }
+    }
+
+    // 3. Wireframe candidate boxes & live decoding lock-on tethers (Phase 2).
+    if state.total > 0 && state.completed_at.is_none() {
+        let active_start = state.processed.min(state.total);
+        let active_end = (active_start + state.chunk_size.max(1)).min(state.total);
+
+        // Queued candidates ahead of the beam.
+        for poly in state.detected_polygons.iter().skip(active_end) {
+            if let Some((x0, y0, x1, y1)) = finite_bbox(poly) {
+                let r = Rect::from_min_max(to_screen(x0, y0), to_screen(x1, y1));
+                if r.intersects(avail_rect) {
+                    paint_corner_brackets(painter, r.expand(2.0), Stroke::new(1.2, cyan(95.0)));
+                }
+            }
+        }
+
+        // Active chunk currently decoding in worker.
+        for (offset, poly) in state
+            .detected_polygons
+            .get(active_start..active_end)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some((x0, y0, x1, y1)) = finite_bbox(poly) {
+                let r = Rect::from_min_max(to_screen(x0, y0), to_screen(x1, y1));
+                if r.intersects(avail_rect) {
+                    let ring = r.expand(3.0 + pulse * 3.0);
+                    painter.rect_filled(r, CornerRadius::same(2), cyan(22.0));
+                    painter.rect_stroke(
+                        ring,
+                        CornerRadius::same(3),
+                        Stroke::new(1.4, cyan(185.0)),
+                        StrokeKind::Outside,
+                    );
+                    paint_corner_brackets(painter, ring, Stroke::new(2.0, emerald(235.0)));
+
+                    let bc = r.center();
+                    let beam_pt = Pos2::new(bc.x.clamp(img_rect.min.x, img_rect.max.x), scan_y);
+                    painter.line_segment([bc, beam_pt], Stroke::new(1.2, cyan(150.0)));
+                    painter.circle_filled(beam_pt, 3.0 + pulse * 1.5, hot(235.0));
+
+                    if offset == 0 {
+                        painter.text(
+                            Pos2::new(ring.min.x, (ring.min.y - 4.0).max(avail_rect.min.y + 40.0)),
+                            egui::Align2::LEFT_BOTTOM,
+                            "DECODE",
+                            FontId::monospace(10.0),
+                            emerald(235.0),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Multi-layer volumetric beam + directional trail + traveling pulses + edge chevrons.
+    let dir = if state.total == 0 {
+        let cycle = ((now - state.started_at) * 0.65) % 2.0;
+        if cycle < 1.0 { 1.0_f32 } else { -1.0_f32 }
+    } else {
+        1.0_f32
+    };
+    let trail_h = 110.0_f32.min(img_rect.height() * 0.28);
+    const BANDS: usize = 14;
     for i in 0..BANDS {
         let t0 = i as f32 / BANDS as f32;
         let t1 = (i + 1) as f32 / BANDS as f32;
-        let top = (scan_y - trail_h * t1).max(img_rect.min.y);
-        let bot = (scan_y - trail_h * t0).max(img_rect.min.y);
-        if bot > top {
-            let alpha = (70.0 * (1.0 - t0).powi(2)) as u8;
-            painter.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(img_rect.min.x, top),
-                    Pos2::new(img_rect.max.x, bot),
-                ),
-                CornerRadius::ZERO,
-                cyan(alpha),
-            );
-        }
-    }
-
-    // Digital grid revealed only near the beam.
-    let grid_h = 90.0_f32;
-    let g_top = (scan_y - grid_h).max(img_rect.min.y);
-    let g_bot = (scan_y + grid_h * 0.4).min(img_rect.max.y);
-    let step = (img_rect.width() / 28.0).clamp(14.0, 64.0);
-    let mut x = img_rect.min.x;
-    while x <= img_rect.max.x {
-        painter.line_segment(
-            [Pos2::new(x, g_top), Pos2::new(x, g_bot)],
-            Stroke::new(1.0, cyan(34)),
+        let y_a = (scan_y - dir * trail_h * t1).clamp(img_rect.min.y, img_rect.max.y);
+        let y_b = (scan_y - dir * trail_h * t0).clamp(img_rect.min.y, img_rect.max.y);
+        let band = Rect::from_min_max(
+            Pos2::new(img_rect.min.x, y_a.min(y_b)),
+            Pos2::new(img_rect.max.x, y_a.max(y_b)),
         );
-        x += step;
-    }
-    let mut y = img_rect.min.y + ((g_top - img_rect.min.y) / step).floor() * step;
-    while y <= g_bot {
-        if y >= g_top {
-            painter.line_segment(
-                [Pos2::new(img_rect.min.x, y), Pos2::new(img_rect.max.x, y)],
-                Stroke::new(1.0, cyan(34)),
-            );
+        if band.is_positive() {
+            let alpha = 52.0 * (1.0 - t0).powi(2);
+            painter.rect_filled(band, CornerRadius::ZERO, cyan(alpha));
         }
-        y += step;
     }
 
-    // Beam: magenta halo, cyan glow, white-hot core.
-    let beam = |dy: f32, w: f32, c: Color32| {
+    let beam_a = Pos2::new(img_rect.min.x, scan_y);
+    let beam_b = Pos2::new(img_rect.max.x, scan_y);
+    painter.line_segment([beam_a, beam_b], Stroke::new(10.0, cyan(34.0)));
+    painter.line_segment([beam_a, beam_b], Stroke::new(4.0, ice(115.0)));
+    painter.line_segment([beam_a, beam_b], Stroke::new(1.8, hot(245.0)));
+
+    for phase_shift in [0.0_f64, 0.52] {
+        let u = ((now * 0.75 + phase_shift) % 1.0) as f32;
+        let px = img_rect.min.x + img_rect.width() * u;
+        let span = (img_rect.width() * 0.08).clamp(24.0, 90.0);
         painter.line_segment(
             [
-                Pos2::new(img_rect.min.x, scan_y + dy),
-                Pos2::new(img_rect.max.x, scan_y + dy),
+                Pos2::new((px - span).max(img_rect.min.x), scan_y),
+                Pos2::new((px + span).min(img_rect.max.x), scan_y),
             ],
-            Stroke::new(w, c),
+            Stroke::new(3.0, emerald(170.0)),
         );
-    };
-    beam(0.0, 9.0, cyan(40));
-    beam(0.0, 5.0, cyan(90));
-    beam(-3.0, 1.5, magenta(190));
-    beam(0.0, 2.0, Color32::WHITE);
-
-    // Vertical secondary beam sweeping horizontally (slower), forming a targeting crosshair.
-    let vphase = ((time_sec % (PERIOD * 1.7)) / (PERIOD * 1.7)) as f32;
-    let scan_x = img_rect.min.x + img_rect.width() * vphase;
-    painter.line_segment(
-        [
-            Pos2::new(scan_x, img_rect.min.y),
-            Pos2::new(scan_x, img_rect.max.y),
-        ],
-        Stroke::new(1.0, magenta(110)),
-    );
-    painter.circle_stroke(
-        Pos2::new(scan_x, scan_y),
-        6.0 + pulse * 4.0,
-        Stroke::new(1.5, Color32::WHITE),
-    );
-
-    // HUD corner brackets.
-    let arm = 28.0_f32
-        .min(img_rect.width() * 0.2)
-        .min(img_rect.height() * 0.2);
-    let hud = Stroke::new(3.0, cyan(230));
-    for (corner, dx, dy) in [
-        (img_rect.left_top(), 1.0, 1.0),
-        (img_rect.right_top(), -1.0, 1.0),
-        (img_rect.left_bottom(), 1.0, -1.0),
-        (img_rect.right_bottom(), -1.0, -1.0),
-    ] {
-        painter.line_segment([corner, corner + Vec2::new(arm * dx, 0.0)], hud);
-        painter.line_segment([corner, corner + Vec2::new(0.0, arm * dy)], hud);
+        painter.circle_filled(Pos2::new(px, scan_y), 3.2, hot(250.0));
     }
 
-    // Readout next to the beam.
-    let label_pos = Pos2::new(
-        (img_rect.min.x + 12.0).min(img_rect.max.x),
-        (scan_y + 6.0)
-            .min(img_rect.max.y - 16.0)
-            .max(img_rect.min.y),
+    // Emitter chevrons on left/right edges
+    painter.circle_filled(beam_a, 4.0, cyan(235.0));
+    painter.circle_filled(beam_b, 4.0, cyan(235.0));
+
+    // 5. Crisp perimeter & HUD corner brackets.
+    painter.rect_stroke(
+        img_rect.expand(1.0),
+        CornerRadius::ZERO,
+        Stroke::new(1.5, cyan(110.0)),
+        StrokeKind::Outside,
     );
-    painter.text(
-        label_pos,
-        egui::Align2::LEFT_TOP,
-        format!("SCANNING // {:03.0}%", phase * 100.0),
-        FontId::monospace(13.0),
-        cyan(235),
+    let hud_arm = 26.0_f32
+        .min(img_rect.width() * 0.18)
+        .min(img_rect.height() * 0.18);
+    paint_corner_brackets_with_arm(
+        painter,
+        img_rect.expand(2.0),
+        hud_arm,
+        Stroke::new(2.6, cyan(225.0)),
     );
+
+    // 6. Top-center dark-glass Cyber Telemetry HUD bar.
+    let (headline, accent_bar, frac) = if state.completed_at.is_some() {
+        (
+            format!("◈ SCAN COMPLETE // {} DIMS LOCKED", state.kept_dims),
+            emerald(240.0),
+            1.0_f32,
+        )
+    } else if state.total == 0 {
+        let elapsed = (now - state.started_at).max(0.0);
+        (
+            format!("◈ NEURAL SCAN // REGION ACQUISITION ({elapsed:.1}s)"),
+            cyan(240.0),
+            0.12 + 0.18 * pulse,
+        )
+    } else {
+        let pct = (state.processed as f32 / state.total.max(1) as f32 * 100.0).min(100.0);
+        (
+            format!(
+                "◈ LIVE DECODING // {:03}/{:03} ({:02.0}%) · DIMS {}",
+                state.processed, state.total, pct, state.kept_dims
+            ),
+            cyan(240.0),
+            (state.processed as f32 / state.total.max(1) as f32).clamp(0.02, 1.0),
+        )
+    };
+
+    let text_galley = painter.layout_no_wrap(headline, FontId::monospace(12.5), hot(245.0));
+    let bar_w = (text_galley.size().x + 56.0).clamp(260.0, (avail_rect.width() - 32.0).max(260.0));
+    let bar_h = text_galley.size().y + 20.0;
+    let hud_rect = Rect::from_min_size(
+        Pos2::new(avail_rect.center().x - bar_w * 0.5, avail_rect.min.y + 12.0),
+        Vec2::new(bar_w, bar_h),
+    );
+    painter.rect_filled(
+        hud_rect,
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(6, 15, 28, sc(228.0)),
+    );
+    painter.rect_stroke(
+        hud_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.3, accent_bar),
+        StrokeKind::Outside,
+    );
+    painter.galley(hud_rect.min + Vec2::new(12.0, 6.0), text_galley, hot(245.0));
+
+    // Animated signal activity bars on the right of the HUD bar.
+    for i in 0..4 {
+        let h_frac = 0.35 + 0.65 * ((now * 10.0 + i as f64 * 1.1).sin() * 0.5 + 0.5) as f32;
+        let bx = hud_rect.max.x - 28.0 + (i as f32) * 5.0;
+        let by0 = hud_rect.min.y + 16.0 - h_frac * 9.0;
+        painter.line_segment(
+            [Pos2::new(bx, hud_rect.min.y + 16.0), Pos2::new(bx, by0)],
+            Stroke::new(2.5, accent_bar),
+        );
+    }
+
+    // Bottom cyber progress track inside HUD bar.
+    let track = Rect::from_min_max(
+        Pos2::new(hud_rect.min.x + 10.0, hud_rect.max.y - 6.0),
+        Pos2::new(hud_rect.max.x - 10.0, hud_rect.max.y - 3.0),
+    );
+    painter.rect_filled(track, CornerRadius::same(2), ice(45.0));
+    let fill_w = track.width() * frac;
+    if fill_w > 1.0 {
+        painter.rect_filled(
+            Rect::from_min_size(track.min, Vec2::new(fill_w, track.height())),
+            CornerRadius::same(2),
+            accent_bar,
+        );
+    }
 }
-/// Draw polygon highlight, selection corner brackets / hover crosshairs, leader line, and pill badge.
+
+/// Layer 1: draw dimension polygon, highlight fills, lock-on pulse, selection brackets, hover crosshairs.
 #[expect(clippy::too_many_arguments)]
-pub fn paint_item_overlay(
+pub fn paint_item_polygon(
     painter: &egui::Painter,
     item: &AnnotationItem,
     selected: bool,
     hovered: bool,
     dimmed: bool,
-    show_text_with_gauge: bool,
     reveal: f32,
-    zoom: f32,
     pal: Palette,
-    canvas_rect: Rect,
-    placed_badges: &mut Vec<Rect>,
     to_screen: &dyn Fn(f32, f32) -> Pos2,
 ) {
     let clamped_reveal = reveal.clamp(0.0, 1.0);
@@ -488,15 +788,7 @@ pub fn paint_item_overlay(
     }
 
     let base_color = pal.status_fg(item.status);
-    let scale_alpha = |c: Color32, mul: f32| {
-        Color32::from_rgba_unmultiplied(
-            c.r(),
-            c.g(),
-            c.b(),
-            ((f32::from(c.a()) * mul).round().clamp(0.0, 255.0)) as u8,
-        )
-    };
-    let draw_color = scale_alpha(base_color, ease);
+    let draw_color = scale_color_alpha(base_color, ease);
 
     let points: Vec<Pos2> = item
         .polygon
@@ -507,7 +799,7 @@ pub fn paint_item_overlay(
 
     if dimmed && !selected && !hovered {
         if points.len() >= 2 {
-            let faint = scale_alpha(base_color, 0.27 * ease);
+            let faint = scale_color_alpha(base_color, 0.27 * ease);
             painter.add(egui::Shape::closed_line(points, Stroke::new(1.2, faint)));
         }
         return;
@@ -554,24 +846,18 @@ pub fn paint_item_overlay(
     let screen_box = Rect::from_min_max(to_screen(min_x, min_y), to_screen(max_x, max_y));
 
     if clamped_reveal < 0.999 {
-        let pulse_alpha = ((215.0 * (1.0 - ease)).round().clamp(0.0, 255.0)) as u8;
-        let pulse_color = Color32::from_rgba_unmultiplied(
-            pal.selected.r(),
-            pal.selected.g(),
-            pal.selected.b(),
-            pulse_alpha,
-        );
-        painter.rect_stroke(
-            screen_box.expand(14.0 * (1.0 - ease)),
-            CornerRadius::same(4),
-            Stroke::new(2.2, pulse_color),
-            StrokeKind::Outside,
+        let pulse_alpha = ((230.0 * (1.0 - ease)).round().clamp(0.0, 255.0)) as u8;
+        let lock_color = Color32::from_rgba_unmultiplied(0, 229, 255, pulse_alpha);
+        paint_corner_brackets(
+            painter,
+            screen_box.expand(16.0 * (1.0 - ease) + 3.0),
+            Stroke::new(2.2, lock_color),
         );
     }
 
     if selected {
         let ring = screen_box.expand(5.0);
-        let sel_color = scale_alpha(pal.selected, ease);
+        let sel_color = scale_color_alpha(pal.selected, ease);
         painter.rect_stroke(
             ring,
             CornerRadius::same(4),
@@ -581,7 +867,7 @@ pub fn paint_item_overlay(
         paint_corner_brackets(painter, ring.expand(3.0), Stroke::new(2.8, sel_color));
     } else if hovered {
         let ring = screen_box.expand(4.0);
-        let hov_color = scale_alpha(pal.accent, ease);
+        let hov_color = scale_color_alpha(pal.accent, ease);
         painter.rect_stroke(
             ring,
             CornerRadius::same(4),
@@ -590,25 +876,92 @@ pub fn paint_item_overlay(
         );
         paint_hover_crosshairs(painter, ring, Stroke::new(1.6, hov_color));
     }
+}
 
-    let label = format_overlay_label(item, show_text_with_gauge);
-    let font_size = (13.0 * zoom.clamp(0.7, 1.3)).clamp(11.0, 17.5);
-    let text_color = scale_alpha(Color32::WHITE, ease);
-    let galley = painter.layout_no_wrap(label, FontId::proportional(font_size), text_color);
-    let badge_size = galley.size() + Vec2::new(10.0, 4.0);
-    let badge_rect = compute_badge_rect(screen_box, badge_size, canvas_rect, placed_badges);
-    placed_badges.push(badge_rect);
+/// Layer 2: draw CAD callout leader polyline + anchor dot underneath badges.
+pub fn paint_item_leader(
+    painter: &egui::Painter,
+    leader_pts: &[Pos2],
+    base_color: Color32,
+    selected: bool,
+    hovered: bool,
+    reveal: f32,
+) {
+    if leader_pts.len() < 2 {
+        return;
+    }
+    let clamped_reveal = reveal.clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - clamped_reveal).powi(3);
+    if ease <= 0.05 {
+        return;
+    }
 
-    if badge_rect.distance_to_pos(screen_box.center()) > (screen_box.height() * 0.5 + 14.0) {
-        let anchor = nearest_point_on_rect(badge_rect.center(), screen_box);
-        let badge_edge = nearest_point_on_rect(anchor, badge_rect);
-        painter.line_segment(
-            [badge_edge, anchor],
-            Stroke::new(1.2, scale_alpha(base_color, 0.7 * ease)),
+    let anchor = leader_pts[0];
+    let stroke_w = if selected {
+        2.4
+    } else if hovered {
+        2.0
+    } else {
+        1.6
+    };
+    let halo_color = scale_color_alpha(Color32::WHITE, 0.9 * ease);
+    let line_color = scale_color_alpha(base_color, 0.95 * ease);
+
+    // Draw polyline segments progressively up to `ease`.
+    let total_len: f32 = leader_pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let max_draw = total_len * ease;
+    let mut drawn = 0.0_f32;
+    for seg in leader_pts.windows(2) {
+        let seg_len = seg[0].distance(seg[1]);
+        if seg_len <= 1e-3 {
+            continue;
+        }
+        let end = if drawn + seg_len <= max_draw {
+            seg[1]
+        } else if drawn < max_draw {
+            let t = ((max_draw - drawn) / seg_len).clamp(0.0, 1.0);
+            seg[0].lerp(seg[1], t)
+        } else {
+            break;
+        };
+        painter.line_segment([seg[0], end], Stroke::new(stroke_w + 1.8, halo_color));
+        painter.line_segment([seg[0], end], Stroke::new(stroke_w, line_color));
+        drawn += seg_len;
+    }
+
+    painter.circle_filled(anchor, 3.8, halo_color);
+    painter.circle_filled(anchor, 2.5, line_color);
+}
+
+/// Layer 3: draw pill badge on top of all leader lines.
+pub fn paint_item_badge(
+    painter: &egui::Painter,
+    badge_rect: Rect,
+    galley: std::sync::Arc<egui::Galley>,
+    base_color: Color32,
+    selected: bool,
+    reveal: f32,
+    pal: Palette,
+) {
+    let clamped_reveal = reveal.clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - clamped_reveal).powi(3);
+    if ease <= 0.05 {
+        return;
+    }
+    let draw_color = scale_color_alpha(base_color, ease);
+    let text_color = scale_color_alpha(Color32::WHITE, ease);
+
+    if clamped_reveal < 0.999 {
+        let glow_a = ((180.0 * (1.0 - ease)).round().clamp(0.0, 255.0)) as u8;
+        painter.rect_stroke(
+            badge_rect.expand(3.0),
+            CornerRadius::same(5),
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 229, 255, glow_a)),
+            StrokeKind::Outside,
         );
     }
 
-    let border_color = scale_alpha(
+    let border_color = scale_color_alpha(
         if selected {
             pal.selected
         } else {
@@ -621,8 +974,21 @@ pub fn paint_item_overlay(
     painter.galley(badge_rect.min + Vec2::new(5.0, 2.0), galley, text_color);
 }
 
+fn scale_color_alpha(c: Color32, mul: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        c.r(),
+        c.g(),
+        c.b(),
+        ((f32::from(c.a()) * mul).round().clamp(0.0, 255.0)) as u8,
+    )
+}
+
 fn paint_corner_brackets(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
     let arm = (rect.width().min(rect.height()) * 0.35).clamp(7.0, 14.0);
+    paint_corner_brackets_with_arm(painter, rect, arm, stroke);
+}
+
+fn paint_corner_brackets_with_arm(painter: &egui::Painter, rect: Rect, arm: f32, stroke: Stroke) {
     let corners = [
         (rect.left_top(), Vec2::new(arm, 0.0), Vec2::new(0.0, arm)),
         (rect.right_top(), Vec2::new(-arm, 0.0), Vec2::new(0.0, arm)),
@@ -683,7 +1049,7 @@ fn nearest_point_on_rect(pos: Pos2, rect: Rect) -> Pos2 {
     )
 }
 
-fn format_overlay_label(item: &AnnotationItem, show_text_with_gauge: bool) -> String {
+pub fn format_overlay_label(item: &AnnotationItem, show_text_with_gauge: bool) -> String {
     let gauge_part = match (item.gauge.as_deref(), item.status) {
         (Some(g), InspectionStatus::Auto) => g.to_owned(),
         (Some(g), InspectionStatus::NeedsReview) => format!("{g}·검토"),
@@ -749,9 +1115,11 @@ mod tests {
         let badge_size = Vec2::new(72.0, 22.0);
 
         let mut placed = Vec::new();
-        let rect_a = compute_badge_rect(box_a, badge_size, canvas, &placed);
+        let rect_a =
+            compute_badge_layout(box_a, badge_size, canvas, 0, &[], &placed, &[]).badge_rect;
         placed.push(rect_a);
-        let rect_b = compute_badge_rect(box_b, badge_size, canvas, &placed);
+        let rect_b =
+            compute_badge_layout(box_b, badge_size, canvas, 0, &[], &placed, &[]).badge_rect;
 
         assert!(!rect_a.intersects(rect_b));
         assert!(canvas.contains_rect(rect_a));
@@ -759,61 +1127,85 @@ mod tests {
     }
 
     #[test]
-    fn page_reveal_anim_orders_top_to_bottom_and_progresses_smoothly() {
-        use fastocr_parse::Kind;
-        use fastocr_render::Point;
-        use fastocr_rules::MatchedBy;
+    fn badge_layout_avoids_other_dimension_boxes_and_badges() {
+        let canvas = Rect::from_min_max(Pos2::ZERO, Pos2::new(1000.0, 800.0));
+        let badge_size = Vec2::new(72.0, 22.0);
+        let mut dim_boxes = Vec::new();
+        for row in 0..3 {
+            for col in 0..3 {
+                let x = 260.0 + (col as f32) * 85.0;
+                let y = 240.0 + (row as f32) * 44.0;
+                dim_boxes.push(Rect::from_min_size(Pos2::new(x, y), Vec2::new(68.0, 24.0)));
+            }
+        }
+        let dim_obstacles: Vec<Option<Rect>> =
+            dim_boxes.iter().map(|r| Some(r.expand(4.0))).collect();
+        let mut placed_rects = Vec::new();
+        let mut leaders = Vec::new();
 
-        let make_item = |id: usize, x: f32, y: f32| AnnotationItem {
-            id,
-            page: 1,
-            polygon: vec![
-                Point { x, y },
-                Point { x: x + 30.0, y },
-                Point {
-                    x: x + 30.0,
-                    y: y + 12.0,
-                },
-                Point { x, y: y + 12.0 },
-            ],
-            raw_text: Some("10".to_owned()),
-            kind: Kind::Length,
-            nominal: Some(10.0),
-            tolerance: None,
-            thread_pitch: None,
-            chamfer_angle_deg: None,
-            detection_confidence: Some(0.95),
-            recognition_confidence: Some(0.95),
-            auto_gauge: Some("V.C".to_owned()),
-            gauge: Some("V.C".to_owned()),
-            matched_by: MatchedBy::ToleranceRule,
-            applied_tolerance_plus_minus: None,
-            status: InspectionStatus::Auto,
-            review_reasons: vec![],
-            manual_override: false,
-            inspector_note: None,
-        };
+        for (idx, &bbox) in dim_boxes.iter().enumerate() {
+            let layout = compute_badge_layout(
+                bbox,
+                badge_size,
+                canvas,
+                idx,
+                &dim_obstacles,
+                &placed_rects,
+                &leaders,
+            );
+            for (di, &dbox) in dim_boxes.iter().enumerate() {
+                assert!(
+                    !layout.badge_rect.intersects(dbox),
+                    "badge {idx} overlapped dim {di}: badge={:?}, dim={:?}",
+                    layout.badge_rect,
+                    dbox
+                );
+            }
+            for (pi, &prev) in placed_rects.iter().enumerate() {
+                assert!(
+                    !layout.badge_rect.intersects(prev),
+                    "badge {idx} overlapped badge {pi}: {:?} vs {:?}",
+                    layout.badge_rect,
+                    prev
+                );
+            }
+            for seg in layout.leader_pts.windows(2) {
+                leaders.push((seg[0], seg[1]));
+            }
+            placed_rects.push(layout.badge_rect);
+        }
+    }
 
-        let empty = PageRevealAnim::from_items(&[], 10.0);
-        assert_eq!(empty.total_count(), 0);
-        assert!(empty.is_finished(10.0));
+    #[test]
+    fn leader_polyline_connects_anchor_to_badge_edge_cleanly() {
+        let dim = Rect::from_min_size(Pos2::new(200.0, 200.0), Vec2::new(60.0, 24.0));
+        let badge_right = Rect::from_min_size(Pos2::new(300.0, 180.0), Vec2::new(72.0, 22.0));
+        let pts = compute_leader_polyline(dim, badge_right);
+        assert_eq!(pts.len(), 3);
+        assert!((pts[0].x - dim.max.x).abs() <= 0.1);
+        assert_eq!(pts[2], Pos2::new(badge_right.min.x, badge_right.center().y));
+    }
 
-        // ID 1 is below ID 2, ID 3 is right of ID 2 -> reveal order must be [2, 3, 1].
-        let items = [
-            make_item(1, 20.0, 200.0),
-            make_item(2, 10.0, 12.0),
-            make_item(3, 120.0, 18.0),
+    #[test]
+    fn scan_hud_state_tracks_real_progress_and_target_y() {
+        let mut hud = ScanHudState::new(10.0);
+        // Phase 1 sweeps smoothly across [0, 1].
+        let p1 = hud.update_scan_y(1000.0, 10.5);
+        assert!((0.0..=1.0).contains(&p1));
+
+        // Phase 2 follows active detected chunk center.
+        hud.detected_polygons = vec![
+            vec![Point { x: 100.0, y: 180.0 }, Point { x: 200.0, y: 220.0 }],
+            vec![Point { x: 100.0, y: 780.0 }, Point { x: 200.0, y: 820.0 }],
         ];
-        let anim = PageRevealAnim::from_items(&items, 10.0);
-        assert_eq!(anim.total_count(), 3);
-        assert_eq!(anim.revealed_count(10.0), 1);
-        assert!(anim.item_progress(2, 10.0).is_some());
-        assert!(anim.item_progress(1, 10.0).is_none());
-        assert!(!anim.is_finished(10.0));
-
-        assert_eq!(anim.revealed_count(15.0), 3);
-        assert_eq!(anim.item_progress(1, 15.0), Some(1.0));
-        assert!(anim.is_finished(15.0));
+        hud.chunk_size = 1;
+        hud.total = 2;
+        hud.processed = 1; // active chunk is index 1 (center y = 800 -> 0.8)
+        let p2 = hud.update_scan_y(1000.0, 10.6);
+        assert!(
+            p2 > p1,
+            "beam should advance toward active chunk: {p2} vs {p1}"
+        );
     }
 
     #[test]

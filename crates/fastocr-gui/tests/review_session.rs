@@ -8,9 +8,9 @@ use std::{
 use fastocr_gui::{
     args::{parse_gui_args, parse_gui_args_with_exe_dir},
     icon::build_app_icon,
-    session::{ReviewSession, StatusFilter, format_reason_korean},
+    session::{PageStreamUpdate, ReviewSession, StatusFilter, format_reason_korean},
 };
-use fastocr_ocr::{OcrEngine, OcrError, Point, Region};
+use fastocr_ocr::{OcrEngine, OcrError, OcrProgress, Point, Region};
 use fastocr_parse::ReviewReason;
 use fastocr_render::{FontFace, InspectionStatus, RenderError};
 use fastocr_rules::{DecisionReason, RuleEngine};
@@ -779,6 +779,108 @@ fn recognize_page_filters_non_dimensions_by_default_and_preserves_general_tolera
     .unwrap();
     assert_eq!(un_excluded, 0);
     assert_eq!(unfiltered_ann.items.len(), 9);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recognize_page_streaming_emits_live_batches_matching_final_ids_and_respects_tol_rules() {
+    struct StreamingMock;
+    impl OcrEngine for StreamingMock {
+        fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+            self.recognize_streaming(image, &mut |_| {})
+        }
+
+        fn recognize_streaming(
+            &self,
+            _image: &RgbImage,
+            on_progress: &mut dyn FnMut(OcrProgress),
+        ) -> Result<Vec<Region>, OcrError> {
+            let regions = vec![
+                Region {
+                    text: Some("50".to_owned()),
+                    polygon: box_poly(80.0, 80.0, 140.0, 105.0),
+                    detection_confidence: Some(0.95),
+                    recognition_confidence: Some(0.97),
+                },
+                Region {
+                    text: Some("NOTES".to_owned()),
+                    polygon: box_poly(200.0, 80.0, 290.0, 105.0),
+                    detection_confidence: Some(0.95),
+                    recognition_confidence: Some(0.97),
+                },
+                Region {
+                    text: Some("50±5".to_owned()),
+                    polygon: box_poly(80.0, 180.0, 170.0, 205.0),
+                    detection_confidence: Some(0.95),
+                    recognition_confidence: Some(0.97),
+                },
+            ];
+            let polygons = regions.iter().map(|r| r.polygon.clone()).collect();
+            on_progress(OcrProgress::Detected {
+                polygons,
+                chunk_size: 2,
+            });
+            on_progress(OcrProgress::Batch {
+                regions: regions[0..2].to_vec(),
+                processed: 2,
+                total: 3,
+            });
+            on_progress(OcrProgress::Batch {
+                regions: regions[2..3].to_vec(),
+                processed: 3,
+                total: 3,
+            });
+            Ok(regions)
+        }
+    }
+
+    let dir = fresh_temp_dir("stream-eval");
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let tiff_path = dir.join("stream.tif");
+    write_two_page_tiff(&tiff_path);
+
+    let session =
+        ReviewSession::open_unmarked_with_password(&tiff_path, rules_path, &rules, None).unwrap();
+
+    let mut updates = Vec::new();
+    let (final_ann, filtered_out) = ReviewSession::recognize_page_streaming(
+        &session.raw_pages[0],
+        session.document.pages[0].dpi,
+        &rules,
+        &StreamingMock,
+        true,
+        Some(1.0),
+        |u| updates.push(u),
+    )
+    .unwrap();
+
+    assert_eq!(filtered_out, 1);
+    assert_eq!(final_ann.items.len(), 2);
+    // "50" has no individual tolerance -> user override ±1.0 maps to 줄자; "50±5" has explicit tol -> not 줄자 (V.C).
+    assert_eq!(final_ann.items[0].gauge.as_deref(), Some("줄자"));
+    assert_eq!(final_ann.items[1].gauge.as_deref(), Some("V.C"));
+
+    assert_eq!(updates.len(), 3);
+    assert!(matches!(
+        &updates[0],
+        PageStreamUpdate::Detected { polygons, chunk_size: 2 } if polygons.len() == 3
+    ));
+    let streamed_ids: Vec<usize> = updates
+        .iter()
+        .filter_map(|u| match u {
+            PageStreamUpdate::LiveBatch { new_items, .. } => Some(new_items),
+            _ => None,
+        })
+        .flatten()
+        .map(|it| it.id)
+        .collect();
+    assert_eq!(streamed_ids, vec![1, 2]);
+    assert_eq!(
+        streamed_ids,
+        final_ann.items.iter().map(|i| i.id).collect::<Vec<_>>()
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

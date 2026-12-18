@@ -20,7 +20,7 @@ use oar_ocr::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{OcrEngine, OcrError, Point, Region};
+use crate::{OcrEngine, OcrError, OcrProgress, Point, Region};
 
 const DET_MODEL: &str = "pp-ocrv6_small_det.onnx";
 const REC_MODEL: &str = "pp-ocrv6_small_rec.onnx";
@@ -44,6 +44,7 @@ pub const REQUIRED_ASSET_FILES: [&str; 7] = [
 
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 const REC_BATCH_LIMIT: usize = 4;
+const STREAM_CHUNK_SIZE: usize = 8;
 const ORI_BATCH_LIMIT: usize = 64;
 const MAX_POSTPROCESS_CROP_PIXELS: u64 = 4_000_000;
 const CROP_BORDER_PX: u32 = 4;
@@ -800,54 +801,48 @@ fn verify_slashed_diameter_glyphs(text: &str, crop: &RgbImage) -> String {
     out.into_iter().collect()
 }
 
-impl OcrEngine for OarEngine {
-    fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
-        let det_result = self
-            .detector
-            .predict_refs(&[image])
-            .map_err(|error| OcrError::Prediction(error.to_string()))?;
-        let detections: &[Detection] = det_result
-            .detections
-            .first()
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if detections.is_empty() {
-            return Ok(Vec::new());
+fn polygon_scan_key(points: &[OarPoint]) -> (i32, i32) {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    for p in points {
+        if p.x.is_finite() && p.y.is_finite() {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
         }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return (i32::MAX, i32::MAX);
+    }
+    ((min_y / 48.0).floor() as i32, min_x.round() as i32)
+}
 
-        let mut valid_detections = Vec::with_capacity(detections.len());
-        let mut base_crops = Vec::with_capacity(detections.len());
-        let mut kinds = Vec::with_capacity(detections.len());
-        for det in detections {
-            match crop_region(image, &det.bbox) {
-                Ok((crop, raw_dims)) if raw_dims.0 > 0 && raw_dims.1 > 0 => {
-                    valid_detections.push(det);
-                    kinds.push(classify_box_aspect(&det.bbox.points, raw_dims));
-                    base_crops.push(Arc::new(crop));
-                }
-                Ok(_) | Err(_) => continue,
-            }
-        }
-        if valid_detections.is_empty() {
+impl OarEngine {
+    fn recognize_chunk(
+        &self,
+        items: &[(&Detection, Arc<RgbImage>, OrientationKind)],
+    ) -> Result<Vec<Region>, OcrError> {
+        let count = items.len();
+        if count == 0 {
             return Ok(Vec::new());
         }
 
         // Phase 0: run line orientation classifier on Wide and Tall base crops first.
         let mut wt_indices = Vec::new();
         let mut wt_crops = Vec::new();
-        for (idx, &kind) in kinds.iter().enumerate() {
+        for (idx, (_, crop, kind)) in items.iter().enumerate() {
             if matches!(kind, OrientationKind::Wide | OrientationKind::Tall) {
                 wt_indices.push(idx);
-                wt_crops.push(base_crops[idx].clone());
+                wt_crops.push(crop.clone());
             }
         }
         let wt_p180 = batch_p180(&self.line_ori, &wt_crops)?;
-        let mut initial_p180 = vec![0.0_f32; valid_detections.len()];
-        let mut oriented_base = base_crops.clone();
+        let mut initial_p180 = vec![0.0_f32; count];
+        let mut oriented_base: Vec<Arc<RgbImage>> =
+            items.iter().map(|(_, crop, _)| crop.clone()).collect();
         for (idx, p180) in wt_indices.into_iter().zip(wt_p180) {
             initial_p180[idx] = p180;
             if p180 >= 0.85 {
-                oriented_base[idx] = Arc::new(imageops::rotate180(base_crops[idx].as_ref()));
+                oriented_base[idx] = Arc::new(imageops::rotate180(items[idx].1.as_ref()));
                 initial_p180[idx] = 1.0 - p180;
             }
         }
@@ -857,7 +852,7 @@ impl OcrEngine for OarEngine {
         let mut p1_meta = Vec::new();
         let mut sq_indices = Vec::new();
         let mut sq_crops = Vec::new();
-        for (idx, &kind) in kinds.iter().enumerate() {
+        for (idx, (_, crop, kind)) in items.iter().enumerate() {
             match kind {
                 OrientationKind::Wide | OrientationKind::Tall => {
                     p1_crops.push(oriented_base[idx].clone());
@@ -865,10 +860,10 @@ impl OcrEngine for OarEngine {
                 }
                 OrientationKind::Square => {
                     for rot in [
-                        base_crops[idx].clone(),
-                        Arc::new(imageops::rotate270(base_crops[idx].as_ref())),
-                        Arc::new(imageops::rotate90(base_crops[idx].as_ref())),
-                        Arc::new(imageops::rotate180(base_crops[idx].as_ref())),
+                        crop.clone(),
+                        Arc::new(imageops::rotate270(crop.as_ref())),
+                        Arc::new(imageops::rotate90(crop.as_ref())),
+                        Arc::new(imageops::rotate180(crop.as_ref())),
                     ] {
                         sq_indices.push(idx);
                         sq_crops.push(rot);
@@ -886,9 +881,9 @@ impl OcrEngine for OarEngine {
         }
 
         let phase1 = recognize_batch(&self.recognizer, &p1_crops)?;
-        let mut best_text = vec![String::new(); valid_detections.len()];
-        let mut best_conf = vec![-1.0_f32; valid_detections.len()];
-        let mut best_eff = vec![f32::NEG_INFINITY; valid_detections.len()];
+        let mut best_text = vec![String::new(); count];
+        let mut best_conf = vec![-1.0_f32; count];
+        let mut best_eff = vec![f32::NEG_INFINITY; count];
         let mut best_crop = oriented_base.clone();
 
         for ((text, score), (crop, &(idx, p180))) in
@@ -908,7 +903,7 @@ impl OcrEngine for OarEngine {
         // Phase 2: check opposite 180 deg only when Wide or Tall orientation/recognition is uncertain.
         let mut retry_indices = Vec::new();
         let mut retry_crops = Vec::new();
-        for (idx, &kind) in kinds.iter().enumerate() {
+        for (idx, (_, _, kind)) in items.iter().enumerate() {
             let empty = best_text[idx].trim().is_empty();
             let retry = match kind {
                 OrientationKind::Wide | OrientationKind::Tall => {
@@ -944,7 +939,7 @@ impl OcrEngine for OarEngine {
         // Phase 3: aspect-aware Korean fallback + pixel space restoration.
         let mut ko_indices = Vec::new();
         let mut ko_crops = Vec::new();
-        for idx in 0..valid_detections.len() {
+        for idx in 0..count {
             let (cw, ch) = best_crop[idx].dimensions();
             if needs_korean_fallback(&best_text[idx], best_conf[idx], cw, ch) {
                 ko_indices.push(idx);
@@ -969,14 +964,14 @@ impl OcrEngine for OarEngine {
         }
 
         // Phase 4: pixel-topology verification for slashed diameter glyphs (Ø / ø).
-        for idx in 0..valid_detections.len() {
+        for idx in 0..count {
             best_text[idx] = verify_slashed_diameter_glyphs(&best_text[idx], &best_crop[idx]);
         }
 
-        Ok(valid_detections
+        Ok(items
             .iter()
             .enumerate()
-            .map(|(idx, det)| {
+            .map(|(idx, (det, _, _))| {
                 let text = best_text[idx].trim().to_owned();
                 let has_text = !text.is_empty();
                 Region {
@@ -992,6 +987,78 @@ impl OcrEngine for OarEngine {
                 }
             })
             .collect())
+    }
+}
+
+impl OcrEngine for OarEngine {
+    fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+        self.recognize_streaming(image, &mut |_| {})
+    }
+
+    fn recognize_streaming(
+        &self,
+        image: &RgbImage,
+        on_progress: &mut dyn FnMut(OcrProgress),
+    ) -> Result<Vec<Region>, OcrError> {
+        let det_result = self
+            .detector
+            .predict_refs(&[image])
+            .map_err(|error| OcrError::Prediction(error.to_string()))?;
+        let detections: &[Detection] = det_result
+            .detections
+            .first()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if detections.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut valid_items = Vec::with_capacity(detections.len());
+        for det in detections {
+            match crop_region(image, &det.bbox) {
+                Ok((crop, raw_dims)) if raw_dims.0 > 0 && raw_dims.1 > 0 => {
+                    let kind = classify_box_aspect(&det.bbox.points, raw_dims);
+                    valid_items.push((det, Arc::new(crop), kind));
+                }
+                Ok(_) | Err(_) => continue,
+            }
+        }
+        if valid_items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        valid_items.sort_by_key(|(det, _, _)| polygon_scan_key(&det.bbox.points));
+
+        let total = valid_items.len();
+        let polygons = valid_items
+            .iter()
+            .map(|(det, _, _)| {
+                det.bbox
+                    .points
+                    .iter()
+                    .map(|p| Point { x: p.x, y: p.y })
+                    .collect()
+            })
+            .collect();
+        on_progress(OcrProgress::Detected {
+            polygons,
+            chunk_size: STREAM_CHUNK_SIZE,
+        });
+
+        let mut all_regions = Vec::with_capacity(total);
+        let mut processed = 0usize;
+        for chunk in valid_items.chunks(STREAM_CHUNK_SIZE) {
+            let chunk_regions = self.recognize_chunk(chunk)?;
+            processed += chunk_regions.len();
+            all_regions.extend(chunk_regions.iter().cloned());
+            on_progress(OcrProgress::Batch {
+                regions: chunk_regions,
+                processed,
+                total,
+            });
+        }
+
+        Ok(all_regions)
     }
 }
 
@@ -1211,5 +1278,15 @@ mod tests {
             ],
         };
         assert!(crop_region(&img, &zero_width_bbox).is_err());
+    }
+
+    #[test]
+    fn polygon_scan_key_orders_top_to_bottom_row_banded_then_left_to_right() {
+        let box_at = |x: f32, y: f32| vec![OarPoint::new(x, y), OarPoint::new(x + 20.0, y + 10.0)];
+        let k_low = polygon_scan_key(&box_at(10.0, 200.0));
+        let k_top_right = polygon_scan_key(&box_at(300.0, 18.0));
+        let k_top_left = polygon_scan_key(&box_at(20.0, 10.0));
+        assert!(k_top_left < k_top_right);
+        assert!(k_top_right < k_low);
     }
 }

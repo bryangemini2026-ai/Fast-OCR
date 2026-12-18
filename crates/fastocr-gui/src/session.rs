@@ -6,16 +6,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use fastocr_ocr::OcrEngine;
+use fastocr_ocr::{OcrEngine, OcrProgress, Region};
 use fastocr_parse::{
-    ParsedDimension, ReviewReason, is_border_position_label, is_dimension_related, parse_dimension,
+    Kind, ParsedDimension, ReviewReason, Tolerance, is_border_position_label, is_dimension_related,
+    parse_dimension,
 };
 use fastocr_preprocess::{pages, pages_with_password};
 use fastocr_render::{
     AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus, PageAnnotation, Point,
     RenderOptions, render_page_overlay, write_csv_file,
 };
-use fastocr_rules::{DecisionReason, RuleEngine};
+use fastocr_rules::{DecisionReason, RuleContext, RuleEngine};
 use image::{ImageFormat, RgbImage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,20 @@ pub enum StatusFilter {
 pub struct LoadedPage {
     pub page: usize,
     pub raw_image: Arc<RgbImage>,
+}
+
+/// Incremental UI updates emitted while recognizing a single drawing page.
+#[derive(Debug, Clone)]
+pub enum PageStreamUpdate {
+    Detected {
+        polygons: Vec<Vec<Point>>,
+        chunk_size: usize,
+    },
+    LiveBatch {
+        new_items: Vec<AnnotationItem>,
+        processed: usize,
+        total: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,8 +147,133 @@ impl ReviewSession {
         filter_non_dimensions: bool,
         general_tolerance_override: Option<f64>,
     ) -> Result<(PageAnnotation, usize)> {
+        Self::recognize_page_streaming(
+            page,
+            dpi,
+            rules,
+            engine,
+            filter_non_dimensions,
+            general_tolerance_override,
+            |_| {},
+        )
+    }
+
+    /// Recognize a page incrementally, emitting detection polygons and live evaluated items per chunk,
+    /// followed by the authoritative full-page evaluated `PageAnnotation`.
+    pub fn recognize_page_streaming<F>(
+        page: &LoadedPage,
+        dpi: Option<(f64, f64)>,
+        rules: &RuleEngine,
+        engine: &dyn OcrEngine,
+        filter_non_dimensions: bool,
+        general_tolerance_override: Option<f64>,
+        mut on_update: F,
+    ) -> Result<(PageAnnotation, usize)>
+    where
+        F: FnMut(PageStreamUpdate),
+    {
+        let (pw, ph) = page.raw_image.dimensions();
+        let has_override = general_tolerance_override.is_some_and(|v| v.is_finite() && v > 0.0);
+        let mut live_ctx = match general_tolerance_override.filter(|v| v.is_finite() && *v > 0.0) {
+            Some(hw) => RuleContext {
+                general_tolerance: Some(Tolerance {
+                    lower: -hw,
+                    upper: hw,
+                }),
+                conflicting_general_tolerance: false,
+            },
+            None => RuleContext::default(),
+        };
+        let mut next_id = 1usize;
+
         let regions = engine
-            .recognize(&page.raw_image)
+            .recognize_streaming(&page.raw_image, &mut |progress| match progress {
+                OcrProgress::Detected {
+                    polygons,
+                    chunk_size,
+                } => {
+                    let render_polys = polygons
+                        .into_iter()
+                        .map(|poly| {
+                            poly.into_iter()
+                                .map(|pt| Point { x: pt.x, y: pt.y })
+                                .collect()
+                        })
+                        .collect();
+                    on_update(PageStreamUpdate::Detected {
+                        polygons: render_polys,
+                        chunk_size,
+                    });
+                }
+                OcrProgress::Batch {
+                    regions,
+                    processed,
+                    total,
+                } => {
+                    let chunk_parsed: Vec<ParsedDimension<'_>> = regions
+                        .iter()
+                        .map(|r| {
+                            parse_dimension(
+                                r.text.as_deref(),
+                                r.detection_confidence,
+                                r.recognition_confidence,
+                            )
+                        })
+                        .collect();
+
+                    if !has_override {
+                        for parsed in &chunk_parsed {
+                            if parsed.kind == Kind::GeneralTolerance
+                                && let Some(tol) = parsed.tolerance
+                            {
+                                if live_ctx.conflicting_general_tolerance {
+                                    continue;
+                                }
+                                if let Some(first) = live_ctx.general_tolerance {
+                                    if (tol.lower - first.lower).abs() > 1e-9
+                                        || (tol.upper - first.upper).abs() > 1e-9
+                                    {
+                                        live_ctx.general_tolerance = None;
+                                        live_ctx.conflicting_general_tolerance = true;
+                                    }
+                                } else {
+                                    live_ctx.general_tolerance = Some(tol);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut new_items = Vec::new();
+                    for (region, parsed) in regions.iter().zip(chunk_parsed.iter()) {
+                        if !should_keep_region(region, parsed, pw, ph, filter_non_dimensions) {
+                            continue;
+                        }
+                        let decision = rules.evaluate(parsed, &live_ctx);
+                        let polygon = region
+                            .polygon
+                            .iter()
+                            .map(|pt| Point { x: pt.x, y: pt.y })
+                            .collect();
+                        let id = next_id;
+                        next_id += 1;
+                        new_items.push(AnnotationItem::from_evaluated(
+                            id,
+                            page.page,
+                            polygon,
+                            region.text.clone(),
+                            region.detection_confidence,
+                            region.recognition_confidence,
+                            parsed,
+                            &decision,
+                        ));
+                    }
+                    on_update(PageStreamUpdate::LiveBatch {
+                        new_items,
+                        processed,
+                        total,
+                    });
+                }
+            })
             .with_context(|| format!("도면 {}페이지 OCR 실패", page.page))?;
 
         let parsed_dims: Vec<ParsedDimension<'_>> = regions
@@ -154,20 +294,7 @@ impl ReviewSession {
         for ((region, parsed), decision) in
             regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
         {
-            let n = region.polygon.len().max(1) as f64;
-            let cx = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
-            let cy = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
-            let (pw, ph) = page.raw_image.dimensions();
-            if filter_non_dimensions
-                && (!is_dimension_related(parsed)
-                    || is_border_position_label(
-                        region.text.as_deref(),
-                        cx,
-                        cy,
-                        f64::from(pw),
-                        f64::from(ph),
-                    ))
-            {
+            if !should_keep_region(region, parsed, pw, ph, filter_non_dimensions) {
                 filtered_out += 1;
                 continue;
             }
@@ -192,8 +319,8 @@ impl ReviewSession {
         Ok((
             PageAnnotation {
                 page: page.page,
-                width_px: page.raw_image.width(),
-                height_px: page.raw_image.height(),
+                width_px: pw,
+                height_px: ph,
                 dpi,
                 image_file: None,
                 items,
@@ -249,6 +376,13 @@ impl ReviewSession {
             filter: StatusFilter::All,
             dirty: false,
         })
+    }
+
+    /// Append incrementally recognized dimension items into one page during streaming OCR.
+    pub fn append_live_items(&mut self, page_idx: usize, new_items: Vec<AnnotationItem>) {
+        if let Some(slot) = self.document.pages.get_mut(page_idx) {
+            slot.items.extend(new_items);
+        }
     }
 
     /// Replace one page's annotations as streaming OCR completes for that page.
@@ -934,4 +1068,27 @@ impl Drop for CleanupGuard {
             let _ = fs::remove_dir(dir);
         }
     }
+}
+
+fn should_keep_region(
+    region: &Region,
+    parsed: &ParsedDimension<'_>,
+    img_w: u32,
+    img_h: u32,
+    filter_non_dimensions: bool,
+) -> bool {
+    if !filter_non_dimensions {
+        return true;
+    }
+    let n = region.polygon.len().max(1) as f64;
+    let cx = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
+    let cy = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
+    is_dimension_related(parsed)
+        && !is_border_position_label(
+            region.text.as_deref(),
+            cx,
+            cy,
+            f64::from(img_w),
+            f64::from(img_h),
+        )
 }

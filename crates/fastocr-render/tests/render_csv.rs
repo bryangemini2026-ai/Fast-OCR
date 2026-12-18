@@ -400,3 +400,63 @@ fn document_annotation_json_round_trip_and_version_check() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dense_adjacent_dimensions_avoid_neighbor_boxes_and_draw_leader_lines() {
+    let font = load_test_font();
+    let canvas = RgbImage::from_pixel(900, 600, Rgb([255, 255, 255]));
+    let opts = RenderOptions {
+        draw_legend: false,
+        font_size_px: Some(18.0),
+    };
+
+    // 4 tightly stacked dimension boxes at the center.
+    let items: Vec<AnnotationItem> = (0..4)
+        .map(|i| {
+            let y0 = 220.0 + i as f32 * 34.0;
+            sample_item(
+                i + 1,
+                1,
+                rect_poly(360.0, y0, 440.0, y0 + 26.0),
+                Some("50.0"),
+                Some(0.95),
+                Some(0.96),
+                Some("V.C"),
+                MatchedBy::DefaultGeneralToleranceRule,
+                Some(0.5),
+                ReviewStatus::Auto,
+                vec![],
+            )
+        })
+        .collect();
+
+    let rendered = render_page_overlay(&canvas, &items, &font, &opts);
+
+    // Every box interior (excluding its 2px outline) should remain clean white — no badge placed on top of a neighbor dim.
+    for i in 0..4 {
+        let y_mid = 220 + (i as u32) * 34 + 13;
+        let clean_inside = (365..435)
+            .filter(|&x| rendered.get_pixel(x, y_mid).0 == [255, 255, 255])
+            .count();
+        assert!(
+            clean_inside > 60,
+            "dimension {i} interior was overwritten by a badge: clean={clean_inside}"
+        );
+    }
+
+    // Leader lines (exact solid color) and offset badges (96% blended) extend cleanly outside dim boxes.
+    let leader_side_pixels = (160..390)
+        .flat_map(|y| (240..356).chain(445..580).map(move |x| (x, y)))
+        .filter(|&(x, y)| rendered.get_pixel(x, y).0 == [0, 114, 178])
+        .count();
+    let offset_colored_pixels = (150..410)
+        .flat_map(|y| (220..580).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            !(358..=442).contains(&x) && rendered.get_pixel(x, y).0 != [255, 255, 255]
+        })
+        .count();
+    assert!(
+        leader_side_pixels >= 20 && offset_colored_pixels > 400,
+        "expected visible leader lines ({leader_side_pixels}) and offset badges ({offset_colored_pixels}) outside dim boxes"
+    );
+}
