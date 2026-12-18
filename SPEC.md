@@ -35,6 +35,7 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - 파서 출력은 참고 후보값이며 최종 검사 승인이 아니다.
 - GUI 및 CLI 파이프라인은 `fastocr_parse::is_dimension_related` 필터로 일반공차·치수·공차·GD&T·나사·끼워맞춤·유효 치수 단서와 무관한 표제란·주석·재질·날짜·척도·용지규격·단일 문자 노이즈를 기본 제외한다(페이지 일반공차 문맥은 평가 완료 후 필터링하며 GUI 설정에서 해제 가능).
 - M4의 계측기 이름과 공차·대형 치수 기준은 모두 YAML(`config/gauge_rules.yaml`)에서 읽으며 코드에 하드코딩하지 않는다. 우선순위는 `유형 규칙(kind_rules)` > `대형 일반공차(general_tolerance.large_nominal_mm)` > `공차폭 규칙(tolerance_rules)`이다.
+- 개별 공차가 명시된 치수는 YAML `explicit_tolerance_rules`(생략 시 `tolerance_rules` 사용)로 계측기를 정해 기본값에서 `줄자`를 배제하며, 개별 공차가 없는 치수는 GUI `공통공차` 입력값(없으면 페이지 주석/YAML 기본값)을 적용한다. 캔버스 휠 줌은 노치당 10% 단위다.
 - 공차폭 규칙은 반폭 `(upper - lower) * 0.5`를 `1e-9` 부동소수점 오차 여유와 함께 상한 비교하며, 규칙 파일의 `tolerance_rules`는 양의 유한 상한의 엄격 오름차순으로 정렬되고 마지막에 `max_plus_minus: null` 포괄 구간을 가져야 한다.
 - 초안 규칙에서 `Thread`는 `V.C` 후보를 제시하되 `requires_review: true`로 보류한다. 한 페이지에 서로 다른 일반공차 주석이 공존하면 `ConflictingGeneralTolerance`로 `NeedsReview`를 남기고 기본 일반공차로 폴백한다. 파서 단계의 `NeedsReview` 항목은 규칙 엔진에서도 절대 `Auto`로 강등하지 않는다.
 - M5의 오버레이 PNG(`page-0001.png` 등)는 원본 픽셀 해상도(`width_px × height_px`)를 그대로 유지하며, 시스템 `malgun.ttf`를 런타임에 읽기 전용(32 MiB 상한)으로 로드한다. 폰트 바이너리는 저장소에 커밋하거나 바이너리에 내장하지 않는다.

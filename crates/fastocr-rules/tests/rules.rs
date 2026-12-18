@@ -82,8 +82,8 @@ fn tolerance_width_buckets_and_ieee754_boundaries() {
         ("50±0.031", "V.C", 0.031),
         ("120.00±0.05", "V.C", 0.05),
         ("50±0.5", "V.C", 0.5),
-        ("50±0.51", "줄자", 0.51),
-        ("50 +0.8/-0.4", "줄자", 0.6),
+        ("50±0.51", "V.C", 0.51),
+        ("50 +0.8/-0.4", "V.C", 0.6),
     ];
 
     for (raw, expected_gauge, expected_hw) in cases {
@@ -318,4 +318,43 @@ fn rejects_invalid_yaml_schemas() {
         )),
         Err(RuleError::InvalidToleranceOrder)
     ));
+}
+
+#[test]
+fn explicit_tolerance_never_uses_tape_but_general_can() {
+    let engine = draft_engine();
+    let dims = [
+        parse_ok("50±5"),
+        parse_ok("50 +9/-1"),
+        parse_ok("50"),
+        parse_ok("400"),
+    ];
+    let d = engine.evaluate_page(&dims);
+    assert_eq!(d[0].gauge.as_deref(), Some("V.C"));
+    assert_eq!(d[1].gauge.as_deref(), Some("V.C"));
+    assert_eq!(d[2].gauge.as_deref(), Some("V.C"));
+    assert_eq!(d[3].gauge.as_deref(), Some("줄자"));
+}
+
+#[test]
+fn user_general_tolerance_override_applies_only_to_untoleranced() {
+    let engine = draft_engine();
+    assert!((engine.default_general_tolerance_plus_minus() - 0.2).abs() < 1e-12);
+    let dims = [parse_ok("50"), parse_ok("50±0.02"), parse_ok("50±0.1")];
+    let d = engine.evaluate_page_with_general_tolerance(&dims, Some(1.0));
+    assert_eq!(d[0].gauge.as_deref(), Some("줄자"));
+    assert_eq!(d[0].applied_tolerance_plus_minus, Some(1.0));
+    assert_eq!(d[0].matched_by, MatchedBy::PageGeneralToleranceRule);
+    assert_eq!(d[1].gauge.as_deref(), Some("M.M"));
+    assert_eq!(d[2].gauge.as_deref(), Some("V.C"));
+    let d = engine.evaluate_page_with_general_tolerance(&dims, Some(f64::NAN));
+    assert_eq!(d[0].matched_by, MatchedBy::DefaultGeneralToleranceRule);
+}
+
+#[test]
+fn explicit_rules_default_to_tolerance_rules_when_omitted() {
+    let yaml = "version: 1\ngeneral_tolerance:\n  default_plus_minus: 0.2\n  large_nominal_mm: 300.0\n  large_nominal_gauge: 줄자\ntolerance_rules:\n  - max_plus_minus: 0.5\n    gauge: V.C\n  - max_plus_minus: null\n    gauge: 줄자\n";
+    let engine = RuleEngine::from_yaml_str(yaml).unwrap();
+    let d = engine.evaluate_page(&[parse_ok("50±5")]);
+    assert_eq!(d[0].gauge.as_deref(), Some("줄자"));
 }

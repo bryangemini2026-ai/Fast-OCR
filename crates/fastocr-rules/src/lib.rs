@@ -41,6 +41,9 @@ struct RawRuleConfig {
     kind_rules: Vec<RawKindRule>,
     general_tolerance: RawGeneralToleranceConfig,
     tolerance_rules: Vec<RawToleranceRule>,
+    /// Rules for dimensions with explicit individual tolerances; defaults to `tolerance_rules`.
+    #[serde(default)]
+    explicit_tolerance_rules: Option<Vec<RawToleranceRule>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +148,7 @@ pub struct RuleEngine {
     kind_rules: Vec<KindRule>,
     general_tolerance: GeneralToleranceConfig,
     tolerance_rules: Vec<ToleranceRule>,
+    explicit_tolerance_rules: Vec<ToleranceRule>,
 }
 
 impl RuleEngine {
@@ -200,7 +204,7 @@ impl RuleEngine {
                 (Some(kind_rule.gauge.clone()), MatchedBy::KindRule, None)
             } else if let Some(tol) = dim.tolerance {
                 let half_width = (tol.upper - tol.lower) * 0.5;
-                let rule = self.match_tolerance_rule(half_width);
+                let rule = match_rule_in(&self.explicit_tolerance_rules, half_width);
                 if rule.requires_review {
                     push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
                 }
@@ -236,7 +240,7 @@ impl RuleEngine {
                             MatchedBy::DefaultGeneralToleranceRule,
                         )
                     };
-                    let rule = self.match_tolerance_rule(half_width);
+                    let rule = match_rule_in(&self.tolerance_rules, half_width);
                     if rule.requires_review {
                         push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
                     }
@@ -261,6 +265,31 @@ impl RuleEngine {
 
     /// Derive page general-tolerance context once and evaluate every region on the page.
     pub fn evaluate_page(&self, dims: &[ParsedDimension<'_>]) -> Vec<Decision> {
+        self.evaluate_page_with_general_tolerance(dims, None)
+    }
+
+    /// Default general tolerance half-width (± mm) from the YAML config.
+    pub fn default_general_tolerance_plus_minus(&self) -> f64 {
+        self.general_tolerance.default_plus_minus
+    }
+
+    /// Like `evaluate_page`, but a valid user `override_plus_minus` (finite, > 0) replaces
+    /// the page/default general tolerance for dimensions without individual tolerances.
+    pub fn evaluate_page_with_general_tolerance(
+        &self,
+        dims: &[ParsedDimension<'_>],
+        override_plus_minus: Option<f64>,
+    ) -> Vec<Decision> {
+        if let Some(hw) = override_plus_minus.filter(|v| v.is_finite() && *v > 0.0) {
+            let ctx = RuleContext {
+                general_tolerance: Some(Tolerance {
+                    lower: -hw,
+                    upper: hw,
+                }),
+                conflicting_general_tolerance: false,
+            };
+            return dims.iter().map(|d| self.evaluate(d, &ctx)).collect();
+        }
         let mut page_tols = dims
             .iter()
             .filter(|d| d.kind == Kind::GeneralTolerance)
@@ -300,22 +329,26 @@ impl RuleEngine {
             push_unique(&kr.gauge);
         }
         push_unique(&self.general_tolerance.large_nominal_gauge);
-        for tr in &self.tolerance_rules {
+        for tr in self
+            .tolerance_rules
+            .iter()
+            .chain(&self.explicit_tolerance_rules)
+        {
             push_unique(&tr.gauge);
         }
         gauges
     }
+}
 
-    fn match_tolerance_rule(&self, half_width: f64) -> &ToleranceRule {
-        self.tolerance_rules
-            .iter()
-            .find(|r| {
-                r.max_plus_minus
-                    .is_none_or(|limit| half_width <= limit + TOLERANCE_EPSILON)
-            })
-            // Validated schemas always end with an unbounded `max_plus_minus: null` bucket.
-            .unwrap_or(&self.tolerance_rules[self.tolerance_rules.len() - 1])
-    }
+fn match_rule_in(rules: &[ToleranceRule], half_width: f64) -> &ToleranceRule {
+    rules
+        .iter()
+        .find(|r| {
+            r.max_plus_minus
+                .is_none_or(|limit| half_width <= limit + TOLERANCE_EPSILON)
+        })
+        // Validated schemas always end with an unbounded `max_plus_minus: null` bucket.
+        .unwrap_or(&rules[rules.len() - 1])
 }
 
 fn push_unique(reasons: &mut Vec<DecisionReason>, reason: DecisionReason) {
@@ -373,13 +406,28 @@ fn validate_config(raw: RawRuleConfig) -> Result<RuleEngine, RuleError> {
         large_nominal_gauge: clean_gauge(raw.general_tolerance.large_nominal_gauge)?,
     };
 
-    if raw.tolerance_rules.is_empty() {
+    let tolerance_rules = validate_tolerance_rules(raw.tolerance_rules)?;
+    let explicit_tolerance_rules = match raw.explicit_tolerance_rules {
+        Some(rules) => validate_tolerance_rules(rules)?,
+        None => tolerance_rules.clone(),
+    };
+
+    Ok(RuleEngine {
+        kind_rules,
+        general_tolerance,
+        tolerance_rules,
+        explicit_tolerance_rules,
+    })
+}
+
+fn validate_tolerance_rules(raw: Vec<RawToleranceRule>) -> Result<Vec<ToleranceRule>, RuleError> {
+    if raw.is_empty() {
         return Err(RuleError::EmptyToleranceRules);
     }
-    let last_idx = raw.tolerance_rules.len() - 1;
+    let last_idx = raw.len() - 1;
     let mut prev_limit: Option<f64> = None;
-    let mut tolerance_rules = Vec::with_capacity(raw.tolerance_rules.len());
-    for (idx, tr) in raw.tolerance_rules.into_iter().enumerate() {
+    let mut tolerance_rules = Vec::with_capacity(raw.len());
+    for (idx, tr) in raw.into_iter().enumerate() {
         let _ = tr.note;
         let gauge = clean_gauge(tr.gauge)?;
         match (idx == last_idx, tr.max_plus_minus) {
@@ -408,9 +456,5 @@ fn validate_config(raw: RawRuleConfig) -> Result<RuleEngine, RuleError> {
         }
     }
 
-    Ok(RuleEngine {
-        kind_rules,
-        general_tolerance,
-        tolerance_rules,
-    })
+    Ok(tolerance_rules)
 }

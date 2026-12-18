@@ -118,6 +118,18 @@ impl ReviewSession {
         engine: &dyn OcrEngine,
         filter_non_dimensions: bool,
     ) -> Result<(PageAnnotation, usize)> {
+        Self::recognize_page_with_options(page, dpi, rules, engine, filter_non_dimensions, None)
+    }
+
+    /// Like `recognize_page_with_filter`, with an optional user general tolerance (± mm).
+    pub fn recognize_page_with_options(
+        page: &LoadedPage,
+        dpi: Option<(f64, f64)>,
+        rules: &RuleEngine,
+        engine: &dyn OcrEngine,
+        filter_non_dimensions: bool,
+        general_tolerance_override: Option<f64>,
+    ) -> Result<(PageAnnotation, usize)> {
         let regions = engine
             .recognize(&page.raw_image)
             .with_context(|| format!("도면 {}페이지 OCR 실패", page.page))?;
@@ -132,7 +144,8 @@ impl ReviewSession {
                 )
             })
             .collect();
-        let decisions = rules.evaluate_page(&parsed_dims);
+        let decisions =
+            rules.evaluate_page_with_general_tolerance(&parsed_dims, general_tolerance_override);
 
         let mut items = Vec::with_capacity(regions.len());
         let mut filtered_out = 0usize;
@@ -314,6 +327,16 @@ impl ReviewSession {
 
     /// Re-apply YAML rules across all pages while preserving Confirmed and manual-override items.
     pub fn reload_rules(&mut self, rules_path: PathBuf, rules: &RuleEngine) -> ReevalSummary {
+        self.reload_rules_with_general_tolerance(rules_path, rules, None)
+    }
+
+    /// Like `reload_rules`, applying an optional user general tolerance (± mm).
+    pub fn reload_rules_with_general_tolerance(
+        &mut self,
+        rules_path: PathBuf,
+        rules: &RuleEngine,
+        general_tolerance_override: Option<f64>,
+    ) -> ReevalSummary {
         self.rules_path = rules_path.clone();
         self.document.rules_file = rules_path.to_string_lossy().into_owned();
         self.available_gauges = rules.configured_gauges();
@@ -332,7 +355,8 @@ impl ReviewSession {
                     )
                 })
                 .collect();
-            let decisions = rules.evaluate_page(&parsed_dims);
+            let decisions = rules
+                .evaluate_page_with_general_tolerance(&parsed_dims, general_tolerance_override);
 
             for (item, decision) in page.items.iter_mut().zip(decisions.iter()) {
                 let preserve = item.status == InspectionStatus::Confirmed || item.manual_override;

@@ -143,6 +143,10 @@ pub struct FastOcrApp {
     pdf_password_draft: String,
     allow_close_unsaved: bool,
     pending_export_and_close: bool,
+    general_tolerance_draft: String,
+    general_tolerance_override: Option<f64>,
+    default_general_tol: f64,
+    wheel_point_accum_y: f32,
 }
 
 impl FastOcrApp {
@@ -223,6 +227,10 @@ impl FastOcrApp {
             pdf_password_draft: String::new(),
             allow_close_unsaved: false,
             pending_export_and_close: false,
+            general_tolerance_draft: String::new(),
+            general_tolerance_override: None,
+            default_general_tol: 0.2,
+            wheel_point_accum_y: 0.0,
         };
         app.refresh_settings_cache();
 
@@ -235,7 +243,11 @@ impl FastOcrApp {
 
     fn refresh_settings_cache(&mut self) {
         self.cached_missing_assets = OarEngine::missing_assets(&self.assets_dir);
-        self.cached_rules_preview = RuleEngine::from_yaml_file(&self.rules_path)
+        let loaded_rules = RuleEngine::from_yaml_file(&self.rules_path);
+        if let Ok(r) = &loaded_rules {
+            self.default_general_tol = r.default_general_tolerance_plus_minus();
+        }
+        self.cached_rules_preview = loaded_rules
             .map(|r| r.configured_gauges())
             .map_err(|e| e.to_string());
         self.recent_log_lines = logger::read_recent_lines(40);
@@ -517,6 +529,7 @@ impl FastOcrApp {
             .filter(|(dir, _)| dir == &assets_dir)
             .map(|(_, engine)| Arc::clone(engine));
         let filter_non_dimensions = self.filter_non_dimensions;
+        let general_tolerance_override = self.general_tolerance_override;
         logger::log_info(&format!(
             "계측기 마킹 시작: file={} | pages={} | engine_cached={} | filter_non_dimensions={} | rules={} | assets={}",
             source_file,
@@ -573,12 +586,13 @@ impl FastOcrApp {
                         ));
                         let page_start = Instant::now();
                         let (page_annotation, filtered_out) =
-                            ReviewSession::recognize_page_with_filter(
+                            ReviewSession::recognize_page_with_options(
                                 &loaded_page,
                                 dpi,
                                 &rules,
                                 engine.as_ref(),
                                 filter_non_dimensions,
+                                general_tolerance_override,
                             )?;
                         let page_ms = page_start.elapsed().as_millis();
                         let kept = page_annotation.items.len();
@@ -827,13 +841,105 @@ impl FastOcrApp {
         self.status_message = message;
     }
 
+    fn apply_general_tolerance_override(&mut self) {
+        if self.pending_marking.is_some() {
+            self.set_error("마킹 진행 중에는 공통공차를 바꿀 수 없습니다.".to_owned());
+            return;
+        }
+        let text = self.general_tolerance_draft.trim().to_owned();
+        let new_override = if text.is_empty() {
+            None
+        } else {
+            match parse_general_tolerance_input(&text) {
+                Some(v) => Some(v),
+                None => {
+                    self.set_error(
+                        "공통공차는 0보다 크고 10 이하인 숫자(mm)여야 합니다.".to_owned(),
+                    );
+                    return;
+                }
+            }
+        };
+        if new_override == self.general_tolerance_override {
+            return;
+        }
+        self.general_tolerance_override = new_override;
+        logger::log_info(&format!("공통공차 변경: {new_override:?}"));
+        if self.session.is_some() {
+            self.reload_rules_from_path(self.rules_path.clone());
+        } else {
+            self.last_error = None;
+            self.status_message = match new_override {
+                Some(v) => format!("공통공차 ±{v} mm 설정 (다음 마킹부터 적용)"),
+                None => "공통공차를 YAML 기본값으로 되돌렸습니다.".to_owned(),
+            };
+        }
+    }
+
+    fn render_general_tolerance_card(&mut self, ui: &mut Ui, pal: Palette) {
+        let mut apply = false;
+        Frame::NONE
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("공통공차 (개별 공차 없는 치수)")
+                        .strong()
+                        .size(12.5),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("±");
+                    let hint = format!("{} (YAML 기본)", self.default_general_tol);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.general_tolerance_draft)
+                            .desired_width(80.0)
+                            .hint_text(hint),
+                    );
+                    ui.label("mm");
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        apply = true;
+                    }
+                    if ui.button("적용").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("기본값").clicked() {
+                        self.general_tolerance_draft.clear();
+                        apply = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for preset in [0.05, 0.1, 0.2, 0.3, 0.5, 1.0] {
+                        if ui.small_button(format!("±{preset}")).clicked() {
+                            self.general_tolerance_draft = preset.to_string();
+                            apply = true;
+                        }
+                    }
+                });
+                let current = match self.general_tolerance_override {
+                    Some(v) => format!("적용 중: ±{v} mm (사용자)"),
+                    None => format!("적용 중: ±{} mm (YAML 기본)", self.default_general_tol),
+                };
+                ui.label(RichText::new(current).size(11.5));
+            });
+        if apply {
+            self.apply_general_tolerance_override();
+        }
+    }
+
     fn reload_rules_from_path(&mut self, new_rules_path: PathBuf) {
         match RuleEngine::from_yaml_file(&new_rules_path) {
             Ok(rules) => {
                 self.rules_path = new_rules_path.clone();
                 self.refresh_settings_cache();
                 if let Some(session) = self.session.as_mut() {
-                    let res = session.reload_rules(new_rules_path.clone(), &rules);
+                    let res = session.reload_rules_with_general_tolerance(
+                        new_rules_path.clone(),
+                        &rules,
+                        self.general_tolerance_override,
+                    );
                     self.draft_key = None;
                     self.last_error = None;
                     logger::log_info(&format!(
@@ -1104,10 +1210,10 @@ impl FastOcrApp {
             self.fit_next_frame = true;
         }
         if ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
-            self.zoom = (self.zoom * 1.25).clamp(0.1, 8.0);
+            self.zoom = step_zoom_10pct(self.zoom, 1);
         }
         if ctx.input(|i| i.key_pressed(Key::Minus)) {
-            self.zoom = (self.zoom * 0.8).clamp(0.1, 8.0);
+            self.zoom = step_zoom_10pct(self.zoom, -1);
         }
 
         if self.session.is_some() {
@@ -1173,6 +1279,8 @@ impl FastOcrApp {
                 self.render_sidebar_header(ui, pal);
                 ui.add_space(6.0);
                 self.render_marking_action_card(ui, pal);
+                ui.add_space(6.0);
+                self.render_general_tolerance_card(ui, pal);
                 if self.session.is_some() {
                     ui.add_space(6.0);
                     self.render_canvas_controls_strip(ui, pal);
@@ -1525,7 +1633,7 @@ impl FastOcrApp {
                     ui.separator();
 
                     if ui.small_button("-").clicked() {
-                        self.zoom = (self.zoom * 0.8).clamp(0.1, 8.0);
+                        self.zoom = step_zoom_10pct(self.zoom, -1);
                     }
                     ui.label(
                         RichText::new(format!("{:.0}%", self.zoom * 100.0))
@@ -1533,7 +1641,7 @@ impl FastOcrApp {
                             .size(11.5),
                     );
                     if ui.small_button("+").clicked() {
-                        self.zoom = (self.zoom * 1.25).clamp(0.1, 8.0);
+                        self.zoom = step_zoom_10pct(self.zoom, 1);
                     }
                     if ui
                         .small_button("맞춤")
@@ -2855,11 +2963,18 @@ impl FastOcrApp {
                     self.pan += response.drag_delta();
                 }
 
-                let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-                if response.hovered() && scroll_y.abs() > 0.0 {
-                    let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                let wheel_steps = if response.hovered() {
+                    let mut accum = self.wheel_point_accum_y;
+                    let steps = ui.input(|i| wheel_zoom_steps(&i.events, &mut accum));
+                    self.wheel_point_accum_y = accum;
+                    steps
+                } else {
+                    self.wheel_point_accum_y = 0.0;
+                    0
+                };
+                if wheel_steps != 0 {
                     let old_zoom = self.zoom;
-                    self.zoom = (self.zoom * factor).clamp(0.1, 8.0);
+                    self.zoom = step_zoom_10pct(self.zoom, wheel_steps);
                     if let Some(pointer) = response.hover_pos() {
                         let center = avail_rect.center() + self.pan;
                         let rel = (pointer - center) / old_zoom;
@@ -3528,9 +3643,112 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Parse a user general-tolerance input ("0.3", "±0,3"); `None` unless finite and in (0, 10] mm.
+fn parse_general_tolerance_input(text: &str) -> Option<f64> {
+    let cleaned = text
+        .trim()
+        .trim_start_matches(['±', '+'])
+        .trim_end_matches("mm")
+        .trim()
+        .replace(',', ".");
+    let value: f64 = cleaned.parse().ok()?;
+    (value.is_finite() && value > 0.0 && value <= 10.0).then_some(value)
+}
+
+/// Move zoom by whole 10% steps (10%..800%); off-grid zooms snap to the next grid line.
+fn step_zoom_10pct(zoom: f32, steps: i32) -> f32 {
+    let mut pct = f64::from(zoom) * 100.0;
+    for _ in 0..steps.unsigned_abs() {
+        pct = if steps > 0 {
+            ((pct + 1e-3) / 10.0).floor() * 10.0 + 10.0
+        } else {
+            ((pct - 1e-3) / 10.0).ceil() * 10.0 - 10.0
+        };
+        pct = pct.clamp(10.0, 800.0);
+    }
+    (pct.clamp(10.0, 800.0) / 100.0) as f32
+}
+
+/// Convert wheel events into discrete zoom steps: one per mouse notch, 50 points per step
+/// for pixel-precise devices (accumulated across frames).
+fn wheel_zoom_steps(events: &[egui::Event], point_accum_y: &mut f32) -> i32 {
+    let mut steps = 0;
+    for event in events {
+        if let egui::Event::MouseWheel { unit, delta, .. } = event {
+            match unit {
+                egui::MouseWheelUnit::Point => {
+                    *point_accum_y += delta.y;
+                    while point_accum_y.abs() >= 50.0 {
+                        steps += if *point_accum_y > 0.0 { 1 } else { -1 };
+                        *point_accum_y -= 50.0 * point_accum_y.signum();
+                    }
+                }
+                _ => {
+                    if delta.y > 0.0 {
+                        steps += 1;
+                    } else if delta.y < 0.0 {
+                        steps -= 1;
+                    }
+                }
+            }
+        }
+    }
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_steps_are_exact_10_percent_increments() {
+        assert_eq!(step_zoom_10pct(1.0, 1), 1.1);
+        assert_eq!(step_zoom_10pct(1.0, -1), 0.9);
+        assert_eq!(step_zoom_10pct(0.373, 1), 0.4);
+        assert_eq!(step_zoom_10pct(0.373, -1), 0.3);
+        assert_eq!(step_zoom_10pct(0.1, -1), 0.1);
+        assert_eq!(step_zoom_10pct(8.0, 1), 8.0);
+        assert_eq!(step_zoom_10pct(1.0, 3), 1.3);
+    }
+
+    #[test]
+    fn general_tolerance_input_parsing() {
+        assert_eq!(parse_general_tolerance_input("0.3"), Some(0.3));
+        assert_eq!(parse_general_tolerance_input(" ±0,5 mm"), Some(0.5));
+        assert_eq!(parse_general_tolerance_input("0"), None);
+        assert_eq!(parse_general_tolerance_input("-1"), None);
+        assert_eq!(parse_general_tolerance_input("abc"), None);
+        assert_eq!(parse_general_tolerance_input("NaN"), None);
+        assert_eq!(parse_general_tolerance_input("11"), None);
+    }
+
+    #[test]
+    fn wheel_notch_is_single_step_and_points_accumulate() {
+        let ev = |unit, y: f32| egui::Event::MouseWheel {
+            unit,
+            delta: Vec2::new(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut acc = 0.0;
+        assert_eq!(
+            wheel_zoom_steps(&[ev(egui::MouseWheelUnit::Line, 3.0)], &mut acc),
+            1
+        );
+        assert_eq!(
+            wheel_zoom_steps(&[ev(egui::MouseWheelUnit::Line, -1.0)], &mut acc),
+            -1
+        );
+        assert_eq!(
+            wheel_zoom_steps(&[ev(egui::MouseWheelUnit::Point, 30.0)], &mut acc),
+            0
+        );
+        assert_eq!(
+            wheel_zoom_steps(&[ev(egui::MouseWheelUnit::Point, 30.0)], &mut acc),
+            1
+        );
+    }
 
     #[test]
     fn drain_marking_rx_preserves_terminal_event_after_sender_drops() {

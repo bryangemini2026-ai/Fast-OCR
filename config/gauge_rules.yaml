@@ -38,3 +38,12 @@ tolerance_rules:
   - max_plus_minus: null
     gauge: 줄자
     note: 대형/완화 공차 (±0.5 초과)
+
+# 개별 공차가 도면에 명시된 치수 전용 구간 (줄자 제외)
+explicit_tolerance_rules:
+  - max_plus_minus: 0.03
+    gauge: M.M
+    note: 정밀 개별 공차 (±0.03 이하)
+  - max_plus_minus: null
+    gauge: V.C
+    note: 개별 공차 명시 (줄자 제외)
