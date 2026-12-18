@@ -35,10 +35,10 @@ use crate::{
     args::GuiArgs,
     canvas::{
         LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PlacedBadge, ScanHudState, build_loupe_crop,
-        compute_badge_layout, format_overlay_label, hit_test_screen_markings,
-        make_display_texture_image, make_thumbnail, markings_in_marquee, paint_cyber_scan_overlay,
-        paint_item_badge, paint_item_leader, paint_item_polygon, paint_marquee_box,
-        paint_spotlight_dim,
+        compute_badge_dropdown_pos, compute_badge_layout, format_overlay_label,
+        hit_test_screen_markings, make_display_texture_image, make_thumbnail, markings_in_marquee,
+        paint_cyber_scan_overlay, paint_item_badge, paint_item_leader, paint_item_polygon,
+        paint_marquee_box, paint_spotlight_dim,
     },
     logger,
     session::{PageStreamUpdate, ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
@@ -177,6 +177,7 @@ pub struct FastOcrApp {
     confirm_delete_modal: Option<DeleteConfirmPrompt>,
     gauge_shortcuts: BTreeMap<String, char>,
     recording_shortcut_gauge: Option<String>,
+    canvas_badge_menu: Option<(usize, usize)>,
 }
 
 impl FastOcrApp {
@@ -268,6 +269,7 @@ impl FastOcrApp {
             confirm_delete_modal: None,
             gauge_shortcuts: initial_shortcuts,
             recording_shortcut_gauge: None,
+            canvas_badge_menu: None,
         };
         app.refresh_settings_cache();
 
@@ -545,6 +547,7 @@ impl FastOcrApp {
         self.item_arrivals.clear();
         self.marquee_drag = None;
         self.confirm_delete_modal = None;
+        self.canvas_badge_menu = None;
         self.show_overlay = true;
         self.sidebar_tab = SidebarTab::Review;
         self.loupe_cache = None;
@@ -975,6 +978,7 @@ impl FastOcrApp {
         self.item_arrivals.clear();
         self.marquee_drag = None;
         self.confirm_delete_modal = None;
+        self.canvas_badge_menu = None;
         self.hovered_list_item_id = None;
         self.scroll_list_to_selected = true;
         self.fit_next_frame = true;
@@ -1234,6 +1238,7 @@ impl FastOcrApp {
             self.loupe_cache = None;
             self.marquee_drag = None;
             self.confirm_delete_modal = None;
+            self.canvas_badge_menu = None;
             self.fit_next_frame = true;
             self.draft_key = None;
             self.scroll_list_to_selected = true;
@@ -1244,6 +1249,7 @@ impl FastOcrApp {
         if self.is_busy() {
             return;
         }
+        self.canvas_badge_menu = None;
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -1321,6 +1327,7 @@ impl FastOcrApp {
     }
 
     fn apply_gauge_to_selected(&mut self, new_gauge: Option<String>) {
+        self.canvas_badge_menu = None;
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -1547,6 +1554,7 @@ impl FastOcrApp {
 
         if self.session.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
+                self.canvas_badge_menu = None;
                 if self
                     .session
                     .as_ref()
@@ -1555,6 +1563,7 @@ impl FastOcrApp {
                     self.request_delete_selected();
                 }
             } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.canvas_badge_menu = None;
                 if self.marquee_drag.is_some() {
                     self.marquee_drag = None;
                 } else if let Some(session) = self.session.as_mut()
@@ -1568,6 +1577,7 @@ impl FastOcrApp {
             } else if ctx.input(|i| i.key_pressed(Key::N) || i.key_pressed(Key::Space)) {
                 self.jump_next_needs_review();
             } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                self.canvas_badge_menu = None;
                 if let Some(session) = self.session.as_mut() {
                     let ids = session.selected_ids_sorted();
                     let page_idx = session.current_page_idx;
@@ -2277,6 +2287,12 @@ impl FastOcrApp {
         let prev_hover = self.hovered_list_item_id;
         let mut new_hover = None;
         let mut clicked_row_id = None;
+        let mut inline_picked_gauge: Option<Option<String>> = None;
+        let mut inline_confirm = false;
+        let mut inline_delete = false;
+        let mut inline_clear = false;
+        let inline_gauges = self.configured_gauge_list();
+        let inline_common_gauge = self.selected_common_gauge_label();
         let list_h = (ui.available_height() * 0.36).clamp(115.0, 240.0);
 
         ScrollArea::vertical()
@@ -2302,68 +2318,142 @@ impl FastOcrApp {
                         Stroke::new(1.0, pal.border)
                     };
 
-                    let card_resp = Frame::NONE
+                    let mut header_resp_opt = None;
+                    let show_inline_menu =
+                        is_sel && (primary_selected_id == Some(row.id) || selected_set.len() == 1);
+                    Frame::NONE
                         .fill(bg)
                         .stroke(stroke)
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let (bar_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(4.0, 20.0), Sense::hover());
-                                ui.painter()
-                                    .rect_filled(bar_rect, CornerRadius::same(2), fg);
+                            let header_resp = ui
+                                .horizontal(|ui| {
+                                    let (bar_rect, _) = ui
+                                        .allocate_exact_size(Vec2::new(4.0, 20.0), Sense::hover());
+                                    ui.painter()
+                                        .rect_filled(bar_rect, CornerRadius::same(2), fg);
 
-                                ui.label(
-                                    RichText::new(format!("#{}", row.id))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(pal.muted),
-                                );
-                                ui.label(RichText::new(&row.raw).strong().size(13.0));
+                                    ui.label(
+                                        RichText::new(format!("#{}", row.id))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(pal.muted),
+                                    );
+                                    ui.label(RichText::new(&row.raw).strong().size(13.0));
 
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if let Some(conf) = row.min_conf {
-                                        ui.label(
-                                            RichText::new(format!("{:.0}%", conf * 100.0))
-                                                .size(11.0)
-                                                .color(pal.muted),
-                                        );
-                                    }
-                                    let gauge_label = row.gauge.as_deref().unwrap_or("미할당");
-                                    let chip_text = if row.manual {
-                                        format!("{gauge_label} · 수동")
-                                    } else {
-                                        gauge_label.to_owned()
-                                    };
-                                    Frame::NONE
-                                        .fill(pal.status_bg(row.status))
-                                        .corner_radius(CornerRadius::same(4))
-                                        .inner_margin(Margin::symmetric(6, 2))
-                                        .show(ui, |ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if let Some(conf) = row.min_conf {
                                             ui.label(
-                                                RichText::new(chip_text)
-                                                    .strong()
-                                                    .size(11.5)
-                                                    .color(fg),
+                                                RichText::new(format!("{:.0}%", conf * 100.0))
+                                                    .size(11.0)
+                                                    .color(pal.muted),
                                             );
-                                        });
-                                });
-                            });
-                        })
-                        .response;
+                                        }
+                                        let gauge_label = row.gauge.as_deref().unwrap_or("미할당");
+                                        let chip_text = if row.manual {
+                                            format!("{gauge_label} · 수동")
+                                        } else {
+                                            gauge_label.to_owned()
+                                        };
+                                        Frame::NONE
+                                            .fill(pal.status_bg(row.status))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::symmetric(6, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(chip_text)
+                                                        .strong()
+                                                        .size(11.5)
+                                                        .color(fg),
+                                                );
+                                            });
+                                    });
+                                })
+                                .response;
+                            header_resp_opt = Some(header_resp);
 
-                    let interact = card_resp.interact(Sense::click());
-                    if interact.hovered() {
-                        new_hover = Some(row.id);
-                    }
-                    if interact.clicked() {
-                        clicked_row_id = Some(row.id);
-                    }
-                    if primary_selected_id == Some(row.id) && self.scroll_list_to_selected {
-                        interact.scroll_to_me(Some(Align::Center));
-                        self.scroll_list_to_selected = false;
+                            if show_inline_menu {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let sel_label = if selected_set.len() > 1 {
+                                        inline_common_gauge.as_str()
+                                    } else {
+                                        row.gauge.as_deref().unwrap_or("미할당")
+                                    };
+                                    ComboBox::from_id_salt(("list_row_gauge_combo", row.id))
+                                        .width(116.0)
+                                        .selected_text(sel_label)
+                                        .show_ui(ui, |ui| {
+                                            for g in &inline_gauges {
+                                                let active = sel_label == *g;
+                                                let label = self.format_gauge_with_shortcut(g);
+                                                if ui.selectable_label(active, label).clicked() {
+                                                    inline_picked_gauge = Some(Some(g.clone()));
+                                                }
+                                            }
+                                            if ui
+                                                .selectable_label(sel_label == "미할당", "(미할당)")
+                                                .clicked()
+                                            {
+                                                inline_picked_gauge = Some(None);
+                                            }
+                                        });
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("확정")
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(pal.confirmed),
+                                        )
+                                        .clicked()
+                                    {
+                                        inline_confirm = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("삭제")
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(pal.danger),
+                                        )
+                                        .clicked()
+                                    {
+                                        inline_delete = true;
+                                    }
+                                    if selected_set.len() > 1 {
+                                        ui.label(
+                                            RichText::new(format!("({}건)", selected_set.len()))
+                                                .size(10.5)
+                                                .color(pal.selected),
+                                        );
+                                        if ui.small_button("해제").clicked() {
+                                            inline_clear = true;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+
+                    if let Some(header_resp) = header_resp_opt {
+                        let interact = header_resp.interact(Sense::click());
+                        if interact.hovered() {
+                            new_hover = Some(row.id);
+                        }
+                        if interact.clicked() {
+                            clicked_row_id = Some(row.id);
+                        }
+                        if primary_selected_id == Some(row.id) && self.scroll_list_to_selected {
+                            interact.scroll_to_me(Some(Align::Center));
+                            self.scroll_list_to_selected = false;
+                        }
                     }
                     ui.add_space(3.0);
                 }
@@ -2379,6 +2469,32 @@ impl FastOcrApp {
         self.hovered_list_item_id = new_hover;
         if new_hover != prev_hover {
             ui.ctx().request_repaint();
+        }
+
+        if let Some(new_gauge) = inline_picked_gauge {
+            self.apply_gauge_to_selected(new_gauge);
+        }
+        if inline_confirm && let Some(session) = self.session.as_mut() {
+            let ids = session.selected_ids_sorted();
+            let pidx = session.current_page_idx;
+            let mut changed = 0usize;
+            for id in &ids {
+                if session.set_item_status(pidx, *id, InspectionStatus::Confirmed) {
+                    changed += 1;
+                }
+            }
+            self.status_message = if ids.len() > 1 {
+                format!("선택 {changed}건 확정 완료")
+            } else {
+                format!("항목 #{} 확정 완료", ids[0])
+            };
+        }
+        if inline_delete {
+            self.request_delete_selected();
+        } else if inline_clear && let Some(session) = self.session.as_mut() {
+            session.clear_selection();
+            self.draft_key = None;
+            self.loupe_cache = None;
         }
 
         if let Some(clicked_id) = clicked_row_id
@@ -3551,11 +3667,13 @@ impl FastOcrApp {
 
                 if response.double_clicked() && !ctrl_down {
                     self.fit_next_frame = true;
+                    self.canvas_badge_menu = None;
                 } else if !marquee_starting
                     && self.marquee_drag.is_none()
                     && response.dragged()
                 {
                     self.pan += response.drag_delta();
+                    self.canvas_badge_menu = None;
                 }
 
                 let wheel_steps = if response.hovered() {
@@ -3568,6 +3686,7 @@ impl FastOcrApp {
                     0
                 };
                 if wheel_steps != 0 {
+                    self.canvas_badge_menu = None;
                     let old_zoom = self.zoom;
                     self.zoom = step_zoom_pct(self.zoom, wheel_steps, 1.0);
                     if let Some(pointer) = response.hover_pos() {
@@ -3744,8 +3863,9 @@ impl FastOcrApp {
                     }
                 }
 
-                // Handle Ctrl+Drag marquee start / update / commit and click / Ctrl+Click selection.
+                // Handle Ctrl+Drag marquee start / update / commit and click / right-click badge dropdown.
                 if marquee_starting {
+                    self.canvas_badge_menu = None;
                     let origin = ui
                         .input(|i| i.pointer.press_origin())
                         .or_else(|| response.interact_pointer_pos())
@@ -3810,23 +3930,55 @@ impl FastOcrApp {
                         self.session.as_ref()?.hit_test_item(page_idx, ix, iy)
                     });
                     if let Some(hit_id) = hit_id {
-                        if let Some(session) = self.session.as_mut() {
-                            if ctrl_down {
+                        if ctrl_down {
+                            self.canvas_badge_menu = None;
+                            if let Some(session) = self.session.as_mut() {
                                 session.toggle_item_selection(hit_id);
-                            } else {
+                            }
+                        } else if self.canvas_badge_menu == Some((page_idx, hit_id)) {
+                            self.canvas_badge_menu = None;
+                        } else {
+                            if let Some(session) = self.session.as_mut()
+                                && !session.is_item_selected(hit_id)
+                            {
                                 session.select_single_item(Some(hit_id));
                             }
+                            self.canvas_badge_menu = Some((page_idx, hit_id));
                         }
                         self.draft_key = None;
                         self.scroll_list_to_selected = true;
                         self.sidebar_tab = SidebarTab::Review;
-                    } else if !ctrl_down
-                        && let Some(session) = self.session.as_mut()
-                        && session.selected_count() > 0
-                    {
-                        session.clear_selection();
+                    } else if !ctrl_down {
+                        self.canvas_badge_menu = None;
+                        if let Some(session) = self.session.as_mut()
+                            && session.selected_count() > 0
+                        {
+                            session.clear_selection();
+                            self.draft_key = None;
+                            self.loupe_cache = None;
+                        }
+                    }
+                } else if response.secondary_clicked()
+                    && !self.is_busy()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let hit_id = hit_test_screen_markings(pos, &hit_entries).or_else(|| {
+                        let ix = (pos.x - img_rect.min.x) / self.zoom;
+                        let iy = (pos.y - img_rect.min.y) / self.zoom;
+                        self.session.as_ref()?.hit_test_item(page_idx, ix, iy)
+                    });
+                    if let Some(hit_id) = hit_id {
+                        if let Some(session) = self.session.as_mut()
+                            && !session.is_item_selected(hit_id)
+                        {
+                            session.select_single_item(Some(hit_id));
+                        }
+                        self.canvas_badge_menu = Some((page_idx, hit_id));
                         self.draft_key = None;
-                        self.loupe_cache = None;
+                        self.scroll_list_to_selected = true;
+                        self.sidebar_tab = SidebarTab::Review;
+                    } else {
+                        self.canvas_badge_menu = None;
                     }
                 }
 
@@ -4108,84 +4260,190 @@ impl FastOcrApp {
                     );
                 }
 
-                // Floating top-left action bar whenever markings are selected (outside scan HUD).
-                let selected_count = self.session.as_ref().map_or(0, |s| s.selected_count());
-                if !self.is_busy() && self.scan_hud.is_none() && selected_count > 0 {
-                    let mut bar_delete = false;
-                    let mut bar_clear = false;
-                    let mut bar_gauge: Option<Option<String>> = None;
-                    let common_gauge_label = self.selected_common_gauge_label();
-                    let gauges = self.configured_gauge_list();
-                    Area::new(Id::unique("canvas_selection_bar"))
-                        .order(Order::Foreground)
-                        .fixed_pos(Pos2::new(avail_rect.min.x + 12.0, avail_rect.min.y + 12.0))
-                        .show(ui.ctx(), |ui| {
-                            Frame::NONE
-                                .fill(pal.card_bg)
-                                .stroke(Stroke::new(1.5, pal.selected))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("선택 {selected_count}건"))
-                                                .strong()
-                                                .size(12.5)
-                                                .color(pal.selected),
-                                        );
-                                        ComboBox::from_id_salt("canvas_gauge_combo")
-                                            .width(115.0)
-                                            .selected_text(&common_gauge_label)
-                                            .show_ui(ui, |ui| {
-                                                for g in &gauges {
-                                                    let label = self.format_gauge_with_shortcut(g);
-                                                    if ui
-                                                        .selectable_label(
-                                                            common_gauge_label == *g,
-                                                            label,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        bar_gauge = Some(Some(g.clone()));
-                                                    }
-                                                }
-                                                if ui
-                                                    .selectable_label(
-                                                        common_gauge_label == "미할당",
-                                                        "(미할당)",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    bar_gauge = Some(None);
-                                                }
-                                            });
-                                        if ui
-                                            .add(Button::new(
-                                                RichText::new("선택 삭제 (Del)")
+                // Direct dropdown menu anchored at the clicked canvas marking badge.
+                if let Some((menu_page, anchor_id)) = self.canvas_badge_menu {
+                    let selected_count = self.session.as_ref().map_or(0, |s| s.selected_count());
+                    let anchor_badge = hit_entries
+                        .iter()
+                        .find(|(id, _, _)| *id == anchor_id)
+                        .map(|(_, _, badge_rect)| *badge_rect);
+
+                    if menu_page != page_idx
+                        || self.is_busy()
+                        || self.scan_hud.is_some()
+                        || selected_count == 0
+                        || anchor_badge.is_none()
+                    {
+                        self.canvas_badge_menu = None;
+                    } else if let Some(badge_rect) = anchor_badge {
+                        let gauges = self.configured_gauge_list();
+                        let common_gauge = self.selected_common_gauge_label();
+                        let header_text = if selected_count > 1 {
+                            format!("선택 {selected_count}건")
+                        } else {
+                            let raw = self
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.document.pages.get(page_idx))
+                                .and_then(|p| p.items.iter().find(|it| it.id == anchor_id))
+                                .and_then(|it| it.raw_text.as_deref())
+                                .unwrap_or("(없음)");
+                            format!("#{anchor_id} · {raw}")
+                        };
+                        let est_rows = (gauges.len() + 3) as f32;
+                        let menu_pos = compute_badge_dropdown_pos(
+                            badge_rect,
+                            Vec2::new(178.0, 44.0 + est_rows * 24.0),
+                            avail_rect,
+                        );
+
+                        let mut close_menu = false;
+                        let mut picked_gauge: Option<Option<String>> = None;
+                        let mut do_confirm = false;
+                        let mut do_delete = false;
+                        let mut do_clear = false;
+
+                        Area::new(Id::unique("canvas_badge_menu"))
+                            .order(Order::Foreground)
+                            .fixed_pos(menu_pos)
+                            .show(ui.ctx(), |ui| {
+                                Frame::NONE
+                                    .fill(pal.card_bg)
+                                    .stroke(Stroke::new(1.5, pal.selected))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(164.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(header_text)
                                                     .strong()
                                                     .size(12.0)
-                                                    .color(Color32::WHITE),
+                                                    .color(pal.selected),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("×").clicked() {
+                                                        close_menu = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.separator();
+                                        for g in &gauges {
+                                            let active = common_gauge == *g;
+                                            let label = self.format_gauge_with_shortcut(g);
+                                            let btn = Button::new(
+                                                RichText::new(label).size(12.0).color(if active {
+                                                    pal.accent_text
+                                                } else {
+                                                    pal.text
+                                                }),
                                             )
-                                            .fill(pal.danger))
-                                            .clicked()
-                                        {
-                                            bar_delete = true;
+                                            .fill(if active {
+                                                pal.accent
+                                            } else {
+                                                pal.surface_subtle
+                                            })
+                                            .min_size(Vec2::new(160.0, 22.0));
+                                            if ui.add(btn).clicked() {
+                                                picked_gauge = Some(Some(g.clone()));
+                                            }
                                         }
-                                        if ui.small_button("해제").clicked() {
-                                            bar_clear = true;
+                                        let unassigned = common_gauge == "미할당";
+                                        let none_btn = Button::new(
+                                            RichText::new("(미할당)").size(11.5).color(
+                                                if unassigned {
+                                                    pal.accent_text
+                                                } else {
+                                                    pal.muted
+                                                },
+                                            ),
+                                        )
+                                        .fill(if unassigned {
+                                            pal.accent
+                                        } else {
+                                            pal.surface_subtle
+                                        })
+                                        .min_size(Vec2::new(160.0, 21.0));
+                                        if ui.add(none_btn).clicked() {
+                                            picked_gauge = Some(None);
                                         }
+                                        ui.separator();
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    Button::new(
+                                                        RichText::new("확정")
+                                                            .strong()
+                                                            .size(11.5)
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(pal.confirmed),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_confirm = true;
+                                            }
+                                            if ui
+                                                .add(
+                                                    Button::new(
+                                                        RichText::new("삭제 (Del)")
+                                                            .strong()
+                                                            .size(11.5)
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(pal.danger),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_delete = true;
+                                            }
+                                            if selected_count > 1 && ui.small_button("해제").clicked()
+                                            {
+                                                do_clear = true;
+                                            }
+                                        });
                                     });
-                                });
-                        });
-                    if let Some(new_gauge) = bar_gauge {
-                        self.apply_gauge_to_selected(new_gauge);
-                    }
-                    if bar_delete {
-                        self.request_delete_selected();
-                    } else if bar_clear && let Some(session) = self.session.as_mut() {
-                        session.clear_selection();
-                        self.draft_key = None;
-                        self.loupe_cache = None;
+                            });
+
+                        if let Some(new_gauge) = picked_gauge {
+                            self.apply_gauge_to_selected(new_gauge);
+                            self.canvas_badge_menu = None;
+                        } else if do_confirm {
+                            if let Some(session) = self.session.as_mut() {
+                                let ids = session.selected_ids_sorted();
+                                let mut changed = 0usize;
+                                for id in &ids {
+                                    if session.set_item_status(
+                                        page_idx,
+                                        *id,
+                                        InspectionStatus::Confirmed,
+                                    ) {
+                                        changed += 1;
+                                    }
+                                }
+                                self.status_message = if ids.len() > 1 {
+                                    format!("선택 {changed}건 확정 완료")
+                                } else {
+                                    format!("항목 #{anchor_id} 확정 완료")
+                                };
+                            }
+                            self.canvas_badge_menu = None;
+                        } else if do_delete {
+                            self.canvas_badge_menu = None;
+                            self.request_delete_selected();
+                        } else if do_clear {
+                            if let Some(session) = self.session.as_mut() {
+                                session.clear_selection();
+                            }
+                            self.draft_key = None;
+                            self.loupe_cache = None;
+                            self.canvas_badge_menu = None;
+                        } else if close_menu {
+                            self.canvas_badge_menu = None;
+                        }
                     }
                 }
             });

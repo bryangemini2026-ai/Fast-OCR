@@ -1106,6 +1106,20 @@ pub fn paint_marquee_box(painter: &egui::Painter, marquee: Rect, hit_count: usiz
     painter.galley(pill.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
 }
 
+/// Anchor a badge's dropdown menu directly below `badge_rect`, flipping above near the bottom edge.
+pub fn compute_badge_dropdown_pos(badge_rect: Rect, menu_size: Vec2, avail_rect: Rect) -> Pos2 {
+    let min_x = avail_rect.min.x + 6.0;
+    let max_x = (avail_rect.max.x - menu_size.x - 6.0).max(min_x);
+    let x = badge_rect.min.x.clamp(min_x, max_x);
+    let below_y = badge_rect.max.y + 4.0;
+    let y = if below_y + menu_size.y <= avail_rect.max.y - 6.0 {
+        below_y
+    } else {
+        (badge_rect.min.y - menu_size.y - 4.0).max(avail_rect.min.y + 6.0)
+    };
+    Pos2::new(x, y)
+}
+
 pub fn format_overlay_label(item: &AnnotationItem, show_text_with_gauge: bool) -> String {
     let gauge_part = match (item.gauge.as_deref(), item.status) {
         (Some(g), InspectionStatus::Auto) => g.to_owned(),
@@ -1115,14 +1129,14 @@ pub fn format_overlay_label(item: &AnnotationItem, show_text_with_gauge: bool) -
         (None, InspectionStatus::Auto | InspectionStatus::NeedsReview) => "검토".to_owned(),
     };
     if !show_text_with_gauge {
-        return format!("#{} {gauge_part}", item.id);
+        return format!("#{} {gauge_part} ▼", item.id);
     }
     let raw = item.raw_text.as_deref().unwrap_or("-");
     let trimmed: String = raw.chars().take(14).collect();
     if raw.chars().count() > 14 {
-        format!("#{} {trimmed}… → {gauge_part}", item.id)
+        format!("#{} {trimmed}… → {gauge_part} ▼", item.id)
     } else {
-        format!("#{} {trimmed} → {gauge_part}", item.id)
+        format!("#{} {trimmed} → {gauge_part} ▼", item.id)
     }
 }
 
@@ -1317,5 +1331,20 @@ mod tests {
         // Marquee covers box #1 and badge #2 (misses #3 completely).
         let marquee = Rect::from_min_max(Pos2::new(40.0, 45.0), Pos2::new(270.0, 190.0));
         assert_eq!(markings_in_marquee(marquee, &entries), vec![1, 2]);
+    }
+
+    #[test]
+    fn badge_dropdown_pos_places_below_and_flips_above_near_bottom_edge() {
+        let avail = Rect::from_min_max(Pos2::new(400.0, 0.0), Pos2::new(1200.0, 700.0));
+        let menu = Vec2::new(160.0, 200.0);
+
+        let high = Rect::from_min_size(Pos2::new(500.0, 100.0), Vec2::new(70.0, 22.0));
+        let pos_high = compute_badge_dropdown_pos(high, menu, avail);
+        assert_eq!(pos_high, Pos2::new(500.0, 126.0));
+
+        let low = Rect::from_min_size(Pos2::new(1150.0, 620.0), Vec2::new(70.0, 22.0));
+        let pos_low = compute_badge_dropdown_pos(low, menu, avail);
+        assert_eq!(pos_low.x, 1034.0);
+        assert_eq!(pos_low.y, 416.0);
     }
 }
