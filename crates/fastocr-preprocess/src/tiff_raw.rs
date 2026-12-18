@@ -41,6 +41,9 @@ const TAG_DECODE: u16 = 433;
 const TAG_YCBCR_COEFFICIENTS: u16 = 529;
 const TAG_YCBCR_SUBSAMPLING: u16 = 530;
 
+#[cfg(target_pointer_width = "64")]
+const MAX_CHUNK_DECOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
 const MAX_CHUNK_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -22,11 +22,29 @@ use tiff::{
 #[cfg(windows)]
 use std::sync::mpsc::Receiver;
 
-pub(crate) const MAX_DOCUMENT_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: u64 = 1024 * 1024 * 1024;
 const HEADER_PEEK_BYTES: usize = 1024;
+const MAX_OUTPUT_PIXELS: u64 = 300_000_000;
 
 pub(crate) fn max_output_pixels() -> u64 {
-    Limits::default().decoding_buffer_size as u64 / 3
+    MAX_OUTPUT_PIXELS
+}
+
+fn tiff_decoder_limits() -> Limits {
+    let mut limits = Limits::default();
+    #[cfg(target_pointer_width = "64")]
+    {
+        limits.decoding_buffer_size = 1536 * 1024 * 1024;
+        limits.intermediate_buffer_size = 1024 * 1024 * 1024;
+        limits.ifd_value_size = 64 * 1024 * 1024;
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        limits.decoding_buffer_size = 256 * 1024 * 1024;
+        limits.intermediate_buffer_size = 128 * 1024 * 1024;
+        limits.ifd_value_size = 16 * 1024 * 1024;
+    }
+    limits
 }
 
 /// One-based page number and display-oriented pixels. No spatial resampling is applied for TIFF/rasters.
@@ -300,7 +318,7 @@ fn is_tiff_header(head: &[u8]) -> bool {
 
 fn open_tiff_pages<R: Read + Seek>(reader: R) -> Result<PageIter<R>, PageError> {
     let shared = SharedReader(Arc::new(Mutex::new(reader)));
-    match Decoder::new(shared.clone()) {
+    match Decoder::new(shared.clone()).map(|d| d.with_limits(tiff_decoder_limits())) {
         Ok(decoder) => Ok(PageIter::Tiff {
             decoder: Box::new(decoder),
             shared,
@@ -505,8 +523,9 @@ fn decode_raster_with_image(bytes: &[u8]) -> Result<Page, DecodeError> {
         .map_err(TiffError::IoError)?;
     let format = guessed.format();
     let mut limits = ImageLimits::default();
-    limits.max_alloc =
-        Some(u64::try_from(Limits::default().decoding_buffer_size).unwrap_or(256 * 1024 * 1024));
+    limits.max_alloc = Some(
+        u64::try_from(tiff_decoder_limits().decoding_buffer_size).unwrap_or(256 * 1024 * 1024),
+    );
     let mut limited = guessed;
     limited.limits(limits);
 
@@ -576,7 +595,11 @@ fn is_fallback_eligible(err: &DecodeError) -> bool {
         err,
         DecodeError::Unsupported(_)
             | DecodeError::Layout
-            | DecodeError::Tiff(TiffError::UnsupportedError(_) | TiffError::FormatError(_))
+            | DecodeError::Tiff(
+                TiffError::UnsupportedError(_)
+                    | TiffError::FormatError(_)
+                    | TiffError::LimitsExceeded
+            )
     )
 }
 

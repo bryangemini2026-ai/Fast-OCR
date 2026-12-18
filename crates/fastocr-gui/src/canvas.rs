@@ -98,6 +98,34 @@ pub fn build_loupe_crop(
     }
 }
 
+/// Maximum OpenGL texture edge used when uploading huge CAD scans to the viewport.
+pub const MAX_DISPLAY_TEXTURE_SIDE: u32 = 8192;
+
+/// Build a viewport `ColorImage`, capping extreme sides to `max_side` without altering normal pages.
+pub fn make_display_texture_image(image: &RgbImage, max_side: u32) -> ColorImage {
+    let w = image.width().max(1);
+    let h = image.height().max(1);
+    let limit = max_side.max(1);
+    if w <= limit && h <= limit {
+        return ColorImage::from_rgb([w as usize, h as usize], image.as_raw());
+    }
+
+    let scale = (limit as f64 / f64::from(w)).min(limit as f64 / f64::from(h));
+    let target_w = ((f64::from(w) * scale).round() as u32).clamp(1, limit);
+    let target_h = ((f64::from(h) * scale).round() as u32).clamp(1, limit);
+    let mut rgb = Vec::with_capacity((target_w * target_h * 3) as usize);
+
+    for ty in 0..target_h {
+        let sy = ((u64::from(ty) * u64::from(h)) / u64::from(target_h)) as u32;
+        for tx in 0..target_w {
+            let sx = ((u64::from(tx) * u64::from(w)) / u64::from(target_w)) as u32;
+            let px = image.get_pixel(sx.min(w - 1), sy.min(h - 1)).0;
+            rgb.extend_from_slice(&px);
+        }
+    }
+    ColorImage::from_rgb([target_w as usize, target_h as usize], &rgb)
+}
+
 /// Downscale a page image into a compact RGB thumbnail texture payload.
 pub fn make_thumbnail(image: &RgbImage, max_width: u32) -> ColorImage {
     let w = image.width().max(1);
@@ -693,5 +721,16 @@ mod tests {
         assert_eq!(anim.revealed_count(15.0), 3);
         assert_eq!(anim.item_progress(1, 15.0), Some(1.0));
         assert!(anim.is_finished(15.0));
+    }
+
+    #[test]
+    fn display_texture_image_caps_oversized_sides_without_touching_normal_images() {
+        let normal = RgbImage::from_pixel(320, 200, Rgb([250, 250, 250]));
+        let exact = make_display_texture_image(&normal, 8192);
+        assert_eq!(exact.resolution(), [320, 200]);
+
+        let huge = RgbImage::from_pixel(1200, 600, Rgb([10, 20, 30]));
+        let capped = make_display_texture_image(&huge, 400);
+        assert_eq!(capped.resolution(), [400, 200]);
     }
 }

@@ -12,9 +12,9 @@ use std::{
 use eframe::{
     CreationContext,
     egui::{
-        self, Align, Align2, Area, Button, Color32, ColorImage, CornerRadius, FontData,
-        FontDefinitions, FontFamily, FontId, Frame, Grid, Id, Key, Layout, Margin, Modifiers,
-        Order, Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
+        self, Align, Align2, Area, Button, Color32, CornerRadius, FontData, FontDefinitions,
+        FontFamily, FontId, Frame, Grid, Id, Key, Layout, Margin, Modifiers, Order, Pos2,
+        ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
         TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
     },
 };
@@ -30,8 +30,9 @@ use rfd::FileDialog;
 use crate::{
     args::GuiArgs,
     canvas::{
-        LoupeCropMeta, PageRevealAnim, build_loupe_crop, make_thumbnail, paint_item_overlay,
-        paint_scanline_overlay, paint_spotlight_dim,
+        LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PageRevealAnim, build_loupe_crop,
+        make_display_texture_image, make_thumbnail, paint_item_overlay, paint_scanline_overlay,
+        paint_spotlight_dim,
     },
     session::{ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
     theme::{Palette, ThemeMode, apply_theme},
@@ -2536,11 +2537,8 @@ impl FastOcrApp {
                         .as_ref()
                         .is_none_or(|(idx, _)| *idx != page_idx)
                     {
-                        let size = [
-                            raw_page.raw_image.width() as usize,
-                            raw_page.raw_image.height() as usize,
-                        ];
-                        let color_img = ColorImage::from_rgb(size, raw_page.raw_image.as_raw());
+                        let color_img =
+                            make_display_texture_image(&raw_page.raw_image, MAX_DISPLAY_TEXTURE_SIDE);
                         let handle = ui.ctx().load_texture(
                             format!("fastocr-page-{}", raw_page.page),
                             color_img,

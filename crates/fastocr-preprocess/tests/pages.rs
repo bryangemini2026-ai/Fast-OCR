@@ -538,6 +538,7 @@ fn multipage_pdf_renders_at_high_dpi_on_white_paper() -> Result<()> {
 enum RawIfdVal {
     Short(Vec<u16>),
     Long(Vec<u32>),
+    Bytes(Vec<u8>),
 }
 
 fn build_raw_le_tiff(entries: &[(u16, RawIfdVal)], strip_bytes: &[u8]) -> Vec<u8> {
@@ -568,6 +569,10 @@ fn build_raw_le_tiff(entries: &[(u16, RawIfdVal)], strip_bytes: &[u8]) -> Vec<u8
                     encoded.extend_from_slice(&v.to_le_bytes());
                 }
                 (4u16, vs.len() as u32)
+            }
+            RawIfdVal::Bytes(vs) => {
+                encoded.extend_from_slice(vs);
+                (1u16, vs.len() as u32)
             }
         };
         let mut inline = [0u8; 4];
@@ -1186,5 +1191,34 @@ fn password_protected_pdf_requires_and_accepts_password() -> Result<()> {
         dark_px > 5_000,
         "expected rendered dark PDF ink, got {dark_px}"
     );
+    Ok(())
+}
+
+#[test]
+fn tiff_with_ifd_tag_exceeding_default_1mib_limit_decodes_cleanly() -> Result<()> {
+    // Embed a 1.5 MiB ICC profile tag (tag 34675), which fails tiff's default 1 MiB ifd_value_size
+    // inside Decoder::new before .with_limits() could ever run unless fallback handles LimitsExceeded.
+    let big_icc = vec![0x42u8; 1536 * 1024];
+    let pixels = [255u8, 0, 255, 128];
+    let tiff = build_raw_le_tiff(
+        &[
+            (256, RawIfdVal::Long(vec![2])),
+            (257, RawIfdVal::Long(vec![2])),
+            (258, RawIfdVal::Short(vec![8])),
+            (259, RawIfdVal::Short(vec![1])),
+            (262, RawIfdVal::Short(vec![1])),
+            (277, RawIfdVal::Short(vec![1])),
+            (278, RawIfdVal::Long(vec![2])),
+            (284, RawIfdVal::Short(vec![1])),
+            (34675, RawIfdVal::Bytes(big_icc)),
+        ],
+        &pixels,
+    );
+    let decoded = pages(Cursor::new(tiff))?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].image.dimensions(), (2, 2));
+    assert_eq!(decoded[0].image.get_pixel(0, 0).0, [255, 255, 255]);
+    assert_eq!(decoded[0].image.get_pixel(1, 0).0, [0, 0, 0]);
+    assert_eq!(decoded[0].image.get_pixel(1, 1).0, [128, 128, 128]);
     Ok(())
 }
