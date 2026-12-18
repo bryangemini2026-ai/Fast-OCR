@@ -1,0 +1,398 @@
+//! Conservative YAML gauge selection rules for parsed drawing dimensions.
+use std::{collections::HashSet, fs::File, io::Read, path::Path};
+
+use fastocr_parse::{Kind, ParsedDimension, ReviewReason, Status, Tolerance};
+use serde::{Deserialize, Serialize};
+use serde_saphyr::{DuplicateKeyPolicy, Options};
+use thiserror::Error;
+
+const MAX_YAML_BYTES: u64 = 1024 * 1024;
+const TOLERANCE_EPSILON: f64 = 1e-9;
+
+#[derive(Debug, Error)]
+pub enum RuleError {
+    #[error("failed to read rules file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("rules file exceeds {0} byte limit")]
+    TooLarge(u64),
+    #[error("invalid YAML rules: {0}")]
+    Parse(String),
+    #[error("unsupported rules schema version {0}; expected 1")]
+    UnsupportedVersion(u32),
+    #[error("duplicate kind rule for {0:?}")]
+    DuplicateKind(Kind),
+    #[error("kind_rules cannot match {0:?}")]
+    UnsupportedRuleKind(Kind),
+    #[error("gauge name must not be empty")]
+    EmptyGauge,
+    #[error("tolerance_rules must contain at least one rule")]
+    EmptyToleranceRules,
+    #[error("invalid positive finite threshold for {0}")]
+    InvalidThreshold(&'static str),
+    #[error("tolerance_rules must be strictly ascending and end with max_plus_minus: null")]
+    InvalidToleranceOrder,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRuleConfig {
+    version: u32,
+    #[serde(default)]
+    kind_rules: Vec<RawKindRule>,
+    general_tolerance: RawGeneralToleranceConfig,
+    tolerance_rules: Vec<RawToleranceRule>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKindRule {
+    kind: Kind,
+    gauge: String,
+    #[serde(default)]
+    requires_review: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGeneralToleranceConfig {
+    default_plus_minus: f64,
+    large_nominal_mm: f64,
+    large_nominal_gauge: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawToleranceRule {
+    max_plus_minus: Option<f64>,
+    gauge: String,
+    #[serde(default)]
+    requires_review: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct KindRule {
+    kind: Kind,
+    gauge: String,
+    requires_review: bool,
+}
+
+#[derive(Debug, Clone)]
+struct GeneralToleranceConfig {
+    default_plus_minus: f64,
+    large_nominal_mm: f64,
+    large_nominal_gauge: String,
+}
+
+#[derive(Debug, Clone)]
+struct ToleranceRule {
+    max_plus_minus: Option<f64>,
+    gauge: String,
+    requires_review: bool,
+}
+
+/// Page-level context supplied when evaluating individual parsed dimensions.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RuleContext {
+    pub general_tolerance: Option<Tolerance>,
+    pub conflicting_general_tolerance: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum MatchedBy {
+    KindRule,
+    LargeGeneralTolerance,
+    ToleranceRule,
+    PageGeneralToleranceRule,
+    DefaultGeneralToleranceRule,
+    Unmatched,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ReviewStatus {
+    Auto,
+    NeedsReview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Error)]
+pub enum DecisionReason {
+    #[error(transparent)]
+    Parse(#[from] ReviewReason),
+    #[error("matched rule requires manual review")]
+    RuleRequiresReview,
+    #[error("no gauge rule applies to this dimension")]
+    UnmatchedDimension,
+    #[error("conflicting general tolerance notes on page")]
+    ConflictingGeneralTolerance,
+}
+
+/// Advisory gauge recommendation. Final inspection sign-off always stays with the inspector.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Decision {
+    pub gauge: Option<String>,
+    pub matched_by: MatchedBy,
+    pub applied_tolerance_plus_minus: Option<f64>,
+    pub status: ReviewStatus,
+    pub review_reasons: Vec<DecisionReason>,
+}
+
+/// Validated YAML gauge rule engine.
+#[derive(Debug, Clone)]
+pub struct RuleEngine {
+    kind_rules: Vec<KindRule>,
+    general_tolerance: GeneralToleranceConfig,
+    tolerance_rules: Vec<ToleranceRule>,
+}
+
+impl RuleEngine {
+    /// Parse and validate YAML gauge rules from a string.
+    pub fn from_yaml_str(yaml: &str) -> Result<Self, RuleError> {
+        let mut options = Options::default();
+        options.duplicate_keys = DuplicateKeyPolicy::Error;
+        let raw: RawRuleConfig = serde_saphyr::from_str_with_options(yaml, options)
+            .map_err(|err| RuleError::Parse(err.to_string()))?;
+        validate_config(raw)
+    }
+
+    /// Read, bound-check (1 MiB max), parse, and validate YAML gauge rules from disk.
+    pub fn from_yaml_file(path: impl AsRef<Path>) -> Result<Self, RuleError> {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_YAML_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_YAML_BYTES {
+            return Err(RuleError::TooLarge(MAX_YAML_BYTES));
+        }
+        let text = String::from_utf8(bytes).map_err(|err| RuleError::Parse(err.to_string()))?;
+        Self::from_yaml_str(&text)
+    }
+
+    /// Evaluate a single parsed dimension using explicit context.
+    pub fn evaluate(&self, dim: &ParsedDimension<'_>, ctx: &RuleContext) -> Decision {
+        let mut review_reasons: Vec<DecisionReason> = dim
+            .review_reasons
+            .iter()
+            .copied()
+            .map(DecisionReason::Parse)
+            .collect();
+
+        if matches!(dim.kind, Kind::Unknown | Kind::GeneralTolerance) {
+            if dim.kind == Kind::Unknown && review_reasons.is_empty() {
+                review_reasons.push(DecisionReason::UnmatchedDimension);
+            }
+            return Decision {
+                gauge: None,
+                matched_by: MatchedBy::Unmatched,
+                applied_tolerance_plus_minus: None,
+                status: ReviewStatus::NeedsReview,
+                review_reasons,
+            };
+        }
+
+        let (gauge, matched_by, applied_tolerance_plus_minus) =
+            if let Some(kind_rule) = self.kind_rules.iter().find(|r| r.kind == dim.kind) {
+                if kind_rule.requires_review {
+                    push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
+                }
+                (Some(kind_rule.gauge.clone()), MatchedBy::KindRule, None)
+            } else if let Some(tol) = dim.tolerance {
+                let half_width = (tol.upper - tol.lower) * 0.5;
+                let rule = self.match_tolerance_rule(half_width);
+                if rule.requires_review {
+                    push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
+                }
+                (
+                    Some(rule.gauge.clone()),
+                    MatchedBy::ToleranceRule,
+                    Some(half_width),
+                )
+            } else {
+                if ctx.conflicting_general_tolerance {
+                    push_unique(
+                        &mut review_reasons,
+                        DecisionReason::ConflictingGeneralTolerance,
+                    );
+                }
+                if dim.nominal.is_some_and(|n| {
+                    n + TOLERANCE_EPSILON >= self.general_tolerance.large_nominal_mm
+                }) {
+                    (
+                        Some(self.general_tolerance.large_nominal_gauge.clone()),
+                        MatchedBy::LargeGeneralTolerance,
+                        None,
+                    )
+                } else {
+                    let (half_width, matched_by) = if let Some(tol) = ctx.general_tolerance {
+                        (
+                            (tol.upper - tol.lower) * 0.5,
+                            MatchedBy::PageGeneralToleranceRule,
+                        )
+                    } else {
+                        (
+                            self.general_tolerance.default_plus_minus,
+                            MatchedBy::DefaultGeneralToleranceRule,
+                        )
+                    };
+                    let rule = self.match_tolerance_rule(half_width);
+                    if rule.requires_review {
+                        push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
+                    }
+                    (Some(rule.gauge.clone()), matched_by, Some(half_width))
+                }
+            };
+
+        let status = if dim.status == Status::NeedsReview || !review_reasons.is_empty() {
+            ReviewStatus::NeedsReview
+        } else {
+            ReviewStatus::Auto
+        };
+
+        Decision {
+            gauge,
+            matched_by,
+            applied_tolerance_plus_minus,
+            status,
+            review_reasons,
+        }
+    }
+
+    /// Derive page general-tolerance context once and evaluate every region on the page.
+    pub fn evaluate_page(&self, dims: &[ParsedDimension<'_>]) -> Vec<Decision> {
+        let mut page_tols = dims
+            .iter()
+            .filter(|d| d.kind == Kind::GeneralTolerance)
+            .filter_map(|d| d.tolerance);
+        let ctx = match page_tols.next() {
+            None => RuleContext::default(),
+            Some(first) => {
+                let conflict = page_tols.any(|other| {
+                    (other.lower - first.lower).abs() > TOLERANCE_EPSILON
+                        || (other.upper - first.upper).abs() > TOLERANCE_EPSILON
+                });
+                if conflict {
+                    RuleContext {
+                        general_tolerance: None,
+                        conflicting_general_tolerance: true,
+                    }
+                } else {
+                    RuleContext {
+                        general_tolerance: Some(first),
+                        conflicting_general_tolerance: false,
+                    }
+                }
+            }
+        };
+        dims.iter().map(|d| self.evaluate(d, &ctx)).collect()
+    }
+
+    fn match_tolerance_rule(&self, half_width: f64) -> &ToleranceRule {
+        self.tolerance_rules
+            .iter()
+            .find(|r| {
+                r.max_plus_minus
+                    .is_none_or(|limit| half_width <= limit + TOLERANCE_EPSILON)
+            })
+            // Validated schemas always end with an unbounded `max_plus_minus: null` bucket.
+            .unwrap_or(&self.tolerance_rules[self.tolerance_rules.len() - 1])
+    }
+}
+
+fn push_unique(reasons: &mut Vec<DecisionReason>, reason: DecisionReason) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
+}
+
+fn clean_gauge(raw: String) -> Result<String, RuleError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RuleError::EmptyGauge);
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn positive_finite(value: f64, field: &'static str) -> Result<f64, RuleError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(RuleError::InvalidThreshold(field));
+    }
+    Ok(value)
+}
+
+fn validate_config(raw: RawRuleConfig) -> Result<RuleEngine, RuleError> {
+    if raw.version != 1 {
+        return Err(RuleError::UnsupportedVersion(raw.version));
+    }
+
+    let mut seen_kinds = HashSet::new();
+    let mut kind_rules = Vec::with_capacity(raw.kind_rules.len());
+    for kr in raw.kind_rules {
+        let _ = kr.note;
+        if matches!(kr.kind, Kind::Unknown | Kind::GeneralTolerance) {
+            return Err(RuleError::UnsupportedRuleKind(kr.kind));
+        }
+        if !seen_kinds.insert(kr.kind) {
+            return Err(RuleError::DuplicateKind(kr.kind));
+        }
+        kind_rules.push(KindRule {
+            kind: kr.kind,
+            gauge: clean_gauge(kr.gauge)?,
+            requires_review: kr.requires_review,
+        });
+    }
+
+    let general_tolerance = GeneralToleranceConfig {
+        default_plus_minus: positive_finite(
+            raw.general_tolerance.default_plus_minus,
+            "general_tolerance.default_plus_minus",
+        )?,
+        large_nominal_mm: positive_finite(
+            raw.general_tolerance.large_nominal_mm,
+            "general_tolerance.large_nominal_mm",
+        )?,
+        large_nominal_gauge: clean_gauge(raw.general_tolerance.large_nominal_gauge)?,
+    };
+
+    if raw.tolerance_rules.is_empty() {
+        return Err(RuleError::EmptyToleranceRules);
+    }
+    let last_idx = raw.tolerance_rules.len() - 1;
+    let mut prev_limit: Option<f64> = None;
+    let mut tolerance_rules = Vec::with_capacity(raw.tolerance_rules.len());
+    for (idx, tr) in raw.tolerance_rules.into_iter().enumerate() {
+        let _ = tr.note;
+        let gauge = clean_gauge(tr.gauge)?;
+        match (idx == last_idx, tr.max_plus_minus) {
+            (false, Some(limit)) => {
+                let limit = positive_finite(limit, "tolerance_rules.max_plus_minus")?;
+                if let Some(prev) = prev_limit
+                    && limit <= prev
+                {
+                    return Err(RuleError::InvalidToleranceOrder);
+                }
+                prev_limit = Some(limit);
+                tolerance_rules.push(ToleranceRule {
+                    max_plus_minus: Some(limit),
+                    gauge,
+                    requires_review: tr.requires_review,
+                });
+            }
+            (true, None) => {
+                tolerance_rules.push(ToleranceRule {
+                    max_plus_minus: None,
+                    gauge,
+                    requires_review: tr.requires_review,
+                });
+            }
+            _ => return Err(RuleError::InvalidToleranceOrder),
+        }
+    }
+
+    Ok(RuleEngine {
+        kind_rules,
+        general_tolerance,
+        tolerance_rules,
+    })
+}

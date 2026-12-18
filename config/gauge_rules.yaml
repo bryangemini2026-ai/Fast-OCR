@@ -1,0 +1,40 @@
+# 사내 계측기 선정 기준서 초안 (SPEC.md 기준, YAML 수정만으로 반영)
+version: 1
+
+# 우선순위 1: 치수 유형 규칙 (공차폭 규칙보다 우선)
+kind_rules:
+  - kind: Radius
+    gauge: R.G
+    note: 반지름(R) 치수
+  - kind: Chamfer
+    gauge: C.G
+    note: 모따기(C) 치수
+  - kind: Angle
+    gauge: 3차원
+    note: 각도 치수
+  - kind: GdtFrame
+    gauge: 3차원
+    requires_review: true
+    note: 기하공차 프레임 (단일 영역 문맥 부족)
+  - kind: Thread
+    gauge: V.C
+    requires_review: true
+    note: 나사 치수 초안 (나사 게이지 별도 확인 필요)
+
+# 일반공차 및 대형 치수 기준 (개별 공차 미기재 Length/Diameter 적용)
+general_tolerance:
+  default_plus_minus: 0.2
+  large_nominal_mm: 300.0
+  large_nominal_gauge: 줄자
+
+# 우선순위 2/3: 공차 반폭((upper - lower) / 2) 기준 오름차순 구간
+tolerance_rules:
+  - max_plus_minus: 0.03
+    gauge: M.M
+    note: 정밀 공차 (±0.03 이하)
+  - max_plus_minus: 0.5
+    gauge: V.C
+    note: 일반 공차 (~±0.5)
+  - max_plus_minus: null
+    gauge: 줄자
+    note: 대형/완화 공차 (±0.5 초과)

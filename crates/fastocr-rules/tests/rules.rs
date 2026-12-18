@@ -1,0 +1,317 @@
+use std::path::Path;
+
+use fastocr_parse::{ParsedDimension, parse_dimension};
+use fastocr_rules::{DecisionReason, MatchedBy, ReviewStatus, RuleContext, RuleEngine, RuleError};
+
+fn draft_engine() -> RuleEngine {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| root.join("config/gauge_rules.yaml"))
+        .unwrap();
+    RuleEngine::from_yaml_file(path).unwrap()
+}
+
+fn parse_ok(text: &str) -> ParsedDimension<'_> {
+    parse_dimension(Some(text), Some(0.95), Some(0.98))
+}
+
+#[test]
+fn loads_repo_draft_yaml() {
+    let engine = draft_engine();
+    let d = engine.evaluate(&parse_ok("60.0"), &RuleContext::default());
+    assert_eq!(d.gauge.as_deref(), Some("V.C"));
+    assert_eq!(d.status, ReviewStatus::Auto);
+}
+
+#[test]
+fn kind_rules_match_radius_chamfer_angle_gdt_and_thread() {
+    let engine = draft_engine();
+    let ctx = RuleContext::default();
+
+    for (raw, expected_gauge, expected_status) in [
+        ("R12", "R.G", ReviewStatus::Auto),
+        ("C5", "C.G", ReviewStatus::Auto),
+        ("2 × 45°", "C.G", ReviewStatus::Auto),
+        ("45°", "3차원", ReviewStatus::Auto),
+        ("|⌖|⌀0.05|A|B|", "3차원", ReviewStatus::NeedsReview),
+        ("M10×1.5", "V.C", ReviewStatus::NeedsReview),
+    ] {
+        let d = engine.evaluate(&parse_ok(raw), &ctx);
+        assert_eq!(d.gauge.as_deref(), Some(expected_gauge), "for {raw}");
+        assert_eq!(d.matched_by, MatchedBy::KindRule, "for {raw}");
+        assert_eq!(d.status, expected_status, "for {raw}");
+        assert_eq!(d.applied_tolerance_plus_minus, None, "for {raw}");
+    }
+}
+
+#[test]
+fn kind_rules_take_priority_over_tight_tolerances() {
+    let engine = draft_engine();
+    let ctx = RuleContext::default();
+
+    for (raw, expected_gauge) in [
+        ("R4 ± 0.01", "R.G"),
+        ("C2 ± 0.01", "C.G"),
+        ("45° ± 0.01°", "3차원"),
+    ] {
+        let d = engine.evaluate(&parse_ok(raw), &ctx);
+        assert_eq!(d.gauge.as_deref(), Some(expected_gauge), "for {raw}");
+        assert_eq!(d.matched_by, MatchedBy::KindRule, "for {raw}");
+        assert_eq!(d.status, ReviewStatus::Auto, "for {raw}");
+    }
+}
+
+#[test]
+fn tolerance_width_buckets_and_ieee754_boundaries() {
+    let engine = draft_engine();
+    let ctx = RuleContext::default();
+
+    let cases = [
+        ("50±0.03", "M.M", 0.03),
+        // 0.05 - (-0.01) = 0.06, half = 0.03 (IEEE-754 boundary)
+        ("50 +0.05/-0.01", "M.M", 0.03),
+        ("Ø25 +0.02/-0.01", "M.M", 0.015),
+        ("30 +0.05/0", "M.M", 0.025),
+        ("10 -0.02/-0.05", "M.M", 0.015),
+        ("50±0.031", "V.C", 0.031),
+        ("120.00±0.05", "V.C", 0.05),
+        ("50±0.5", "V.C", 0.5),
+        ("50±0.51", "줄자", 0.51),
+        ("50 +0.8/-0.4", "줄자", 0.6),
+    ];
+
+    for (raw, expected_gauge, expected_hw) in cases {
+        let d = engine.evaluate(&parse_ok(raw), &ctx);
+        assert_eq!(d.gauge.as_deref(), Some(expected_gauge), "for {raw}");
+        assert_eq!(d.matched_by, MatchedBy::ToleranceRule, "for {raw}");
+        assert_eq!(d.status, ReviewStatus::Auto, "for {raw}");
+        let hw = d.applied_tolerance_plus_minus.unwrap();
+        assert!((hw - expected_hw).abs() < 1e-9, "for {raw}: got {hw}");
+    }
+}
+
+#[test]
+fn general_tolerance_and_large_nominal_rules() {
+    let engine = draft_engine();
+    let ctx = RuleContext::default();
+
+    for (raw, expected_gauge, expected_match) in [
+        ("60.0", "V.C", MatchedBy::DefaultGeneralToleranceRule),
+        ("299.9", "V.C", MatchedBy::DefaultGeneralToleranceRule),
+        ("300.0", "줄자", MatchedBy::LargeGeneralTolerance),
+        ("Ø400", "줄자", MatchedBy::LargeGeneralTolerance),
+    ] {
+        let d = engine.evaluate(&parse_ok(raw), &ctx);
+        assert_eq!(d.gauge.as_deref(), Some(expected_gauge), "for {raw}");
+        assert_eq!(d.matched_by, expected_match, "for {raw}");
+        assert_eq!(d.status, ReviewStatus::Auto, "for {raw}");
+    }
+}
+
+#[test]
+fn large_nominal_beats_page_general_tolerance_and_tight_explicit_tolerance_beats_large_nominal() {
+    let engine = draft_engine();
+    let dims = vec![
+        parse_ok("일반공차 ±0.02"),
+        parse_ok("60.0"),
+        parse_ok("350.0"),
+        parse_ok("350.0±0.02"),
+    ];
+    let decisions = engine.evaluate_page(&dims);
+    assert_eq!(decisions[0].gauge, None);
+    assert_eq!(decisions[0].status, ReviewStatus::NeedsReview);
+
+    // Page general tolerance ±0.02 applies to normal dimensions -> M.M
+    assert_eq!(decisions[1].gauge.as_deref(), Some("M.M"));
+    assert_eq!(decisions[1].matched_by, MatchedBy::PageGeneralToleranceRule);
+    assert_eq!(decisions[1].status, ReviewStatus::Auto);
+
+    // Large nominal >= 300.0 without explicit tolerance -> LargeGeneralTolerance (줄자)
+    assert_eq!(decisions[2].gauge.as_deref(), Some("줄자"));
+    assert_eq!(decisions[2].matched_by, MatchedBy::LargeGeneralTolerance);
+    assert_eq!(decisions[2].status, ReviewStatus::Auto);
+
+    // Explicit tight tolerance on 350.0 overrides general tolerance -> M.M
+    assert_eq!(decisions[3].gauge.as_deref(), Some("M.M"));
+    assert_eq!(decisions[3].matched_by, MatchedBy::ToleranceRule);
+    assert_eq!(decisions[3].status, ReviewStatus::Auto);
+}
+
+#[test]
+fn conflicting_general_tolerances_on_same_page_require_review() {
+    let engine = draft_engine();
+    let dims = vec![
+        parse_ok("일반공차 ±0.1"),
+        parse_ok("일반공차 ±0.3"),
+        parse_ok("50.0"),
+        parse_ok("50.0±0.02"),
+    ];
+    let decisions = engine.evaluate_page(&dims);
+
+    // Dimension without explicit tolerance falls back to default, but flags conflict.
+    assert_eq!(decisions[2].gauge.as_deref(), Some("V.C"));
+    assert_eq!(
+        decisions[2].matched_by,
+        MatchedBy::DefaultGeneralToleranceRule
+    );
+    assert_eq!(decisions[2].status, ReviewStatus::NeedsReview);
+    assert!(
+        decisions[2]
+            .review_reasons
+            .contains(&DecisionReason::ConflictingGeneralTolerance)
+    );
+
+    // Dimension with its own explicit tolerance is unaffected by general tolerance conflict.
+    assert_eq!(decisions[3].gauge.as_deref(), Some("M.M"));
+    assert_eq!(decisions[3].status, ReviewStatus::Auto);
+}
+
+#[test]
+fn identical_general_tolerances_on_page_do_not_conflict() {
+    let engine = draft_engine();
+    let dims = vec![
+        parse_ok("일반공차 ±0.02"),
+        parse_ok("±0.02"),
+        parse_ok("40.0"),
+    ];
+    let decisions = engine.evaluate_page(&dims);
+    assert_eq!(decisions[2].gauge.as_deref(), Some("M.M"));
+    assert_eq!(decisions[2].status, ReviewStatus::Auto);
+}
+
+#[test]
+fn needs_review_from_parser_is_never_downgraded_to_auto() {
+    let engine = draft_engine();
+    let ctx = RuleContext::default();
+
+    let low_conf = parse_dimension(Some("50±0.02"), Some(0.95), Some(0.50));
+    let d_low = engine.evaluate(&low_conf, &ctx);
+    assert_eq!(d_low.gauge.as_deref(), Some("M.M"));
+    assert_eq!(d_low.status, ReviewStatus::NeedsReview);
+
+    let unknown = parse_ok("020");
+    let d_unk = engine.evaluate(&unknown, &ctx);
+    assert_eq!(d_unk.gauge, None);
+    assert_eq!(d_unk.matched_by, MatchedBy::Unmatched);
+    assert_eq!(d_unk.status, ReviewStatus::NeedsReview);
+}
+
+#[test]
+fn custom_yaml_changes_gauges_and_thresholds_without_code_changes() {
+    let yaml = r#"
+version: 1
+kind_rules:
+  - kind: Diameter
+    gauge: AirGauge
+    requires_review: false
+general_tolerance:
+  default_plus_minus: 0.05
+  large_nominal_mm: 500.0
+  large_nominal_gauge: LaserTracker
+tolerance_rules:
+  - max_plus_minus: 0.1
+    gauge: Micrometer
+  - max_plus_minus: null
+    gauge: Caliper
+"#;
+    let engine = RuleEngine::from_yaml_str(yaml).unwrap();
+    let ctx = RuleContext::default();
+
+    let diam = engine.evaluate(&parse_ok("Ø20"), &ctx);
+    assert_eq!(diam.gauge.as_deref(), Some("AirGauge"));
+
+    let len = engine.evaluate(&parse_ok("100.0"), &ctx);
+    assert_eq!(len.gauge.as_deref(), Some("Micrometer"));
+
+    let big = engine.evaluate(&parse_ok("500.0"), &ctx);
+    assert_eq!(big.gauge.as_deref(), Some("LaserTracker"));
+}
+
+#[test]
+fn rejects_invalid_yaml_schemas() {
+    let base_gen = "general_tolerance:\n  default_plus_minus: 0.2\n  large_nominal_mm: 300.0\n  large_nominal_gauge: 줄자\n";
+    let base_tol = "tolerance_rules:\n  - max_plus_minus: 0.03\n    gauge: M.M\n  - max_plus_minus: null\n    gauge: 줄자\n";
+
+    // Syntax error
+    assert!(matches!(
+        RuleEngine::from_yaml_str("version: [unclosed"),
+        Err(RuleError::Parse(_))
+    ));
+    // Unknown field
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!("version: 1\nextra: 123\n{base_gen}{base_tol}")),
+        Err(RuleError::Parse(_))
+    ));
+    // Duplicate YAML key
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!("version: 1\nversion: 1\n{base_gen}{base_tol}")),
+        Err(RuleError::Parse(_))
+    ));
+    // Unsupported version
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!("version: 2\n{base_gen}{base_tol}")),
+        Err(RuleError::UnsupportedVersion(2))
+    ));
+    // Duplicate kind rule
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!(
+            "version: 1\nkind_rules:\n  - kind: Radius\n    gauge: R.G\n  - kind: Radius\n    gauge: V.C\n{base_gen}{base_tol}"
+        )),
+        Err(RuleError::DuplicateKind(_))
+    ));
+    // Unsupported kind in kind_rules (Unknown / GeneralTolerance)
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!(
+            "version: 1\nkind_rules:\n  - kind: Unknown\n    gauge: V.C\n{base_gen}{base_tol}"
+        )),
+        Err(RuleError::UnsupportedRuleKind(_))
+    ));
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!(
+            "version: 1\nkind_rules:\n  - kind: GeneralTolerance\n    gauge: V.C\n{base_gen}{base_tol}"
+        )),
+        Err(RuleError::UnsupportedRuleKind(_))
+    ));
+    // Empty gauge
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!(
+            "version: 1\ngeneral_tolerance:\n  default_plus_minus: 0.2\n  large_nominal_mm: 300.0\n  large_nominal_gauge: \"  \"\n{base_tol}"
+        )),
+        Err(RuleError::EmptyGauge)
+    ));
+    // Empty tolerance_rules
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!("version: 1\n{base_gen}tolerance_rules: []\n")),
+        Err(RuleError::EmptyToleranceRules)
+    ));
+    // Non-positive threshold
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!(
+            "version: 1\ngeneral_tolerance:\n  default_plus_minus: 0.0\n  large_nominal_mm: 300.0\n  large_nominal_gauge: 줄자\n{base_tol}"
+        )),
+        Err(RuleError::InvalidThreshold(_))
+    ));
+    // Non-ascending tolerance order
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!(
+            "version: 1\n{base_gen}tolerance_rules:\n  - max_plus_minus: 0.5\n    gauge: V.C\n  - max_plus_minus: 0.03\n    gauge: M.M\n  - max_plus_minus: null\n    gauge: 줄자\n"
+        )),
+        Err(RuleError::InvalidToleranceOrder)
+    ));
+    // Missing trailing null tolerance bucket
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!(
+            "version: 1\n{base_gen}tolerance_rules:\n  - max_plus_minus: 0.03\n    gauge: M.M\n  - max_plus_minus: 0.5\n    gauge: V.C\n"
+        )),
+        Err(RuleError::InvalidToleranceOrder)
+    ));
+    // Middle null tolerance bucket
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!(
+            "version: 1\n{base_gen}tolerance_rules:\n  - max_plus_minus: null\n    gauge: V.C\n  - max_plus_minus: null\n    gauge: 줄자\n"
+        )),
+        Err(RuleError::InvalidToleranceOrder)
+    ));
+}
