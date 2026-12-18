@@ -2,6 +2,11 @@
 
 모든 주요 변경 사항은 마일스톤 단위로 기록한다. 자동 계측기 추천은 참고용이며 최종 확정은 검사 담당자 승인을 필요로 한다.
 
+## [0.2.8] - 2026-12-19
+
+### 수정 (Fixed)
+- **GitHub Release CI 액션 해시 수정**: `.github/workflows/release.yml`의 `actions/upload-artifact` v4.6.2 커밋 SHA 오타(`ea165f8d...c747d441` → `ea165f8d...607fa02`)를 수정해 태그 푸시 시 릴리스 빌드가 정상 실행되도록 조치.
+
 ## [0.2.7] - 2026-12-19
 
 ### 추가 및 개선 (Added & Changed)
