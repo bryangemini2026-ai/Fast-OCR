@@ -368,6 +368,33 @@ const PIPE_THREAD_PREFIXES: [&str; 8] = ["NPT", "PT", "PF", "PS", "RC", "RP", "T
 
 /// Return `true` only when a parsed OCR region represents or plausibly depicts a drawing dimension,
 /// tolerance, thread, or GD&T callout—filtering out title-block labels, notes, materials, and noise.
+/// True for drawing-frame zone labels (1-2 digit numbers or 1-2 letters such as `3`, `12`, `B`)
+/// whose center lies within 6% of a page edge, where border position marks are printed.
+pub fn is_border_position_label(
+    raw_text: Option<&str>,
+    center_x: f64,
+    center_y: f64,
+    page_w: f64,
+    page_h: f64,
+) -> bool {
+    const BORDER_FRACTION: f64 = 0.06;
+    let raw = raw_text.map(str::trim).unwrap_or_default();
+    let n = raw.chars().count();
+    if n == 0
+        || n > 2
+        || !(raw.chars().all(|c| c.is_ascii_digit())
+            || raw.chars().all(|c| c.is_ascii_alphabetic()))
+        || page_w <= 0.0
+        || page_h <= 0.0
+    {
+        return false;
+    }
+    center_x < page_w * BORDER_FRACTION
+        || center_x > page_w * (1.0 - BORDER_FRACTION)
+        || center_y < page_h * BORDER_FRACTION
+        || center_y > page_h * (1.0 - BORDER_FRACTION)
+}
+
 pub fn is_dimension_related(parsed: &ParsedDimension<'_>) -> bool {
     let raw = parsed.raw_text.map(str::trim).unwrap_or_default();
     if raw.is_empty() {
@@ -793,4 +820,20 @@ fn is_prefixed_dimension(s: &str) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod border_label_tests {
+    use super::is_border_position_label as b;
+
+    #[test]
+    fn border_zone_marks_are_skipped_but_inner_numbers_are_kept() {
+        assert!(b(Some("3"), 500.0, 20.0, 10000.0, 7000.0));
+        assert!(b(Some("B"), 30.0, 3000.0, 10000.0, 7000.0));
+        assert!(b(Some("12"), 9900.0, 3000.0, 10000.0, 7000.0));
+        assert!(!b(Some("3"), 5000.0, 3500.0, 10000.0, 7000.0));
+        assert!(!b(Some("25.4"), 500.0, 20.0, 10000.0, 7000.0));
+        assert!(!b(Some("123"), 500.0, 20.0, 10000.0, 7000.0));
+        assert!(!b(None, 500.0, 20.0, 10000.0, 7000.0));
+    }
 }

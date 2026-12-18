@@ -229,7 +229,7 @@ impl FastOcrApp {
             pending_export_and_close: false,
             general_tolerance_draft: String::new(),
             general_tolerance_override: None,
-            default_general_tol: 0.2,
+            default_general_tol: 0.5,
             wheel_point_accum_y: 0.0,
         };
         app.refresh_settings_cache();
@@ -911,7 +911,7 @@ impl FastOcrApp {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    for preset in [0.05, 0.1, 0.2, 0.3, 0.5, 1.0] {
+                    for preset in [0.3, 0.5, 2.0] {
                         if ui.small_button(format!("±{preset}")).clicked() {
                             self.general_tolerance_draft = preset.to_string();
                             apply = true;
@@ -2974,7 +2974,7 @@ impl FastOcrApp {
                 };
                 if wheel_steps != 0 {
                     let old_zoom = self.zoom;
-                    self.zoom = step_zoom_10pct(self.zoom, wheel_steps);
+                    self.zoom = step_zoom_pct(self.zoom, wheel_steps, 1.0);
                     if let Some(pointer) = response.hover_pos() {
                         let center = avail_rect.center() + self.pan;
                         let rel = (pointer - center) / old_zoom;
@@ -3657,12 +3657,17 @@ fn parse_general_tolerance_input(text: &str) -> Option<f64> {
 
 /// Move zoom by whole 10% steps (10%..800%); off-grid zooms snap to the next grid line.
 fn step_zoom_10pct(zoom: f32, steps: i32) -> f32 {
+    step_zoom_pct(zoom, steps, 10.0)
+}
+
+/// Move zoom by whole `grid`-percent steps (10%..800%); off-grid zooms snap to the next grid line.
+fn step_zoom_pct(zoom: f32, steps: i32, grid: f64) -> f32 {
     let mut pct = f64::from(zoom) * 100.0;
     for _ in 0..steps.unsigned_abs() {
         pct = if steps > 0 {
-            ((pct + 1e-3) / 10.0).floor() * 10.0 + 10.0
+            ((pct + 1e-3) / grid).floor() * grid + grid
         } else {
-            ((pct - 1e-3) / 10.0).ceil() * 10.0 - 10.0
+            ((pct - 1e-3) / grid).ceil() * grid - grid
         };
         pct = pct.clamp(10.0, 800.0);
     }
@@ -3709,6 +3714,12 @@ mod tests {
         assert_eq!(step_zoom_10pct(0.1, -1), 0.1);
         assert_eq!(step_zoom_10pct(8.0, 1), 8.0);
         assert_eq!(step_zoom_10pct(1.0, 3), 1.3);
+    }
+
+    #[test]
+    fn wheel_zoom_grid_is_one_percent() {
+        assert_eq!(step_zoom_pct(1.0, 1, 1.0), 1.01);
+        assert_eq!(step_zoom_pct(1.0, -2, 1.0), 0.98);
     }
 
     #[test]

@@ -8,7 +8,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::OcrEngine;
-use fastocr_parse::{ParsedDimension, is_dimension_related, parse_dimension};
+use fastocr_parse::{
+    ParsedDimension, is_border_position_label, is_dimension_related, parse_dimension,
+};
 use fastocr_preprocess::pages_with_password;
 use fastocr_render::{
     ADVISORY_NOTICE, AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus,
@@ -484,7 +486,18 @@ fn process_single_document(
         for ((region, parsed), decision) in
             regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
         {
-            if !is_dimension_related(parsed) {
+            let n = region.polygon.len().max(1) as f64;
+            let cx = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
+            let cy = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
+            if !is_dimension_related(parsed)
+                || is_border_position_label(
+                    region.text.as_deref(),
+                    cx,
+                    cy,
+                    f64::from(page.image.width()),
+                    f64::from(page.image.height()),
+                )
+            {
                 continue;
             }
             let polygon = region

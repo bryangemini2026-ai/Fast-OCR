@@ -23,7 +23,7 @@ kind_rules:
 
 # 일반공차 및 대형 치수 기준 (개별 공차 미기재 Length/Diameter 적용)
 general_tolerance:
-  default_plus_minus: 0.2
+  default_plus_minus: 0.5
   large_nominal_mm: 300.0
   large_nominal_gauge: 줄자
 

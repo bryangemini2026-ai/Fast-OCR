@@ -7,7 +7,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::OcrEngine;
-use fastocr_parse::{ParsedDimension, ReviewReason, is_dimension_related, parse_dimension};
+use fastocr_parse::{
+    ParsedDimension, ReviewReason, is_border_position_label, is_dimension_related, parse_dimension,
+};
 use fastocr_preprocess::{pages, pages_with_password};
 use fastocr_render::{
     AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus, PageAnnotation, Point,
@@ -152,7 +154,20 @@ impl ReviewSession {
         for ((region, parsed), decision) in
             regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
         {
-            if filter_non_dimensions && !is_dimension_related(parsed) {
+            let n = region.polygon.len().max(1) as f64;
+            let cx = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
+            let cy = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
+            let (pw, ph) = page.raw_image.dimensions();
+            if filter_non_dimensions
+                && (!is_dimension_related(parsed)
+                    || is_border_position_label(
+                        region.text.as_deref(),
+                        cx,
+                        cy,
+                        f64::from(pw),
+                        f64::from(ph),
+                    ))
+            {
                 filtered_out += 1;
                 continue;
             }

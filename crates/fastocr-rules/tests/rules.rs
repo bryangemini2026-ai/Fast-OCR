@@ -339,7 +339,7 @@ fn explicit_tolerance_never_uses_tape_but_general_can() {
 #[test]
 fn user_general_tolerance_override_applies_only_to_untoleranced() {
     let engine = draft_engine();
-    assert!((engine.default_general_tolerance_plus_minus() - 0.2).abs() < 1e-12);
+    assert!((engine.default_general_tolerance_plus_minus() - 0.5).abs() < 1e-12);
     let dims = [parse_ok("50"), parse_ok("50±0.02"), parse_ok("50±0.1")];
     let d = engine.evaluate_page_with_general_tolerance(&dims, Some(1.0));
     assert_eq!(d[0].gauge.as_deref(), Some("줄자"));
