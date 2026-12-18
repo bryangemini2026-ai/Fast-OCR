@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/fastocr-preprocess", "crates/fastocr-ocr"]
-default-members = [".", "crates/fastocr-preprocess", "crates/fastocr-ocr"]
+members = ["crates/fastocr-preprocess", "crates/fastocr-ocr", "crates/fastocr-parse"]
+default-members = [".", "crates/fastocr-preprocess", "crates/fastocr-ocr", "crates/fastocr-parse"]
 resolver = "3"
 
 [workspace.package]
@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 fastocr-ocr = { path = "crates/fastocr-ocr" }
+fastocr-parse = { path = "crates/fastocr-parse" }
 fastocr-preprocess = { path = "crates/fastocr-preprocess" }
 image = { version = "0.25.10", default-features = false }
 serde_json = "1"

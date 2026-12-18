@@ -1,0 +1,253 @@
+use fastocr_parse::{Kind, ParsedDimension, ReviewReason, Status, Tolerance, parse_dimension};
+
+fn read(text: &str) -> ParsedDimension<'_> {
+    let value = parse_dimension(Some(text), Some(0.98), Some(0.99));
+    assert_eq!(value.raw_text, Some(text));
+    value
+}
+
+macro_rules! simple {
+    ($($case:ident: $raw:literal, $kind:ident, $nominal:expr;)*) => {$(
+        #[test]
+        fn $case() {
+            let value = read($raw);
+            assert_eq!(value.status, Status::Parsed);
+            assert!(value.review_reasons.is_empty());
+            assert_eq!(value.kind, Kind::$kind);
+            assert_eq!(value.nominal, Some($nominal));
+            assert_eq!(value.tolerance, None);
+        }
+    )*};
+}
+
+simple! {
+    integer: "48", Length, 48.0;
+    decimal_precision: "60.00", Length, 60.0;
+    fractional: "0.05", Length, 0.05;
+    implicit_integer: ".75", Length, 0.75;
+    millimeters: "  50.4 mm  ", Length, 50.4;
+    diameter: "Ø20", Diameter, 20.0;
+    diameter_lower: "ø 6.5", Diameter, 6.5;
+    diameter_unicode: "⌀9", Diameter, 9.0;
+    diameter_phi: "Φ10.2", Diameter, 10.2;
+    diameter_small_phi: "φ12", Diameter, 12.0;
+    radius: "R12", Radius, 12.0;
+    radius_fractional: "r .25", Radius, 0.25;
+    chamfer: "C5", Chamfer, 5.0;
+    chamfer_lower: "c 0.8", Chamfer, 0.8;
+    angle: "45°", Angle, 45.0;
+    angle_decimal: "22.5 °", Angle, 22.5;
+    metric_thread: "M10", Thread, 10.0;
+    single_digit_is_not_intrinsically_wrong: "9", Length, 9.0;
+}
+
+macro_rules! limits {
+    ($($case:ident: $raw:literal, $kind:ident, $nominal:expr, $lower:expr, $upper:expr;)*) => {$(
+        #[test]
+        fn $case() {
+            let value = read($raw);
+            assert_eq!(value.status, Status::Parsed);
+            assert_eq!(value.kind, Kind::$kind);
+            assert_eq!(value.nominal, Some($nominal));
+            assert_eq!(value.tolerance, Some(Tolerance { lower: $lower, upper: $upper }));
+        }
+    )*};
+}
+
+limits! {
+    symmetric: "120.00±0.05", Length, 120.0, -0.05, 0.05;
+    symmetric_ascii: "  Ø8 +/- .03 mm ", Diameter, 8.0, -0.03, 0.03;
+    symmetric_radius: "R4 ± 0.2", Radius, 4.0, -0.2, 0.2;
+    symmetric_chamfer: "C2±0.1", Chamfer, 2.0, -0.1, 0.1;
+    angle_tolerance: "45° ± 0.5°", Angle, 45.0, -0.5, 0.5;
+    angle_deviations: "90°+1°/-2°", Angle, 90.0, -2.0, 1.0;
+    asymmetric: "Ø25 +0.02/-0.01", Diameter, 25.0, -0.01, 0.02;
+    unicode_minus: "12 +0.1 / −0.3", Length, 12.0, -0.3, 0.1;
+    stacked: "10\n+0.20\n-0.10", Length, 10.0, -0.10, 0.20;
+    zero_lower: "30 +0.05/0", Length, 30.0, 0.0, 0.05;
+    zero_upper: "30 0/-0.05", Length, 30.0, -0.05, 0.0;
+    same_sign: "10 -0.02/-0.05", Length, 10.0, -0.05, -0.02;
+}
+
+#[test]
+fn metric_pitch_is_not_a_tolerance() {
+    for raw in ["M10×1.5", "m10 x 1.5", "M10X1.5"] {
+        let result = read(raw);
+        assert_eq!(result.kind, Kind::Thread);
+        assert_eq!(result.nominal, Some(10.0));
+        assert_eq!(result.thread_pitch, Some(1.5));
+        assert_eq!(result.tolerance, None);
+        assert_eq!(result.status, Status::Parsed);
+    }
+}
+
+#[test]
+fn angled_chamfer_has_two_distinct_values() {
+    for raw in ["2 × 45°", "C2x45°"] {
+        let result = read(raw);
+        assert_eq!(result.kind, Kind::Chamfer);
+        assert_eq!(result.nominal, Some(2.0));
+        assert_eq!(result.chamfer_angle_deg, Some(45.0));
+        assert_eq!(result.status, Status::Parsed);
+    }
+}
+
+macro_rules! reject {
+    ($($case:ident: $raw:literal, $reason:ident;)*) => {$(
+        #[test]
+        fn $case() {
+            let value = read($raw);
+            assert_eq!(value.status, Status::NeedsReview);
+            assert_eq!(value.review_reasons, [ReviewReason::$reason]);
+            assert_eq!(value.kind, Kind::Unknown);
+            assert_eq!(value.nominal, None);
+            assert_eq!(value.tolerance, None);
+        }
+    )*};
+}
+
+reject! {
+    whitespace_only: " \n ", MissingText;
+    ambiguous_diameter: "020", AmbiguousLeadingZero;
+    leading_zero_is_generic: "0015.0", AmbiguousLeadingZero;
+    ambiguous_letter: "O20", UnsupportedFormat;
+    embedded_letter: "1O.2", UnsupportedFormat;
+    broken_radius: "R", UnsupportedFormat;
+    split_digits: "12 34", UnsupportedFormat;
+    repeated_decimal: "10.2.5", UnsupportedFormat;
+    incomplete_decimal: "15.", UnsupportedFormat;
+    non_finite: "NaN", UnsupportedFormat;
+    exponent: "1e3", UnsupportedFormat;
+    long_number: "1234567890123456", UnsupportedFormat;
+    wrong_unit: "10 cm", UnsupportedFormat;
+    missing_magnitude: "20±", InvalidTolerance;
+    zero_width_symmetric: "10±0", InvalidTolerance;
+    zero_width_asymmetric: "30 0/0", InvalidTolerance;
+    equal_limits: "30 +0.05/+0.05", InvalidTolerance;
+    inverted_limits: "20-0.2/+0.2", InvalidTolerance;
+    missing_limit: "Ø10 +0.1/", InvalidTolerance;
+    missing_sign: "30+0.1/0.2", InvalidTolerance;
+    malformed_signs: "10±-0.1", InvalidTolerance;
+    trailing_tolerance_noise: "10±0.1ABC", InvalidTolerance;
+    unsupported_range: "10-12", InvalidTolerance;
+    no_implicit_pitch: "M6X", UnsupportedFormat;
+    zero_pitch: "M10x0", UnsupportedFormat;
+    unknown_thread_class: "M10x1.5-6H", UnsupportedFormat;
+    missing_chamfer_angle: "2x45", UnsupportedFormat;
+    invalid_chamfer_angle: "C2x180°", UnsupportedFormat;
+    unparsed_qualifier: "Ø20H7", UnsupportedFormat;
+    drawing_note: "SCALE 1:2", UnsupportedFormat;
+}
+
+#[test]
+fn signed_zero_normalizes_negative_zero() {
+    let result = read("30 +0.05/-0");
+    assert_eq!(result.status, Status::Parsed);
+    let tol = Tolerance {
+        lower: 0.0,
+        upper: 0.05,
+    };
+    assert_eq!(result.tolerance, Some(tol));
+    assert!(!result.tolerance.unwrap().lower.is_sign_negative());
+}
+
+#[test]
+fn gdt_additional_symbols() {
+    for raw in ["|⏤|0.02|", "|⌯|0.05|A|", "|⌰|0.03|A|"] {
+        let result = read(raw);
+        assert_eq!(result.kind, Kind::GdtFrame);
+        assert_eq!(result.nominal, None);
+        assert_eq!(result.status, Status::NeedsReview);
+        assert_eq!(result.review_reasons, [ReviewReason::RequiresContext]);
+    }
+}
+
+#[test]
+fn gdt_requires_frame_context() {
+    let result = read("|⌖|⌀0.05|A|B|");
+    assert_eq!(result.kind, Kind::GdtFrame);
+    assert_eq!(result.nominal, None);
+    assert_eq!(result.status, Status::NeedsReview);
+    assert_eq!(result.review_reasons, [ReviewReason::RequiresContext]);
+}
+
+#[test]
+fn general_tolerance_does_not_invent_a_nominal() {
+    for raw in ["±0.1", "일반공차 ±0.1 mm"] {
+        let result = read(raw);
+        assert_eq!(result.kind, Kind::GeneralTolerance);
+        assert_eq!(result.nominal, None);
+        assert_eq!(
+            result.tolerance,
+            Some(Tolerance {
+                lower: -0.1,
+                upper: 0.1
+            })
+        );
+        assert_eq!(result.status, Status::NeedsReview);
+    }
+}
+
+#[test]
+fn numeric_misread_keeps_candidate_and_original() {
+    let value = parse_dimension(Some("9"), Some(0.8548), Some(0.4049));
+    assert_eq!(value.raw_text, Some("9"));
+    assert_eq!(value.nominal, Some(9.0));
+    assert_eq!(value.status, Status::NeedsReview);
+    assert_eq!(
+        value.review_reasons,
+        [ReviewReason::LowRecognitionConfidence]
+    );
+}
+
+#[test]
+fn threshold_is_inclusive() {
+    assert_eq!(
+        parse_dimension(Some("25"), Some(0.80), Some(0.80)).status,
+        Status::Parsed
+    );
+}
+
+#[test]
+fn independent_reasons_are_kept() {
+    let value = parse_dimension(Some("  012  "), Some(0.79), Some(0.25));
+    assert_eq!(value.raw_text, Some("  012  "));
+    assert_eq!(value.status, Status::NeedsReview);
+    assert_eq!(
+        value.review_reasons,
+        [
+            ReviewReason::AmbiguousLeadingZero,
+            ReviewReason::LowDetectionConfidence,
+            ReviewReason::LowRecognitionConfidence
+        ]
+    );
+}
+
+#[test]
+fn absent_text_and_scores_are_not_zero() {
+    let result = parse_dimension(None, None, None);
+    assert_eq!(result.raw_text, None);
+    assert_eq!(result.nominal, None);
+    assert_eq!(
+        result.review_reasons,
+        [ReviewReason::MissingText, ReviewReason::InvalidConfidence]
+    );
+    assert_eq!(result.status, Status::NeedsReview);
+}
+
+#[test]
+fn out_of_range_or_missing_score_on_either_channel() {
+    for bad in [
+        None,
+        Some(-0.1),
+        Some(1.01),
+        Some(f32::NAN),
+        Some(f32::INFINITY),
+    ] {
+        for (det, rec) in [(bad, Some(0.95)), (Some(0.99), bad)] {
+            let result = parse_dimension(Some("C5"), det, rec);
+            assert_eq!(result.review_reasons, [ReviewReason::InvalidConfidence]);
+            assert_eq!(result.status, Status::NeedsReview);
+        }
+    }
+}
