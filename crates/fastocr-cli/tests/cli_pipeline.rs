@@ -696,3 +696,82 @@ fn pipeline_decrypts_password_protected_pdf() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+struct MixedNonDimCliEngine;
+
+impl OcrEngine for MixedNonDimCliEngine {
+    fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+        let texts = [
+            "R12",
+            "도면번호",
+            "재질 SUS304",
+            "SCALE 1:2",
+            "일반공차 ±0.03",
+            "50.0",
+        ];
+        Ok(texts
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| Region {
+                text: Some(text.to_owned()),
+                polygon: box_poly(40.0, 40.0 + i as f32 * 40.0, 200.0, 70.0 + i as f32 * 40.0),
+                detection_confidence: Some(0.95),
+                recognition_confidence: Some(0.96),
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn cli_pipeline_excludes_non_dimension_text_from_csv_and_json() {
+    let dir = fresh_temp_dir("filter-non-dim");
+    let tiff_path = dir.join("mixed.tif");
+    {
+        let file = File::create(&tiff_path).unwrap();
+        let mut encoder = TiffEncoder::new(file).unwrap();
+        let page1 = vec![255u8; 640 * 480 * 3];
+        encoder
+            .write_image::<colortype::RGB8>(640, 480, &page1)
+            .unwrap();
+    }
+
+    let out_dir = dir.join("out");
+    let rules = RuleEngine::from_yaml_file(repo_rules_path()).unwrap();
+    let font = load_test_font();
+    let summaries = run_pipeline(
+        &MixedNonDimCliEngine,
+        &rules,
+        &font,
+        &[tiff_path],
+        "config/gauge_rules.yaml",
+        &out_dir,
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(summaries[0].total_items, 3);
+    assert_eq!(summaries[0].auto_items, 2);
+    assert_eq!(summaries[0].needs_review_items, 1);
+
+    let csv_bytes = fs::read(out_dir.join("results.csv")).unwrap();
+    let csv_text = String::from_utf8(csv_bytes[3..].to_vec()).unwrap();
+    assert!(!csv_text.contains("도면번호"));
+    assert!(!csv_text.contains("SUS304"));
+    assert!(!csv_text.contains("SCALE"));
+    assert!(csv_text.contains(",R12,Radius,"));
+    assert!(csv_text.contains(",일반공차 ±0.03,GeneralTolerance,"));
+    assert!(csv_text.contains(",50.0,Length,50,±0.03 (일반공차),M.M,"));
+
+    let json_doc = DocumentAnnotation::from_json_file(out_dir.join("results.json")).unwrap();
+    assert_eq!(json_doc.pages[0].items.len(), 3);
+    assert_eq!(
+        json_doc.pages[0]
+            .items
+            .iter()
+            .map(|i| i.id)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

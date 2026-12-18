@@ -1,4 +1,6 @@
-use fastocr_parse::{Kind, ParsedDimension, ReviewReason, Status, Tolerance, parse_dimension};
+use fastocr_parse::{
+    Kind, ParsedDimension, ReviewReason, Status, Tolerance, is_dimension_related, parse_dimension,
+};
 
 fn read(text: &str) -> ParsedDimension<'_> {
     let value = parse_dimension(Some(text), Some(0.98), Some(0.99));
@@ -249,5 +251,103 @@ fn out_of_range_or_missing_score_on_either_channel() {
             assert_eq!(result.review_reasons, [ReviewReason::InvalidConfidence]);
             assert_eq!(result.status, Status::NeedsReview);
         }
+    }
+}
+
+#[test]
+fn dimension_related_filter_keeps_dimensions_and_excludes_non_dimension_text() {
+    let kept = [
+        "120.00±0.05",
+        "Ø20",
+        "4-Ø10",
+        "Ø20H7",
+        "20H7",
+        "50 H7/g6",
+        "R12",
+        "R5 MAX",
+        "SR10",
+        "C5",
+        "C2x45°",
+        "2×R5",
+        "4-M8×1.25",
+        "M10x1.5-6H",
+        "45°",
+        "일반공차 ±0.1",
+        "020",
+        "O8.5",
+        "1O.2",
+        "+0.05",
+        "-0.02",
+        "+0.02/-0.01",
+        "(25)",
+        "[50.0]",
+        "10-12",
+        "10~15",
+        "10 MAX",
+        "MAX 10",
+        "T=3.2",
+        "PT 1/4",
+        "G1/4",
+        "Tr20x4",
+        "깊이 12",
+        "Ø10 관통",
+        "|⌖|⌀0.05|A|B|",
+    ];
+    for text in kept {
+        let parsed = parse_dimension(Some(text), Some(0.95), Some(0.95));
+        assert!(
+            is_dimension_related(&parsed),
+            "expected dimension-related to KEEP '{text}', got filtered"
+        );
+    }
+
+    let empty_parsed = parse_dimension(None, Some(0.95), Some(0.95));
+    assert!(!is_dimension_related(&empty_parsed));
+
+    let excluded = [
+        "",
+        "   ",
+        "도면번호",
+        "품명",
+        "재질 SUS304",
+        "척도 1:2",
+        "SCALE 1:2",
+        "SECTION A-A",
+        "DETAIL B",
+        "DATE 2026-12-18",
+        "2026-12-18",
+        "26.12.18",
+        "DWG-2024-001",
+        "010-1234-5678",
+        "REV.02",
+        "A3",
+        "SHEET 1/2",
+        "1/2",
+        "SUS304",
+        "AL6061-T6",
+        "S45C",
+        "SCM440",
+        "MC901",
+        "C3604",
+        "HRC 58±2",
+        "열처리 850°C",
+        "Ra 3.2",
+        "1. ALL UNSPECIFIED RADII ARE R2 UNLESS OTHERWISE NOTED",
+        "1. 도면의 모든 모서리는 면취할 것",
+        "2) SEE NOTE 3 FOR FINISH DETAILS",
+        "123456789012",
+        "체결 토크 20",
+        "작성 홍길동 2026",
+        "A",
+        "R",
+        "NaN",
+    ];
+    for text in excluded {
+        let parsed = parse_dimension(Some(text), Some(0.95), Some(0.95));
+        assert!(
+            !is_dimension_related(&parsed),
+            "expected dimension-related to EXCLUDE '{text}', got kept (kind={:?})",
+            parsed.kind
+        );
     }
 }

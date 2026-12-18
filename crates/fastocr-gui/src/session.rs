@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::OcrEngine;
-use fastocr_parse::{ParsedDimension, ReviewReason, parse_dimension};
+use fastocr_parse::{ParsedDimension, ReviewReason, is_dimension_related, parse_dimension};
 use fastocr_preprocess::{pages, pages_with_password};
 use fastocr_render::{
     AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus, PageAnnotation, Point,
@@ -98,13 +98,26 @@ impl ReviewSession {
         )
     }
 
-    /// Recognize dimensions and evaluate YAML rules for one already-decoded drawing page.
+    /// Recognize dimensions and evaluate YAML rules for one already-decoded drawing page,
+    /// filtering out non-dimension text by default.
     pub fn recognize_page(
         page: &LoadedPage,
         dpi: Option<(f64, f64)>,
         rules: &RuleEngine,
         engine: &dyn OcrEngine,
     ) -> Result<PageAnnotation> {
+        let (annotation, _) = Self::recognize_page_with_filter(page, dpi, rules, engine, true)?;
+        Ok(annotation)
+    }
+
+    /// Recognize dimensions and evaluate YAML rules, returning the page annotations and the count of filtered non-dimension regions.
+    pub fn recognize_page_with_filter(
+        page: &LoadedPage,
+        dpi: Option<(f64, f64)>,
+        rules: &RuleEngine,
+        engine: &dyn OcrEngine,
+        filter_non_dimensions: bool,
+    ) -> Result<(PageAnnotation, usize)> {
         let regions = engine
             .recognize(&page.raw_image)
             .with_context(|| format!("도면 {}페이지 OCR 실패", page.page))?;
@@ -121,38 +134,44 @@ impl ReviewSession {
             .collect();
         let decisions = rules.evaluate_page(&parsed_dims);
 
-        let items = regions
-            .iter()
-            .zip(parsed_dims.iter())
-            .zip(decisions.iter())
-            .enumerate()
-            .map(|(idx, ((region, parsed), decision))| {
-                let polygon = region
-                    .polygon
-                    .iter()
-                    .map(|pt| Point { x: pt.x, y: pt.y })
-                    .collect();
-                AnnotationItem::from_evaluated(
-                    idx + 1,
-                    page.page,
-                    polygon,
-                    region.text.clone(),
-                    region.detection_confidence,
-                    region.recognition_confidence,
-                    parsed,
-                    decision,
-                )
-            })
-            .collect();
+        let mut items = Vec::with_capacity(regions.len());
+        let mut filtered_out = 0usize;
+        for ((region, parsed), decision) in
+            regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
+        {
+            if filter_non_dimensions && !is_dimension_related(parsed) {
+                filtered_out += 1;
+                continue;
+            }
+            let polygon = region
+                .polygon
+                .iter()
+                .map(|pt| Point { x: pt.x, y: pt.y })
+                .collect();
+            let id = items.len() + 1;
+            items.push(AnnotationItem::from_evaluated(
+                id,
+                page.page,
+                polygon,
+                region.text.clone(),
+                region.detection_confidence,
+                region.recognition_confidence,
+                parsed,
+                decision,
+            ));
+        }
 
-        Ok(PageAnnotation {
-            page: page.page,
-            width_px: page.raw_image.width(),
-            height_px: page.raw_image.height(),
-            dpi,
-            image_file: None,
-            items,
-        })
+        Ok((
+            PageAnnotation {
+                page: page.page,
+                width_px: page.raw_image.width(),
+                height_px: page.raw_image.height(),
+                dpi,
+                image_file: None,
+                items,
+            },
+            filtered_out,
+        ))
     }
 
     /// Decode a multipage TIFF/PDF/image without running OCR so the user can inspect pages first.

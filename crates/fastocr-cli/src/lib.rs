@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::OcrEngine;
-use fastocr_parse::{ParsedDimension, parse_dimension};
+use fastocr_parse::{ParsedDimension, is_dimension_related, parse_dimension};
 use fastocr_preprocess::pages_with_password;
 use fastocr_render::{
     ADVISORY_NOTICE, AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus,
@@ -481,19 +481,20 @@ fn process_single_document(
         let decisions = rules.evaluate_page(&parsed_dims);
 
         let mut items = Vec::with_capacity(regions.len());
-        for (idx, ((region, parsed), decision)) in regions
-            .iter()
-            .zip(parsed_dims.iter())
-            .zip(decisions.iter())
-            .enumerate()
+        for ((region, parsed), decision) in
+            regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
         {
+            if !is_dimension_related(parsed) {
+                continue;
+            }
             let polygon = region
                 .polygon
                 .iter()
                 .map(|pt| Point { x: pt.x, y: pt.y })
                 .collect();
-            let item = AnnotationItem::from_evaluated(
-                idx + 1,
+            let id = items.len() + 1;
+            items.push(AnnotationItem::from_evaluated(
+                id,
                 page.number,
                 polygon,
                 region.text.clone(),
@@ -501,15 +502,20 @@ fn process_single_document(
                 region.recognition_confidence,
                 parsed,
                 decision,
-            );
-            total_items += 1;
-            match item.status {
-                InspectionStatus::Auto => auto_items += 1,
-                InspectionStatus::NeedsReview => needs_review_items += 1,
-                InspectionStatus::Confirmed => {}
-            }
-            items.push(item);
+            ));
         }
+
+        let auto_cnt = items
+            .iter()
+            .filter(|it| it.status == InspectionStatus::Auto)
+            .count();
+        let review_cnt = items
+            .iter()
+            .filter(|it| it.status == InspectionStatus::NeedsReview)
+            .count();
+        total_items += items.len();
+        auto_items += auto_cnt;
+        needs_review_items += review_cnt;
 
         let image_name = format!("page-{:04}.png", page.number);
         let image_path = target_dir.join(&image_name);

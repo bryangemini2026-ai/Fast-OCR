@@ -285,3 +285,512 @@ fn tolerance(input: &str, angle: bool) -> Result<Tolerance, ReviewReason> {
     }
     Ok(Tolerance { lower, upper })
 }
+
+const GDT_SYMBOLS: [char; 14] = [
+    '⌖', '⏥', '⟂', '⊥', '∥', '◎', '⌭', '○', '⌒', '⌓', '↗', '⏤', '⌯', '⌰',
+];
+const DIM_SYMBOLS: [char; 13] = [
+    'Ø', 'ø', '⌀', '∅', 'Φ', 'φ', 'ϕ', '±', '°', '□', '⌴', '⌵', '↧',
+];
+const KOREAN_NON_DIM_KEYWORDS: [&str; 35] = [
+    "도면",
+    "도번",
+    "품명",
+    "품번",
+    "부품",
+    "재질",
+    "소재",
+    "척도",
+    "축척",
+    "일자",
+    "날짜",
+    "작성",
+    "설계",
+    "검토",
+    "승인",
+    "개정",
+    "버전",
+    "수량",
+    "중량",
+    "질량",
+    "표면",
+    "조도",
+    "열처리",
+    "경도",
+    "도금",
+    "도장",
+    "각법",
+    "단면",
+    "상세",
+    "비고",
+    "주석",
+    "페이지",
+    "시트",
+    "규격",
+    "주식회사",
+];
+const KOREAN_DIM_QUALIFIERS: [&str; 13] = [
+    "일반공차",
+    "공차",
+    "깊이",
+    "관통",
+    "모따기",
+    "반지름",
+    "지름",
+    "나사",
+    "탭",
+    "피치",
+    "등간격",
+    "양측",
+    "대칭",
+];
+const ENGLISH_NON_DIM_TOKENS: [&str; 48] = [
+    "SCALE", "DATE", "REV", "REVISION", "DWG", "DRW", "DRAWING", "PART", "ITEM", "SHEET", "PAGE",
+    "QTY", "WEIGHT", "MASS", "MATL", "MATERIAL", "FINISH", "COATING", "HEAT", "HRC", "HRB", "HV",
+    "HB", "ISO", "ASME", "ANSI", "JIS", "DIN", "ASTM", "MIL", "PN", "SN", "VER", "VERSION", "DOC",
+    "SPEC", "NOTE", "NOTES", "DETAIL", "SECTION", "VIEW", "FIG", "TABLE", "ZONE", "TEL", "FAX",
+    "NO", "RA",
+];
+const ROUGHNESS_TOKENS: [&str; 2] = ["RZ", "RY"];
+const MATERIAL_PREFIXES: [&str; 15] = [
+    "SPCC", "SPHC", "SECC", "SGCC", "SCM", "SKD", "SKH", "SUS", "STS", "FCD", "SS", "SM", "AL",
+    "FC", "MC",
+];
+const PAPER_SIZES: [&str; 11] = [
+    "A0", "A1", "A2", "A3", "A4", "B0", "B1", "B2", "B3", "B4", "B5",
+];
+const ASCII_DIM_QUALIFIERS: [&str; 18] = [
+    "MM", "CM", "IN", "INCH", "MAX", "MIN", "REF", "TYP", "THRU", "DP", "DEPTH", "BCD", "PCD",
+    "UNC", "UNF", "UNEF", "EQ", "SP",
+];
+const DIM_WORD_PREFIXES: [&str; 6] = ["DEPTH", "MAX", "MIN", "REF", "SQ", "DP"];
+const PIPE_THREAD_PREFIXES: [&str; 8] = ["NPT", "PT", "PF", "PS", "RC", "RP", "TR", "G"];
+
+/// Return `true` only when a parsed OCR region represents or plausibly depicts a drawing dimension,
+/// tolerance, thread, or GD&T callout—filtering out title-block labels, notes, materials, and noise.
+pub fn is_dimension_related(parsed: &ParsedDimension<'_>) -> bool {
+    let raw = parsed.raw_text.map(str::trim).unwrap_or_default();
+    if raw.is_empty() {
+        return false;
+    }
+    if raw.chars().any(|c| GDT_SYMBOLS.contains(&c)) {
+        return true;
+    }
+    if !raw.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if raw.chars().count() > 40 || is_numbered_note(raw) {
+        return false;
+    }
+
+    let upper = raw
+        .to_ascii_uppercase()
+        .replace('−', "-")
+        .replace("+/-", "±")
+        .replace('×', "X");
+
+    if is_non_dimension_metadata(raw, &upper) {
+        return false;
+    }
+    if parsed.kind != Kind::Unknown {
+        return true;
+    }
+    if raw.chars().any(|c| DIM_SYMBOLS.contains(&c)) {
+        return true;
+    }
+    if KOREAN_DIM_QUALIFIERS.iter().any(|kw| raw.contains(kw)) {
+        return true;
+    }
+    if !upper.is_ascii() {
+        return false;
+    }
+
+    let s = upper.trim();
+    if parsed
+        .review_reasons
+        .contains(&ReviewReason::AmbiguousLeadingZero)
+    {
+        return true;
+    }
+    if is_misread_zero_numeric(s) || is_signed_deviation_fragment(s) || is_bracketed_dimension(s) {
+        return true;
+    }
+    if is_quantity_prefixed_dimension(s)
+        || is_numeric_start_dimension(s)
+        || is_prefixed_dimension(s)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_numbered_note(raw: &str) -> bool {
+    let digits = raw.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&digits) {
+        return false;
+    }
+    let Some(&sep) = raw.as_bytes().get(digits) else {
+        return false;
+    };
+    if !matches!(sep, b'.' | b')') {
+        return false;
+    }
+    let after = &raw[digits + 1..];
+    if after.trim().is_empty() {
+        return false;
+    }
+    if sep == b')' {
+        return true;
+    }
+    after.starts_with(char::is_whitespace) || !after.as_bytes()[0].is_ascii_digit()
+}
+
+fn is_non_dimension_metadata(raw: &str, upper: &str) -> bool {
+    if !raw.contains("일반공차")
+        && (KOREAN_NON_DIM_KEYWORDS.iter().any(|kw| raw.contains(kw)) || raw.contains("회사"))
+    {
+        return true;
+    }
+
+    let tokens: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.iter().any(|tok| {
+        ENGLISH_NON_DIM_TOKENS.contains(tok)
+            || ROUGHNESS_TOKENS.contains(tok)
+            || is_material_grade_token(tok)
+    }) {
+        return true;
+    }
+
+    let has_explicit_dim_symbol = raw.chars().any(|c| DIM_SYMBOLS.contains(&c));
+    if has_explicit_dim_symbol || raw.contains("일반공차") {
+        return false;
+    }
+
+    if tokens.len() == 1 && PAPER_SIZES.contains(&tokens[0]) {
+        return true;
+    }
+    if is_scale_ratio(upper) || is_date_like(upper) || is_hyphen_serial_code(upper) {
+        return true;
+    }
+
+    let digit_only_len = upper.chars().filter(|c| c.is_ascii_digit()).count();
+    if digit_only_len >= 9
+        && upper
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_whitespace())
+    {
+        return true;
+    }
+
+    upper.contains("TI-")
+}
+
+fn is_material_grade_token(tok: &str) -> bool {
+    if MATERIAL_PREFIXES.iter().any(|pref| {
+        tok.strip_prefix(pref)
+            .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    }) {
+        return true;
+    }
+    let bytes = tok.as_bytes();
+    if bytes.len() == 4
+        && bytes[0] == b'S'
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes[3] == b'C'
+    {
+        return true;
+    }
+    bytes.len() == 5 && matches!(bytes[0], b'A' | b'C') && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn is_scale_ratio(upper: &str) -> bool {
+    let bytes = upper.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b':'
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[..i].iter().rev().any(u8::is_ascii_digit)
+            && bytes[i + 1..].iter().any(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_date_like(upper: &str) -> bool {
+    for tok in upper.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+        for sep in ['-', '.', '/'] {
+            let parts: Vec<&str> = clean.split(sep).collect();
+            if parts.len() != 3 || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+                continue;
+            }
+            let (Ok(y), Ok(m), Ok(d)) = (
+                parts[0].parse::<u32>(),
+                parts[1].parse::<u32>(),
+                parts[2].parse::<u32>(),
+            ) else {
+                continue;
+            };
+            let four_digit_year = parts[0].len() == 4 && (1900..=2199).contains(&y);
+            let two_digit_padded = parts.iter().all(|p| p.len() == 2);
+            if (four_digit_year || two_digit_padded)
+                && (1..=12).contains(&m)
+                && (1..=31).contains(&d)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_hyphen_serial_code(upper: &str) -> bool {
+    if upper.contains('/') || upper.contains('+') {
+        return false;
+    }
+    let trimmed = upper.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() < 3
+        || !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return false;
+    }
+    parts
+        .iter()
+        .filter(|p| p.bytes().any(|b| b.is_ascii_digit()))
+        .count()
+        >= 2
+}
+
+fn is_misread_zero_numeric(s: &str) -> bool {
+    let repaired = s.replace('O', "0");
+    let mut dots = 0usize;
+    let mut digits = 0usize;
+    for b in repaired.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' {
+            dots += 1;
+        } else {
+            return false;
+        }
+    }
+    digits > 0 && dots <= 1
+}
+
+fn is_signed_deviation_fragment(s: &str) -> bool {
+    s.starts_with(['+', '-'])
+        && s.bytes().any(|b| b.is_ascii_digit())
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-' | b'/' | b' '))
+}
+
+fn is_bracketed_dimension(s: &str) -> bool {
+    let inner = s
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .or_else(|| s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')))
+        .map(str::trim);
+    let Some(body) = inner else {
+        return false;
+    };
+    if parse_dimension(Some(body), Some(0.95), Some(0.95)).kind != Kind::Unknown {
+        return true;
+    }
+    is_numeric_start_dimension(body)
+        || is_prefixed_dimension(body)
+        || is_quantity_prefixed_dimension(body)
+}
+
+fn is_quantity_prefixed_dimension(s: &str) -> bool {
+    let digits_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&digits_len) {
+        return false;
+    }
+    let Ok(qty) = s[..digits_len].parse::<u32>() else {
+        return false;
+    };
+    if !(1..=99).contains(&qty) {
+        return false;
+    }
+    let rest = s[digits_len..].trim_start();
+    let Some(after_sep) = rest.strip_prefix(['-', 'X']).map(str::trim_start) else {
+        return false;
+    };
+    if after_sep.is_empty() {
+        return false;
+    }
+    if parse_dimension(Some(after_sep), Some(0.95), Some(0.95)).kind != Kind::Unknown {
+        return true;
+    }
+    is_dim_prefix_plus_digit(after_sep)
+}
+
+fn is_dim_prefix_plus_digit(s: &str) -> bool {
+    ["SR", "R", "C", "M"].iter().any(|pref| {
+        s.strip_prefix(pref)
+            .map(str::trim_start)
+            .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    })
+}
+
+fn is_bare_fraction(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('/').collect();
+    parts.len() == 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_iso_fit_spec(tail: &str) -> bool {
+    let trimmed = tail.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() > 2 {
+        return false;
+    }
+    parts.iter().all(|part| {
+        let p = part.trim();
+        let letters = p.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let digits = p[letters..].len();
+        (1..=2).contains(&letters)
+            && (1..=2).contains(&digits)
+            && p[letters..].bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn has_only_allowed_dim_tokens(tail: &str) -> bool {
+    let alpha_tokens: Vec<&str> = tail
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty() && tok.bytes().any(|b| b.is_ascii_alphabetic()))
+        .collect();
+    !alpha_tokens.is_empty()
+        && alpha_tokens
+            .iter()
+            .all(|tok| *tok == "X" || ASCII_DIM_QUALIFIERS.contains(tok))
+}
+
+fn is_numeric_start_dimension(s: &str) -> bool {
+    let first = s.as_bytes().first().copied().unwrap_or(0);
+    if !first.is_ascii_digit() && first != b'.' {
+        return false;
+    }
+    if !is_bare_fraction(s)
+        && s.bytes().all(|b| {
+            matches!(
+                b,
+                b'0'..=b'9' | b'.' | b'+' | b'-' | b'/' | b'X' | b'~' | b' '
+            )
+        })
+    {
+        return true;
+    }
+    let num_end = s
+        .find(|c: char| !matches!(c, '0'..='9' | '.' | '/' | '-'))
+        .unwrap_or(s.len());
+    let tail = s[num_end..].trim_start();
+    if tail.is_empty() {
+        return false;
+    }
+    is_iso_fit_spec(tail) || has_only_allowed_dim_tokens(tail)
+}
+
+fn is_prefixed_dimension(s: &str) -> bool {
+    // Metric threads with suffixes/classes (e.g. M10X1.5-6H, M8-6G, M6 TAP)
+    if let Some(after_m) = s.strip_prefix('M')
+        && after_m.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        return true;
+    }
+
+    // Radius / spherical radius / chamfer with trailing qualifiers or partial formats
+    for pref in ["SR", "R", "C"] {
+        if let Some(after) = s.strip_prefix(pref) {
+            let trimmed = after.trim_start();
+            if trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                let tail = trimmed.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+                if tail.is_empty()
+                    || tail
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-' | b'/' | b'X' | b' '))
+                    || has_only_allowed_dim_tokens(tail)
+                    || is_iso_fit_spec(tail)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Plate thickness: T=3.2, T3.2, T=2.0MM
+    if let Some(after_t) = s.strip_prefix('T') {
+        let mut rest = after_t.trim_start();
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            rest = after_eq.trim_start();
+        }
+        if let Ok((_, tail)) = decimal(rest) {
+            let tail = tail.trim();
+            if tail.is_empty() || tail == "MM" {
+                return true;
+            }
+        }
+    }
+
+    // CAD qualifier prefixes: MAX 10, MIN 5, DP12, DEPTH 15, SQ 10
+    for kw in DIM_WORD_PREFIXES {
+        if let Some(after_kw) = s.strip_prefix(kw) {
+            let valid_sep = after_kw
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_whitespace() || b.is_ascii_digit() || *b == b'=');
+            if valid_sep {
+                let rest =
+                    after_kw.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '=');
+                if rest.bytes().any(|b| b.is_ascii_digit())
+                    && (parse_dimension(Some(rest), Some(0.95), Some(0.95)).kind != Kind::Unknown
+                        || is_numeric_start_dimension(rest))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Pipe & trapezoidal threads: PT 1/4, PF 3/8, G1/4, TR20X4, NPT 1/2
+    for pref in PIPE_THREAD_PREFIXES {
+        if let Some(after) = s.strip_prefix(pref) {
+            let sep_ok = after
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_whitespace() || b.is_ascii_digit());
+            if sep_ok {
+                let rest = after.trim_start();
+                if rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && rest.bytes().all(|b| {
+                        matches!(
+                            b,
+                            b'0'..=b'9' | b'.' | b'/' | b'-' | b'X' | b'A' | b'B' | b'G' | b' '
+                        )
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}

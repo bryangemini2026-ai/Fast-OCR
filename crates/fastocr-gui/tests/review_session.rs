@@ -703,3 +703,82 @@ fn unmarked_open_then_page_by_page_marking_matches_pipeline() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+struct MixedNonDimEngine;
+
+impl OcrEngine for MixedNonDimEngine {
+    fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+        let texts = [
+            "R12",
+            "도면번호",
+            "재질 SUS304",
+            "SCALE 1:2",
+            "2026-12-18",
+            "4-Ø10",
+            "Ø20H7",
+            "일반공차 ±0.1",
+            "100.0",
+        ];
+        Ok(texts
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| Region {
+                text: Some(text.to_owned()),
+                polygon: box_poly(40.0, 40.0 + i as f32 * 40.0, 180.0, 68.0 + i as f32 * 40.0),
+                detection_confidence: Some(0.96),
+                recognition_confidence: Some(0.97),
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn recognize_page_filters_non_dimensions_by_default_and_preserves_general_tolerance() {
+    let dir = fresh_temp_dir("filter-non-dim");
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let tiff_path = dir.join("mixed.tif");
+    write_two_page_tiff(&tiff_path);
+
+    let session =
+        ReviewSession::open_unmarked_with_password(&tiff_path, rules_path, &rules, None).unwrap();
+    let (filtered_ann, excluded_count) = ReviewSession::recognize_page_with_filter(
+        &session.raw_pages[0],
+        session.document.pages[0].dpi,
+        &rules,
+        &MixedNonDimEngine,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(excluded_count, 4);
+    assert_eq!(filtered_ann.items.len(), 5);
+    assert_eq!(
+        filtered_ann.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    let kept_texts: Vec<&str> = filtered_ann
+        .items
+        .iter()
+        .filter_map(|i| i.raw_text.as_deref())
+        .collect();
+    assert_eq!(
+        kept_texts,
+        vec!["R12", "4-Ø10", "Ø20H7", "일반공차 ±0.1", "100.0"]
+    );
+    // Page general tolerance (±0.1) still applies to "100.0" -> M.M / V.C bucket (V.C).
+    assert_eq!(filtered_ann.items[4].gauge.as_deref(), Some("V.C"));
+
+    let (unfiltered_ann, un_excluded) = ReviewSession::recognize_page_with_filter(
+        &session.raw_pages[0],
+        session.document.pages[0].dpi,
+        &rules,
+        &MixedNonDimEngine,
+        false,
+    )
+    .unwrap();
+    assert_eq!(un_excluded, 0);
+    assert_eq!(unfiltered_ann.items.len(), 9);
+
+    let _ = fs::remove_dir_all(&dir);
+}

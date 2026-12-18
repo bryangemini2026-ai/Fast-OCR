@@ -126,6 +126,7 @@ pub struct FastOcrApp {
     show_text_with_gauge: bool,
     show_loupe_preview: bool,
     enable_marking_animation: bool,
+    filter_non_dimensions: bool,
     hovered_list_item_id: Option<usize>,
     scroll_list_to_selected: bool,
     allow_overwrite: bool,
@@ -200,6 +201,7 @@ impl FastOcrApp {
             show_text_with_gauge: false,
             show_loupe_preview: true,
             enable_marking_animation: true,
+            filter_non_dimensions: true,
             hovered_list_item_id: None,
             scroll_list_to_selected: false,
             allow_overwrite: true,
@@ -514,11 +516,13 @@ impl FastOcrApp {
             .as_ref()
             .filter(|(dir, _)| dir == &assets_dir)
             .map(|(_, engine)| Arc::clone(engine));
+        let filter_non_dimensions = self.filter_non_dimensions;
         logger::log_info(&format!(
-            "계측기 마킹 시작: file={} | pages={} | engine_cached={} | rules={} | assets={}",
+            "계측기 마킹 시작: file={} | pages={} | engine_cached={} | filter_non_dimensions={} | rules={} | assets={}",
             source_file,
             total_pages,
             reusable_engine.is_some(),
+            filter_non_dimensions,
             rules_path.display(),
             assets_dir.display(),
         ));
@@ -568,13 +572,17 @@ impl FastOcrApp {
                             page_idx + 1,
                         ));
                         let page_start = Instant::now();
-                        let page_annotation = ReviewSession::recognize_page(
-                            &loaded_page,
-                            dpi,
-                            &rules,
-                            engine.as_ref(),
-                        )?;
+                        let (page_annotation, filtered_out) =
+                            ReviewSession::recognize_page_with_filter(
+                                &loaded_page,
+                                dpi,
+                                &rules,
+                                engine.as_ref(),
+                                filter_non_dimensions,
+                            )?;
                         let page_ms = page_start.elapsed().as_millis();
+                        let kept = page_annotation.items.len();
+                        let raw_total = kept + filtered_out;
                         let auto_cnt = page_annotation
                             .items
                             .iter()
@@ -586,11 +594,8 @@ impl FastOcrApp {
                             .filter(|it| it.status == InspectionStatus::NeedsReview)
                             .count();
                         logger::log_info(&format!(
-                            "OCR 인식 완료: page {}/{total_pages} | items={} (Auto={}, NeedsReview={}) | {}ms",
+                            "OCR 인식 완료: page {}/{total_pages} | raw={raw_total} -> kept={kept} (비치수 제외={filtered_out}) | Auto={auto_cnt}, NeedsReview={review_cnt} | {}ms",
                             page_idx + 1,
-                            page_annotation.items.len(),
-                            auto_cnt,
-                            review_cnt,
                             page_ms,
                         ));
                         let _ = tx.send(MarkingEvent::PageMarked {
@@ -2577,6 +2582,10 @@ impl FastOcrApp {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new("도면 표시 · 마킹 옵션").strong().size(13.5));
                         ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.filter_non_dimensions,
+                            "치수 관련 텍스트만 인식 (일반 글자 제외)",
+                        );
                         ui.checkbox(
                             &mut self.enable_marking_animation,
                             "실시간 스캔 · 팝인 마킹 애니메이션",
