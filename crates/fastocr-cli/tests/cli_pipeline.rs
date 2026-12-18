@@ -392,3 +392,87 @@ fn parses_and_executes_offline_update_subcommand() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+fn minimal_two_page_pdf() -> Vec<u8> {
+    let p1 = "q 0 0 0 rg 10 10 180 80 re f Q\n";
+    let p2 = "q 0 0 0 rg 10 10 80 180 re f Q\n";
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n".to_owned(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R >>\nendobj\n".to_owned(),
+        "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Contents 6 0 R >>\nendobj\n".to_owned(),
+        format!("5 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n", p1.len(), p1),
+        format!("6 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n", p2.len(), p2),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for obj in &objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj.as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn pipeline_handles_png_and_pdf_inputs() {
+    let dir = fresh_temp_dir("png-pdf");
+    let rules = RuleEngine::from_yaml_file(repo_rules_path()).unwrap();
+    let font = load_test_font();
+
+    let png_path = dir.join("drawing.png");
+    let png = RgbImage::from_pixel(640, 480, image::Rgb([255, 255, 255]));
+    png.save(&png_path).unwrap();
+    let png_out = dir.join("png_out");
+    let png_summary = run_pipeline(
+        &MockEngine::new(None),
+        &rules,
+        &font,
+        &[png_path],
+        "config/gauge_rules.yaml",
+        &png_out,
+        false,
+    )
+    .unwrap();
+    assert_eq!(png_summary[0].pages, 1);
+    assert_eq!(png_summary[0].total_items, 2);
+    assert!(png_out.join("page-0001.png").exists());
+    assert!(png_out.join("results.csv").exists());
+
+    #[cfg(windows)]
+    {
+        let pdf_path = dir.join("drawing.pdf");
+        fs::write(&pdf_path, minimal_two_page_pdf()).unwrap();
+        let pdf_out = dir.join("pdf_out");
+        let pdf_summary = run_pipeline(
+            &MockEngine::new(None),
+            &rules,
+            &font,
+            &[pdf_path],
+            "config/gauge_rules.yaml",
+            &pdf_out,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pdf_summary[0].pages, 2);
+        assert_eq!(pdf_summary[0].total_items, 4);
+        assert!(pdf_out.join("page-0001.png").exists());
+        assert!(pdf_out.join("page-0002.png").exists());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

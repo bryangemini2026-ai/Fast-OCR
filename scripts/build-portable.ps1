@@ -85,8 +85,8 @@ Fast-OCR Portable v$Version (Windows x64 오프라인 전용)
 
 1. 바로 실행하기
    - `Fast-OCR.exe` 를 더블클릭하면 바로 실행됩니다. (설치·인터넷 연결 불필요)
-   - .tif / .tiff 도면 파일 또는 기존 results.json 파일을 창 위로 끌어다 놓거나,
-     `도면 파일 열기` 버튼으로 선택하세요.
+   - TIFF(모든 픽셀 형식/압축), 멀티페이지 PDF, PNG/JPG/BMP/WebP 등 도면 파일 또는
+     기존 results.json 파일을 창 위로 끌어다 놓거나 `도면 열기` 버튼으로 선택하세요.
    - 탐색기에서 도면 파일을 `Fast-OCR.exe` 아이콘 위로 드래그해도 바로 열립니다.
 
 2. 폴더 구성
@@ -98,7 +98,7 @@ Fast-OCR Portable v$Version (Windows x64 오프라인 전용)
    - SHA256SUMS.txt               번들 전체 무결성 해시 목록
 
 3. 주요 단축키
-   - Ctrl + O          도면(.tif/.tiff) 열기
+   - Ctrl + O          도면(TIFF/PDF/이미지) 열기
    - N 또는 Space      다음 검토 필요(NeedsReview) 항목으로 이동
    - Enter             선택한 치수 확정(Confirmed)
    - 위/아래 방향키    치수 목록 이동

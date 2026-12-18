@@ -1431,6 +1431,7 @@ dependencies = [
  "image",
  "thiserror 2.0.21",
  "tiff",
+ "windows",
 ]
 
 [[package]]

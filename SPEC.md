@@ -1,6 +1,6 @@
 # SPEC.md
 ## 입출력
-입력: .tif/.tiff(멀티페이지). 출력: 라벨 오버레이 PNG + 검증용 CSV
+입력: .tif/.tiff(멀티페이지 · 전 픽셀/압축 형식), .pdf(멀티페이지), 일반 래스터 이미지(PNG, JPG, BMP, WebP, GIF, ICO, PNM, TGA, HDR, DDS, FF 등). 출력: 라벨 오버레이 PNG + 검증용 CSV
 (페이지, 좌표, 원문, 유형, 공칭값, 공차, 계측기, 신뢰도, 검토상태)
 
 ## 계측기 규칙 초안 (config/gauge_rules.yaml, 사내 기준서로 교체 예정)
@@ -48,6 +48,7 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - 기본(`default`) 워크스페이스 빌드에는 `online-update` 및 네트워크 크레이트가 컴파일되지 않으며, 릴리스 ZIP(`dist/fastocr-vX.Y.Z-windows-x64.zip`)은 로컬 OCR 모델·DLL·폰트·도면 파일을 포함하지 않는다.
 - 상용 GUI 포터블 실행 파일(`Fast-OCR.exe`)은 release 빌드에서 Windows GUI 서브시스템(`windows_subsystem = "windows"`)으로 컴파일돼 콘솔 창을 띄우지 않으며, 시작 시 `ORT_DISABLE_TELEMETRY`가 비어 있으면 스레드 생성 전 1회 `"1"`로 설정하고 실행 파일 옆 `config/gauge_rules.yaml`과 `assets/`(또는 `local-assets/`)를 자동 탐색한다. 위치 기반 파일 인자 드롭 실행과 창 드래그 앤 드롭(`.tif`/`.tiff`, `.json`, `.yaml`/`.yml`)을 지원한다.
 - 현장에서 바로 실행할 수 있는 포터블 번들은 `scripts/build-portable.ps1`로 `dist/Fast-OCR-Portable-vX.Y.Z-win64/`에 조립하며, `dist/` 전체는 Git 제외(`/.gitignore`) 상태를 유지한다.
+- 입력 전처리(`fastocr-preprocess`)는 매직 바이트 판별로 TIFF(Gray/RGB/RGBA/GrayA/CMYK/CMYKA/YCbCr/Lab/Multiband, 1·2·4·8·16·32·64비트, 부호·부동소수점, PlanarConfiguration=2, FillOrder=2, 팔레트·CCITT·구형 JPEG는 Windows WIC 폴백), 일반 래스터 이미지(`image` + WIC 폴백, 알파 채널 흰 배경 `[255, 255, 255]` 합성 및 EXIF 방향 반영), 멀티페이지 PDF(Windows 내장 `Windows.Data.Pdf` WinRT 오프라인 렌더러, 300 DPI 목표 및 최대 8192px/48MP 상한, 추가 외부 크레이트·네트워크 호출 없음)를 모두 흰 배경의 8비트 RGB 이미지로 정규화한다.
 
 ## 릴리스
 - 태그 vX.Y.Z → CI가 Windows 빌드와 Release 생성(dist)

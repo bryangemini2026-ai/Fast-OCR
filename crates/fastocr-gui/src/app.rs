@@ -115,7 +115,8 @@ impl FastOcrApp {
             note_draft: String::new(),
             draft_key: None,
             status_message: if status_notes.is_empty() {
-                "도면(.tif/.tiff) 또는 검토 결과(results.json)를 열어 작업을 시작하세요.".to_owned()
+                "도면(TIFF/PDF/이미지) 또는 검토 결과(results.json)를 열어 작업을 시작하세요."
+                    .to_owned()
             } else {
                 status_notes.join(" | ")
             },
@@ -169,7 +170,20 @@ impl FastOcrApp {
             return;
         }
         if let Some(path) = FileDialog::new()
+            .add_filter(
+                "모든 도면 파일 (TIFF/PDF/이미지)",
+                &[
+                    "tif", "tiff", "pdf", "png", "jpg", "jpeg", "bmp", "webp", "gif", "ico", "pnm",
+                    "pbm", "pgm", "ppm", "tga", "hdr", "dds", "wdp", "jxr", "heic", "heif", "avif",
+                ],
+            )
             .add_filter("TIFF 도면", &["tif", "tiff"])
+            .add_filter("PDF 문서", &["pdf"])
+            .add_filter(
+                "이미지 파일",
+                &["png", "jpg", "jpeg", "bmp", "webp", "gif", "ico", "tga"],
+            )
+            .add_filter("모든 파일", &["*"])
             .pick_file()
         {
             self.start_tiff_ocr(ctx, path);
@@ -318,7 +332,7 @@ impl FastOcrApp {
                     );
                     self.install_session(session, msg);
                 }
-                Err(err) => self.set_error(format!("TIFF OCR 실패: {err}")),
+                Err(err) => self.set_error(format!("도면 OCR 실패: {err}")),
             }
         }
     }
@@ -653,7 +667,7 @@ impl FastOcrApp {
 
                 if ui
                     .add_enabled(!busy, Button::new("도면 열기"))
-                    .on_hover_text("멀티페이지 .tif/.tiff 도면 열기 (Ctrl+O)")
+                    .on_hover_text("멀티페이지 TIFF · PDF · 이미지 도면 열기 (Ctrl+O)")
                     .clicked()
                 {
                     self.pick_and_open_tiff(ui.ctx());
@@ -1522,7 +1536,7 @@ impl FastOcrApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "멀티페이지 .tif/.tiff 도면에서 치수를 판독하고 계측기(V.C, M.M, R.G, C.G, 줄자, 3차원)를 확인·수정해 PNG/CSV로 저장합니다.",
+                                "TIFF · PDF · PNG · JPG · BMP · WebP 도면에서 치수를 판독하고 계측기(V.C, M.M, R.G, C.G, 줄자, 3차원)를 확인·수정해 PNG/CSV로 저장합니다.",
                             )
                             .color(pal.muted),
                         );
@@ -1539,7 +1553,7 @@ impl FastOcrApp {
                                 ui.vertical_centered(|ui| {
                                     ui.label(
                                         RichText::new(
-                                            "여기에 .tif / .tiff 도면 또는 results.json 파일을 끌어다 놓으세요",
+                                            "여기에 TIFF / PDF / 이미지 도면 또는 results.json 파일을 끌어다 놓으세요",
                                         )
                                         .strong()
                                         .size(15.0),
@@ -1547,9 +1561,9 @@ impl FastOcrApp {
                                     ui.add_space(12.0);
                                     ui.horizontal(|ui| {
                                         let total_w = ui.available_width();
-                                        ui.add_space(((total_w - 340.0) * 0.5).max(0.0));
+                                        ui.add_space(((total_w - 360.0) * 0.5).max(0.0));
                                         let primary = Button::new(
-                                            RichText::new("  도면 파일 열기 (.tif/.tiff)  ")
+                                            RichText::new("  도면 열기 (TIFF/PDF/이미지)  ")
                                                 .strong()
                                                 .size(14.5)
                                                 .color(pal.accent_text),
@@ -1723,7 +1737,7 @@ impl FastOcrApp {
                         {
                             ui.separator();
                             ui.label(
-                                RichText::new("참고: 원본 TIFF 없이 기존 오버레이 PNG에서 열림")
+                                RichText::new("참고: 원본 도면 없이 기존 오버레이 PNG에서 열림")
                                     .size(12.0)
                                     .color(pal.danger),
                             );
@@ -2002,7 +2016,7 @@ impl FastOcrApp {
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(
-                                    "파일을 놓아 열기 (.tif/.tiff, results.json, rules.yaml)",
+                                    "파일을 놓아 열기 (TIFF/PDF/이미지, results.json, rules.yaml)",
                                 )
                                 .strong()
                                 .size(17.0)
@@ -2065,7 +2079,7 @@ impl FastOcrApp {
                         .spacing([18.0, 6.0])
                         .show(ui, |ui| {
                             for (key, desc) in [
-                                ("Ctrl + O", "도면(.tif/.tiff) 열기"),
+                                ("Ctrl + O", "도면(TIFF/PDF/이미지) 열기"),
                                 ("Ctrl + S", "PNG / CSV / JSON 내보내기"),
                                 ("N 또는 Space", "다음 검토 필요(NeedsReview) 항목 이동"),
                                 ("Enter", "선택 항목 확정(Confirmed)"),

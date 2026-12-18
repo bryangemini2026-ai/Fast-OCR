@@ -15,13 +15,13 @@
 
 ## M6 · 확인/수정 데스크톱 GUI (`fastocr-gui`)
 
-[fastocr-gui](crates/fastocr-gui)는 `.tif/.tiff` 도면(백그라운드 오프라인 OCR) 또는 CLI가 생성한 `results.json`을 열어 줌/팬, 치수 클릭 선택, YAML 기반 계측기 수정, 검사 상태(`Auto`/`NeedsReview`/`Confirmed`)·메모 편집, YAML 규칙 재적용, 수정된 오버레이 PNG/CSV/JSON 내보내기를 수행한다.
+[fastocr-gui](crates/fastocr-gui)는 TIFF · PDF · 이미지 도면(백그라운드 오프라인 OCR) 또는 CLI가 생성한 `results.json`을 열어 줌/팬, 치수 클릭 선택, YAML 기반 계측기 수정, 검사 상태(`Auto`/`NeedsReview`/`Confirmed`)·메모 편집, YAML 규칙 재적용, 수정된 오버레이 PNG/CSV/JSON 내보내기를 수행한다.
 [M6 실행 방법과 검증 결과](docs/m6-report.md)
 
 ## M5 · 오버레이 PNG, CSV 및 통합 CLI
 
 [fastocr-render](crates/fastocr-render)는 시스템 `malgun.ttf`를 런타임에 읽어 도면 위에 계측기 배지와 상태 색상을 겹쳐 그린 PNG와 UTF-8 BOM CSV(`페이지,좌표,원문,유형,공칭값,공차,계측기,신뢰도,검토상태`), GUI 연계용 `results.json`을 생성한다.
-[fastocr-cli](crates/fastocr-cli) (`fastocr run`)는 멀티페이지 `.tif/.tiff` 입력부터 전처리·오프라인 OCR·파싱·YAML 규칙 평가·오버레이/CSV/JSON 생성까지 한 번에 실행한다.
+[fastocr-cli](crates/fastocr-cli) (`fastocr run`)는 멀티페이지 TIFF · PDF · 이미지 입력부터 전처리·오프라인 OCR·파싱·YAML 규칙 평가·오버레이/CSV/JSON 생성까지 한 번에 실행한다.
 [M5 실행 방법과 검증 결과](docs/m5-report.md)
 
 ## M4 · YAML 계측기 규칙 엔진
@@ -43,9 +43,9 @@
 `feat/ocr-accuracy-98`에서 PP-OCRv6 Small 타일링 검출, 라인 방향 분류(`pp-lcnet_x1_0_textline_ori`), 한국어 폴백 및 픽셀 위상 지름 검증을 적용해 M0 7/7, M2 14/14, 5페이지 106라벨 벤치마크 104/106(98.11%)을 달성했다.
 [M2 실행 방법과 측정 결과](docs/m2-report.md) · [OCR 인식률 98%+ 고도화 보고서](docs/ocr-accuracy-report.md) · [고정 자산 SHA-256](crates/fastocr-ocr/assets.sha256)
 
-## M1 · 멀티페이지 TIFF 전처리
+## M1 · 멀티페이지 TIFF / 범용 이미지 · PDF 전처리
 
-[fastocr-preprocess](crates/fastocr-preprocess)는 페이지를 순서대로 읽어 방향과 DPI를 처리하고 RGB8로 변환한다.
+[fastocr-preprocess](crates/fastocr-preprocess)는 매직 바이트로 형식을 자동 판별해 TIFF(CMYK·YCbCr·Multiband/GrayA·Lab·Planar·FillOrder=2·팔레트/팩스 WIC 폴백), PNG/JPG/BMP/WebP/GIF 등 일반 이미지, 멀티페이지 PDF(Windows 내장 `Windows.Data.Pdf`)를 순서대로 읽어 방향과 DPI, 흰 배경 알파 합성을 처리하고 RGB8로 변환한다.
 전처리는 단독으로 사용할 수 있으며 모델과 ONNX Runtime이 필요 없다.
 [M1 작업 기록과 재현 절차](docs/m1-report.md) · [Windows CI](.github/workflows/ci.yml) · [진행 상황](PLANS.md)
 

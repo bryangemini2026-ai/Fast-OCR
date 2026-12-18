@@ -65,13 +65,13 @@ pub fn usage_text() -> &'static str {
 Fast-OCR — 도면 치수 OCR 및 계측기 후보 판정 CLI (자동 판정은 참고용)
 
 사용법:
-  fastocr run --input <TIFF>... --output <DIR> [옵션]
+  fastocr run --input <FILE>... --output <DIR> [옵션]
   fastocr update --bundle <DIR> [--target <DIR>] [--verify-only] [--overwrite-config]
   fastocr update --url <HTTPS_URL>
   fastocr --help
 
 run 옵션:
-  --input <PATH>        입력 .tif/.tiff 파일 (다중 지정 시 반복 가능)
+  --input <PATH>        입력 도면 파일(TIFF/PDF/PNG/JPG 등, 다중 지정 시 반복 가능)
   --output <DIR>        출력 디렉터리 (page-NNNN.png, results.csv, results.json)
   --rules <YAML>        계측기 규칙 YAML 경로 (기본값: config/gauge_rules.yaml)
   --assets <DIR>        오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: local-assets)
@@ -92,12 +92,12 @@ update 옵션:
 Fast-OCR — 도면 치수 OCR 및 계측기 후보 판정 CLI (자동 판정은 참고용)
 
 사용법:
-  fastocr run --input <TIFF>... --output <DIR> [옵션]
+  fastocr run --input <FILE>... --output <DIR> [옵션]
   fastocr update --bundle <DIR> [--target <DIR>] [--verify-only] [--overwrite-config]
   fastocr --help
 
 run 옵션:
-  --input <PATH>        입력 .tif/.tiff 파일 (다중 지정 시 반복 가능)
+  --input <PATH>        입력 도면 파일(TIFF/PDF/PNG/JPG 등, 다중 지정 시 반복 가능)
   --output <DIR>        출력 디렉터리 (page-NNNN.png, results.csv, results.json)
   --rules <YAML>        계측기 규칙 YAML 경로 (기본값: config/gauge_rules.yaml)
   --assets <DIR>        오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: local-assets)
@@ -176,7 +176,7 @@ fn parse_run_args(mut iter: impl Iterator<Item = OsString>) -> Result<Command> {
     }
 
     if inputs.is_empty() {
-        bail!("--input <TIFF>를 하나 이상 지정하세요.");
+        bail!("--input <FILE>를 하나 이상 지정하세요.");
     }
     let output_dir = output_dir.context("--output <DIR>를 지정하세요.")?;
 
@@ -405,7 +405,7 @@ fn process_single_document(
     target_dir: &Path,
 ) -> Result<DocumentSummary> {
     let file = File::open(input_path)
-        .with_context(|| format!("입력 TIFF를 열 수 없습니다: {}", input_path.display()))?;
+        .with_context(|| format!("입력 도면 파일을 열 수 없습니다: {}", input_path.display()))?;
     let mut guard = CleanupGuard::new();
     guard.ensure_dir(target_dir)?;
 
@@ -420,7 +420,7 @@ fn process_single_document(
         let page = page_result?;
         let regions = engine
             .recognize(&page.image)
-            .with_context(|| format!("TIFF {}페이지 OCR 실패", page.number))?;
+            .with_context(|| format!("{}페이지 OCR 실패", page.number))?;
 
         let parsed_dims: Vec<ParsedDimension<'_>> = regions
             .iter()

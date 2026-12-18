@@ -26,7 +26,7 @@ Fast-OCR GUI — 도면 치수 및 계측기 확인/수정 데스크톱 도구 (
   Fast-OCR [도면파일 또는 results.json] [옵션]
 
 옵션:
-  --open <PATH>     시작 시 열 .tif/.tiff 또는 results.json 경로
+  --open <PATH>     시작 시 열 도면(TIFF/PDF/이미지) 또는 results.json 경로
   --rules <YAML>    계측기 규칙 YAML 경로 (기본값: 실행파일 옆 config/gauge_rules.yaml)
   --assets <DIR>    오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: assets 또는 local-assets)
   --font <TTF>      한글 UI·오버레이용 TrueType 폰트 (기본값: 시스템 malgun.ttf)

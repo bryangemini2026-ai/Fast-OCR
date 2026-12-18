@@ -368,3 +368,87 @@ fn portable_defaults_positional_open_and_workflow_helpers() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+fn minimal_two_page_pdf() -> Vec<u8> {
+    let p1 = "q 0 0 0 rg 10 10 180 80 re f Q\n";
+    let p2 = "q 0 0 0 rg 10 10 80 180 re f Q\n";
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n".to_owned(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R >>\nendobj\n".to_owned(),
+        "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Contents 6 0 R >>\nendobj\n".to_owned(),
+        format!("5 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n", p1.len(), p1),
+        format!("6 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n", p2.len(), p2),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for obj in &objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj.as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn session_opens_png_and_pdf_and_roundtrips_results_json() {
+    let dir = fresh_temp_dir("png-pdf-gui");
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let font = load_test_font();
+
+    let png_path = dir.join("single.png");
+    let png = RgbImage::from_pixel(600, 400, image::Rgb([255, 255, 255]));
+    png.save(&png_path).unwrap();
+    let mut png_session =
+        ReviewSession::from_tiff(&png_path, rules_path.clone(), &rules, &MockEngine::new())
+            .unwrap();
+    assert_eq!(png_session.raw_pages.len(), 1);
+    assert!(png_session.has_clean_base_images);
+    let png_out = dir.join("png_out");
+    png_session.export_to_dir(&png_out, &font, false).unwrap();
+    let reopened_png =
+        ReviewSession::from_results_json(&png_out.join("results.json"), rules_path.clone(), &rules)
+            .unwrap();
+    assert!(reopened_png.has_clean_base_images);
+
+    #[cfg(windows)]
+    {
+        let pdf_path = dir.join("multi.pdf");
+        fs::write(&pdf_path, minimal_two_page_pdf()).unwrap();
+        let mut visited = Vec::new();
+        let mut pdf_session = ReviewSession::from_tiff_with_progress(
+            &pdf_path,
+            rules_path.clone(),
+            &rules,
+            &MockEngine::new(),
+            |p| visited.push(p),
+        )
+        .unwrap();
+        assert_eq!(visited, vec![1, 2]);
+        assert_eq!(pdf_session.raw_pages.len(), 2);
+        let pdf_out = dir.join("pdf_out");
+        pdf_session.export_to_dir(&pdf_out, &font, false).unwrap();
+        let reopened_pdf =
+            ReviewSession::from_results_json(&pdf_out.join("results.json"), rules_path, &rules)
+                .unwrap();
+        assert_eq!(reopened_pdf.raw_pages.len(), 2);
+        assert!(reopened_pdf.has_clean_base_images);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

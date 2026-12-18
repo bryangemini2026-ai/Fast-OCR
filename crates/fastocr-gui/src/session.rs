@@ -87,7 +87,7 @@ impl ReviewSession {
         F: FnMut(usize),
     {
         let file = File::open(tiff_path)
-            .with_context(|| format!("TIFF 파일을 열 수 없습니다: {}", tiff_path.display()))?;
+            .with_context(|| format!("도면 파일을 열 수 없습니다: {}", tiff_path.display()))?;
 
         let mut raw_pages = Vec::new();
         let mut page_annotations = Vec::new();
@@ -97,7 +97,7 @@ impl ReviewSession {
             on_progress(page.number);
             let regions = engine
                 .recognize(&page.image)
-                .with_context(|| format!("TIFF {}페이지 OCR 실패", page.number))?;
+                .with_context(|| format!("도면 {}페이지 OCR 실패", page.number))?;
 
             let parsed_dims: Vec<ParsedDimension<'_>> = regions
                 .iter()
@@ -704,7 +704,7 @@ fn load_pages_for_document(
         let img_path = base_dir.join(rel);
         let dyn_img = image::open(&img_path).with_context(|| {
             format!(
-                "원본 TIFF({}) 및 페이지 이미지({})를 모두 열 수 없습니다",
+                "원본 도면({}) 및 페이지 이미지({})를 모두 열 수 없습니다",
                 document.source_file,
                 img_path.display()
             )
