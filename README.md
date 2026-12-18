@@ -1,8 +1,14 @@
 # Fast-OCR
 
+## M2 · 오프라인 멀티페이지 OCR
+
+[fastocr-ocr](crates/fastocr-ocr)는 `OcrEngine`을 통해 TIFF 페이지별 텍스트와 픽셀 좌표, 검출·인식 신뢰도를 반환한다.
+검증 예제 `ocr_tiff`는 로컬 자산만 사용하며 모든 페이지가 성공한 뒤 JSON을 출력한다.
+[M2 실행 방법과 측정 결과](docs/m2-report.md) · [고정 자산 SHA-256](crates/fastocr-ocr/assets.sha256)
+
 ## M1 · 멀티페이지 TIFF 전처리
 
-루트의 `m0-spike`와 [fastocr-preprocess](crates/fastocr-preprocess)를 하나의 Cargo workspace에서 검사한다.
+[fastocr-preprocess](crates/fastocr-preprocess)는 페이지를 순서대로 읽어 방향과 DPI를 처리하고 RGB8로 변환한다.
 전처리는 단독으로 사용할 수 있으며 모델과 ONNX Runtime이 필요 없다.
 [M1 작업 기록과 재현 절차](docs/m1-report.md) · [Windows CI](.github/workflows/ci.yml) · [진행 상황](PLANS.md)
 
