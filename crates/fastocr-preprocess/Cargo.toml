@@ -6,9 +6,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-image = { workspace = true, features = ["bmp", "dds", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "tga", "webp"] }
+fax.workspace = true
+flate2.workspace = true
+image = { workspace = true, features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "tga", "webp"] }
 thiserror.workspace = true
 tiff.workspace = true
+weezl.workspace = true
+zune-jpeg.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

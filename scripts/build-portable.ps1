@@ -85,13 +85,13 @@ Fast-OCR Portable v$Version (Windows x64 오프라인 전용)
 
 1. 바로 실행하기
    - `Fast-OCR.exe` 를 더블클릭하면 바로 실행됩니다. (설치·인터넷 연결 불필요)
-   - TIFF(모든 픽셀 형식/압축), 멀티페이지 PDF, PNG/JPG/BMP/WebP 등 도면 파일 또는
+   - TIFF(모든 픽셀 형식/압축: Lab·YCbCr·팔레트·CCITT 팩스 등), 멀티페이지 PDF(암호 보호 시 입력 창 지원), PNG/JPG/BMP/WebP/EXR 등 도면 파일 또는
      기존 results.json 파일을 창 위로 끌어다 놓거나 `도면 열기` 버튼으로 선택하세요.
    - 탐색기에서 도면 파일을 `Fast-OCR.exe` 아이콘 위로 드래그해도 바로 열립니다.
 
 2. 폴더 구성
    - Fast-OCR.exe                 데스크톱 도면 계측기 검토 GUI
-   - fastocr.exe                  배치 처리 및 오프라인 업데이트용 CLI
+   - fastocr.exe                  배치 처리(`--pdf-password <암호>` 지원) 및 오프라인 업데이트용 CLI
    - config\gauge_rules.yaml      사내 계측기 판정 규칙 (메모장 등으로 편집 후 GUI에서 `재적용`)
    - assets\                      오프라인 OCR 모델(PP-OCRv6/v5)·사전·ONNX Runtime DLL
    - THIRD_PARTY_LICENSES.md      포함된 오픈소스 라이선스 고지

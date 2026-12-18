@@ -30,7 +30,7 @@ use windows::{
             WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
         },
     },
-    core::{PCWSTR, w},
+    core::{HSTRING, PCWSTR, w},
 };
 
 use crate::{
@@ -41,7 +41,8 @@ use crate::{
 const PDF_TARGET_DPI: f64 = 300.0;
 const PDF_MAX_SIDE_PX: f64 = 8192.0;
 const PDF_MAX_PIXELS: f64 = 48_000_000.0;
-const ERROR_WRONG_PASSWORD_HRESULT: u32 = 0x8007_0056;
+const ERROR_INVALID_PASSWORD_HRESULT: u32 = 0x8007_0056;
+const ERROR_WRONG_PASSWORD_HRESULT: u32 = 0x8007_052B;
 
 struct ComGuard {
     should_uninit: bool,
@@ -305,7 +306,10 @@ fn read_wic_orientation_tag(frame: &IWICBitmapFrameDecode) -> Option<u16> {
 }
 
 /// Render all pages of a PDF via built-in `Windows.Data.Pdf` onto white paper.
-pub(crate) fn pdf_pages(bytes: Vec<u8>) -> Result<Receiver<Result<Page, PageError>>, PageError> {
+pub(crate) fn pdf_pages(
+    bytes: Vec<u8>,
+    password: Option<String>,
+) -> Result<Receiver<Result<Page, PageError>>, PageError> {
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<u32, DecodeError>>(1);
     let (page_tx, page_rx) = mpsc::sync_channel::<Result<Page, PageError>>(1);
 
@@ -319,7 +323,7 @@ pub(crate) fn pdf_pages(bytes: Vec<u8>) -> Result<Receiver<Result<Page, PageErro
             }
         };
 
-        let (stream, doc, page_count) = match open_winrt_pdf(&bytes) {
+        let (stream, doc, page_count) = match open_winrt_pdf(&bytes, password.as_deref()) {
             Ok(opened) => opened,
             Err(err) => {
                 let _ = init_tx.send(Err(err));
@@ -371,6 +375,7 @@ pub(crate) fn pdf_pages(bytes: Vec<u8>) -> Result<Receiver<Result<Page, PageErro
 
 fn open_winrt_pdf(
     bytes: &[u8],
+    password: Option<&str>,
 ) -> Result<(InMemoryRandomAccessStream, PdfDocument, u32), DecodeError> {
     let stream = InMemoryRandomAccessStream::new()
         .map_err(|e| DecodeError::Pdf(format!("PDF 메모리 스트림 생성 실패: {e}")))?;
@@ -397,12 +402,25 @@ fn open_winrt_pdf(
         .Seek(0)
         .map_err(|e| DecodeError::Pdf(format!("PDF 스트림 되감기 실패: {e}")))?;
 
-    let doc = PdfDocument::LoadFromStreamAsync(&stream)
+    let load_op = if let Some(pw) = password {
+        let hpw = HSTRING::from(pw);
+        PdfDocument::LoadFromStreamWithPasswordAsync(&stream, &hpw)
+    } else {
+        PdfDocument::LoadFromStreamAsync(&stream)
+    };
+    let doc = load_op
         .map_err(|e| DecodeError::Pdf(format!("PDF 문서 로드 시작 실패: {e}")))?
         .join()
         .map_err(|e| {
-            if e.code().0 as u32 == ERROR_WRONG_PASSWORD_HRESULT {
-                DecodeError::Pdf("암호로 보호된 PDF는 열 수 없습니다".to_owned())
+            if matches!(
+                e.code().0 as u32,
+                ERROR_INVALID_PASSWORD_HRESULT | ERROR_WRONG_PASSWORD_HRESULT
+            ) {
+                if password.is_some() {
+                    DecodeError::WrongPassword
+                } else {
+                    DecodeError::PasswordRequired
+                }
             } else {
                 DecodeError::Pdf(format!("PDF 문서를 열 수 없습니다: {e}"))
             }

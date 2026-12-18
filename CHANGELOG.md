@@ -6,7 +6,7 @@
 
 ### 추가 (Added)
 - **M0 · 단일 도면 OCR 스파이크 (`m0-spike`)**: Windows x64 CPU 오프라인 `oar-ocr` 실행 및 합성 도면 측정 기준 수립.
-- **M1 · 범용 도면 전처리 (`fastocr-preprocess`)**: 주 디렉터리 순서 순회, TIFF 전 픽셀/레이아웃 형식(1/2/4/8/16/32/64비트, GrayA/Multiband/RGBA16 흰색 합성, CMYK/CMYKA/YCbCr/Lab, Planar=2, FillOrder=2, 팔레트/팩스 등 Windows WIC 폴백), 일반 래스터 이미지(PNG/JPG/BMP/WebP/GIF/ICO/PNM/TGA/HDR/DDS/FF + WIC 폴백), 멀티페이지 PDF(Windows 내장 `Windows.Data.Pdf`, 300 DPI 목표·오프라인), EXIF 방향·DPI 처리, 과대·손상 파일 조기 중단.
+- **M1 · 범용 도면 전처리 (`fastocr-preprocess`)**: 주 디렉터리 순서 순회, 순수 Rust raw IFD 디코더(`tiff_raw`) + Windows WIC 폴백을 통한 TIFF 전 픽셀/색공간/압축 형식(`CIELab`/`IccLab`/`ItuLab`, 서브샘플 `YCbCr`, `WhiteIsZero`+알파, 1/2/4/8/10/12/14/16/32/64비트 및 불균일 비트 깊이, GrayA/Multiband/RGBA16 흰색 합성, CMYK/CMYKA, `ColorMap` 팔레트, `TransparencyMask`, Planar=2, FillOrder=2, LZW/Deflate/PackBits/JPEG/CCITT 1D·G3·G4, Predictor=2), 일반 래스터 이미지(PNG/JPG/BMP/WebP/GIF/ICO/PNM/TGA/HDR/EXR/DDS/FF + WIC 폴백), 멀티페이지 PDF(Windows 내장 `Windows.Data.Pdf` + 비-Windows `pdftoppm` 오프라인 폴백, 암호 보호 PDF `--pdf-password`/GUI 암호 창, 300 DPI 목표·오프라인), EXIF 방향·DPI 처리, 과대·손상 파일 조기 중단.
 - **M2 + 98%+ 고도화 · 오프라인 OCR 어댑터 (`fastocr-ocr`)**: `OcrEngine` 트레이트 뒤에 `oar-ocr 0.12.0` + `ort 2.0.0-rc.15` 격리, 7개 로컬 모델/사전/DLL의 SHA-256 검증, `ORT_DISABLE_TELEMETRY=1` 필수 확인, PP-OCRv6 Small 타일링 검출·라인 방향 회전 인식·한국어 폴백·픽셀 위상 지름 기호 검증으로 합성 5페이지 106라벨 104/106(98.11%) 달성.
 - **M3 · 보수적 치수 파서 (`fastocr-parse`)**: 자동 문자 보정 없이 길이·지름·반지름·모따기·각도·나사·GD&T·일반공차 파싱, 검출·인식 신뢰도(0.80) 독립 검사 및 검토 사유 분류(테스트 71개).
 - **M4 · YAML 계측기 규칙 엔진 (`fastocr-rules`, `config/gauge_rules.yaml`)**: 코드 하드코딩 없이 YAML 우선순위 규칙(`유형 > 대형 일반공차 > 공차폭`) 및 페이지 일반공차 충돌 감지로 `Auto` / `NeedsReview` 판정.

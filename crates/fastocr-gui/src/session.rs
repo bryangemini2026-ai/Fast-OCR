@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::OcrEngine;
 use fastocr_parse::{ParsedDimension, ReviewReason, parse_dimension};
-use fastocr_preprocess::pages;
+use fastocr_preprocess::{pages, pages_with_password};
 use fastocr_render::{
     AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus, PageAnnotation, Point,
     RenderOptions, render_page_overlay, write_csv_file,
@@ -75,12 +75,34 @@ impl ReviewSession {
         Self::from_tiff_with_progress(tiff_path, rules_path, rules, engine, |_| {})
     }
 
-    /// Decode a multipage TIFF while reporting 1-based page numbers before recognizing each page.
+    /// Decode a multipage TIFF/PDF/image while reporting 1-based page numbers before recognizing each page.
     pub fn from_tiff_with_progress<F>(
         tiff_path: &Path,
         rules_path: PathBuf,
         rules: &RuleEngine,
         engine: &dyn OcrEngine,
+        on_progress: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(usize),
+    {
+        Self::from_tiff_with_progress_and_password(
+            tiff_path,
+            rules_path,
+            rules,
+            engine,
+            None,
+            on_progress,
+        )
+    }
+
+    /// Decode a multipage TIFF/PDF/image with an optional PDF password while reporting 1-based page numbers.
+    pub fn from_tiff_with_progress_and_password<F>(
+        tiff_path: &Path,
+        rules_path: PathBuf,
+        rules: &RuleEngine,
+        engine: &dyn OcrEngine,
+        pdf_password: Option<&str>,
         mut on_progress: F,
     ) -> Result<Self>
     where
@@ -92,7 +114,7 @@ impl ReviewSession {
         let mut raw_pages = Vec::new();
         let mut page_annotations = Vec::new();
 
-        for page_result in pages(file)? {
+        for page_result in pages_with_password(file, pdf_password)? {
             let page = page_result?;
             on_progress(page.number);
             let regions = engine

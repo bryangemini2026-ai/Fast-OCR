@@ -1,4 +1,5 @@
-//! Decode drawings (all TIFF pixel formats, raster images, and Windows PDFs) one page at a time.
+//! Decode drawings (all TIFF pixel formats, raster images, and PDFs) one page at a time.
+mod tiff_raw;
 #[cfg(windows)]
 mod win_native;
 
@@ -65,6 +66,10 @@ pub enum DecodeError {
     Pdf(String),
     #[error("input file exceeds size limit ({0} bytes)")]
     FileTooLarge(u64),
+    #[error("암호로 보호된 PDF입니다. 암호를 입력해 주세요.")]
+    PasswordRequired,
+    #[error("PDF 암호가 올바르지 않습니다.")]
+    WrongPassword,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +107,11 @@ impl<R: Seek> Seek for SharedReader<R> {
     }
 }
 
-#[cfg(windows)]
-type PageStreamStart = (Result<Page, PageError>, Receiver<Result<Page, PageError>>);
+enum FallbackPages {
+    Decoded(Vec<Page>),
+    #[cfg(windows)]
+    Wic(Box<Page>, Receiver<Result<Page, PageError>>),
+}
 
 enum PageIter<R: Read + Seek> {
     Tiff {
@@ -111,10 +119,12 @@ enum PageIter<R: Read + Seek> {
         shared: SharedReader<R>,
         number: usize,
         done: bool,
+        raw_iter: Option<std::vec::IntoIter<Page>>,
         #[cfg(windows)]
         wic_rx: Option<Receiver<Result<Page, PageError>>>,
     },
     Single(Option<Result<Page, PageError>>),
+    List(std::vec::IntoIter<Result<Page, PageError>>),
     #[cfg(windows)]
     Channel {
         first: Option<Result<Page, PageError>>,
@@ -129,6 +139,7 @@ impl<R: Read + Seek> Iterator for PageIter<R> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Single(slot) => slot.take(),
+            Self::List(iter) => iter.next(),
             #[cfg(windows)]
             Self::Channel { first, rx, done } => {
                 if *done {
@@ -158,11 +169,17 @@ impl<R: Read + Seek> Iterator for PageIter<R> {
                 shared,
                 number,
                 done,
+                raw_iter,
                 #[cfg(windows)]
                 wic_rx,
             } => {
-                #[cfg(not(windows))]
-                let _ = shared;
+                if let Some(iter) = raw_iter.as_mut() {
+                    let next_item = iter.next().map(Ok);
+                    if next_item.is_none() {
+                        *done = true;
+                    }
+                    return next_item;
+                }
 
                 #[cfg(windows)]
                 if let Some(rx) = wic_rx.as_ref() {
@@ -195,25 +212,25 @@ impl<R: Read + Seek> Iterator for PageIter<R> {
                         Some(Ok(page))
                     }
                     Err(err) => {
-                        #[cfg(windows)]
-                        if is_wic_fallback_eligible(&err)
-                            && let Some((page_res, rx)) =
-                                try_wic_tiff_fallback(shared, current_page)
-                        {
-                            match page_res {
-                                Ok(page) => {
-                                    *wic_rx = Some(rx);
-                                    return Some(Ok(page));
-                                }
-                                Err(wic_err) => {
-                                    if matches!(
-                                        wic_err.source,
-                                        DecodeError::TooLarge(..) | DecodeError::Orientation(_)
-                                    ) {
-                                        *done = true;
-                                        return Some(Err(wic_err));
+                        if is_fallback_eligible(&err) {
+                            match try_tiff_fallback(shared, current_page) {
+                                Ok(Some(FallbackPages::Decoded(pages_vec))) => {
+                                    let mut it = pages_vec.into_iter();
+                                    if let Some(first_page) = it.next() {
+                                        *raw_iter = Some(it);
+                                        return Some(Ok(first_page));
                                     }
                                 }
+                                #[cfg(windows)]
+                                Ok(Some(FallbackPages::Wic(first_page, rx))) => {
+                                    *wic_rx = Some(rx);
+                                    return Some(Ok(*first_page));
+                                }
+                                Err(fatal_err) => {
+                                    *done = true;
+                                    return Some(Err(fatal_err));
+                                }
+                                Ok(None) => {}
                             }
                         }
                         *done = true;
@@ -230,12 +247,20 @@ impl<R: Read + Seek> Iterator for PageIter<R> {
 
 /// Decode in file order (TIFF, PDF, or raster images). A damaged page returns one error and ends iteration.
 pub fn pages<R: Read + Seek>(
+    reader: R,
+) -> Result<impl Iterator<Item = Result<Page, PageError>>, PageError> {
+    pages_with_password(reader, None)
+}
+
+/// Decode in file order with an optional PDF user/owner password.
+pub fn pages_with_password<R: Read + Seek>(
     mut reader: R,
+    password: Option<&str>,
 ) -> Result<impl Iterator<Item = Result<Page, PageError>>, PageError> {
     let kind = sniff_container(&mut reader).map_err(|source| PageError { page: 1, source })?;
     match kind {
         ContainerKind::Tiff => open_tiff_pages(reader),
-        ContainerKind::Pdf => open_pdf_pages(reader),
+        ContainerKind::Pdf => open_pdf_pages(reader, password),
         ContainerKind::Raster => open_raster_pages(reader),
     }
 }
@@ -281,21 +306,34 @@ fn open_tiff_pages<R: Read + Seek>(reader: R) -> Result<PageIter<R>, PageError> 
             shared,
             number: 0,
             done: false,
+            raw_iter: None,
             #[cfg(windows)]
             wic_rx: None,
         }),
         Err(err) => {
             let source = DecodeError::Tiff(err);
-            #[cfg(windows)]
-            if is_wic_fallback_eligible(&source)
-                && let Some((first_res, rx)) = try_wic_tiff_fallback(&shared, 1)
+            if is_fallback_eligible(&source)
+                && let Some(fallback) = try_tiff_fallback(&shared, 1)?
             {
-                let page = first_res?;
-                return Ok(PageIter::Channel {
-                    first: Some(Ok(page)),
-                    rx,
-                    done: false,
-                });
+                match fallback {
+                    FallbackPages::Decoded(pages_vec) => {
+                        return Ok(PageIter::List(
+                            pages_vec
+                                .into_iter()
+                                .map(Ok)
+                                .collect::<Vec<_>>()
+                                .into_iter(),
+                        ));
+                    }
+                    #[cfg(windows)]
+                    FallbackPages::Wic(first_page, rx) => {
+                        return Ok(PageIter::Channel {
+                            first: Some(Ok(*first_page)),
+                            rx,
+                            done: false,
+                        });
+                    }
+                }
             }
             Err(PageError { page: 1, source })
         }
@@ -303,9 +341,12 @@ fn open_tiff_pages<R: Read + Seek>(reader: R) -> Result<PageIter<R>, PageError> 
 }
 
 #[cfg(windows)]
-fn open_pdf_pages<R: Read + Seek>(mut reader: R) -> Result<PageIter<R>, PageError> {
+fn open_pdf_pages<R: Read + Seek>(
+    mut reader: R,
+    password: Option<&str>,
+) -> Result<PageIter<R>, PageError> {
     let bytes = read_bounded_bytes(&mut reader).map_err(|source| PageError { page: 1, source })?;
-    let rx = win_native::pdf_pages(bytes)?;
+    let rx = win_native::pdf_pages(bytes, password.map(str::to_owned))?;
     Ok(PageIter::Channel {
         first: None,
         rx,
@@ -314,11 +355,92 @@ fn open_pdf_pages<R: Read + Seek>(mut reader: R) -> Result<PageIter<R>, PageErro
 }
 
 #[cfg(not(windows))]
-fn open_pdf_pages<R: Read + Seek>(_reader: R) -> Result<PageIter<R>, PageError> {
-    Err(PageError {
+fn open_pdf_pages<R: Read + Seek>(
+    mut reader: R,
+    password: Option<&str>,
+) -> Result<PageIter<R>, PageError> {
+    use std::process::Command;
+
+    let bytes = read_bounded_bytes(&mut reader).map_err(|source| PageError { page: 1, source })?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("fastocr-pdf-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| PageError {
         page: 1,
-        source: DecodeError::Pdf("PDF 렌더링은 현재 Windows 환경에서만 지원됩니다".to_owned()),
-    })
+        source: DecodeError::Pdf(format!("PDF 임시 폴더 생성 실패: {e}")),
+    })?;
+    struct TmpCleanup(std::path::PathBuf);
+    impl Drop for TmpCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = TmpCleanup(tmp_dir.clone());
+    let in_pdf = tmp_dir.join("input.pdf");
+    std::fs::write(&in_pdf, &bytes).map_err(|e| PageError {
+        page: 1,
+        source: DecodeError::Pdf(format!("PDF 임시 저장 실패: {e}")),
+    })?;
+
+    let prefix = tmp_dir.join("page");
+    let mut cmd = Command::new("pdftoppm");
+    cmd.arg("-png").arg("-r").arg("300");
+    if let Some(pw) = password {
+        cmd.arg("-upw").arg(pw);
+    }
+    cmd.arg(&in_pdf).arg(&prefix);
+    let output = cmd.output().map_err(|e| PageError {
+        page: 1,
+        source: DecodeError::Pdf(format!(
+            "비-Windows 환경에서는 오프라인 Poppler(`pdftoppm`)가 필요합니다: {e}"
+        )),
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let source = if stderr.to_ascii_lowercase().contains("password") {
+            if password.is_some() {
+                DecodeError::WrongPassword
+            } else {
+                DecodeError::PasswordRequired
+            }
+        } else {
+            DecodeError::Pdf(format!("pdftoppm 실패: {}", stderr.trim()))
+        };
+        return Err(PageError { page: 1, source });
+    }
+
+    let mut png_files: Vec<std::path::PathBuf> = std::fs::read_dir(&tmp_dir)
+        .map_err(|e| PageError {
+            page: 1,
+            source: DecodeError::Pdf(format!("렌더 결과 탐색 실패: {e}")),
+        })?
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
+        .collect();
+    png_files.sort();
+    if png_files.is_empty() {
+        return Err(PageError {
+            page: 1,
+            source: DecodeError::Pdf("페이지가 없는 PDF입니다".to_owned()),
+        });
+    }
+
+    let mut rendered = Vec::with_capacity(png_files.len());
+    for (idx, png_path) in png_files.iter().enumerate() {
+        let dyn_img = image::open(png_path).map_err(|e| PageError {
+            page: idx + 1,
+            source: DecodeError::Pdf(format!("PDF {}페이지 PNG 로드 실패: {e}", idx + 1)),
+        })?;
+        rendered.push(Ok(Page {
+            number: idx + 1,
+            image: dynamic_to_rgb8_on_white(dyn_img),
+            dpi: Some((300.0, 300.0)),
+            source_orientation: Orientation::NoTransforms,
+        }));
+    }
+    Ok(PageIter::List(rendered.into_iter()))
 }
 
 fn open_raster_pages<R: Read + Seek>(mut reader: R) -> Result<PageIter<R>, PageError> {
@@ -449,26 +571,58 @@ pub(crate) fn dynamic_to_rgb8_on_white(image: DynamicImage) -> RgbImage {
     }
 }
 
-#[cfg(windows)]
-fn is_wic_fallback_eligible(err: &DecodeError) -> bool {
+fn is_fallback_eligible(err: &DecodeError) -> bool {
     matches!(
         err,
         DecodeError::Unsupported(_)
             | DecodeError::Layout
-            | DecodeError::Tiff(TiffError::UnsupportedError(_))
+            | DecodeError::Tiff(TiffError::UnsupportedError(_) | TiffError::FormatError(_))
     )
 }
 
-#[cfg(windows)]
-fn try_wic_tiff_fallback<R: Read + Seek>(
+fn try_tiff_fallback<R: Read + Seek>(
     shared: &SharedReader<R>,
     start_page: usize,
-) -> Option<PageStreamStart> {
+) -> Result<Option<FallbackPages>, PageError> {
     let mut reader = shared.clone();
-    let bytes = read_bounded_bytes(&mut reader).ok()?;
-    let rx = win_native::wic_pages_from_page(bytes, start_page).ok()?;
-    let first = rx.recv().ok()?;
-    Some((first, rx))
+    let Ok(bytes) = read_bounded_bytes(&mut reader) else {
+        return Ok(None);
+    };
+
+    match tiff_raw::decode_tiff_pages_from(&bytes, start_page) {
+        Ok(pages_vec) if !pages_vec.is_empty() => {
+            return Ok(Some(FallbackPages::Decoded(pages_vec)));
+        }
+        Err(err)
+            if matches!(
+                err.source,
+                DecodeError::TooLarge(..) | DecodeError::Orientation(_)
+            ) =>
+        {
+            return Err(err);
+        }
+        _ => {}
+    }
+
+    #[cfg(windows)]
+    if let Ok(rx) = win_native::wic_pages_from_page(bytes, start_page)
+        && let Ok(first_res) = rx.recv()
+    {
+        match first_res {
+            Ok(page) => return Ok(Some(FallbackPages::Wic(Box::new(page), rx))),
+            Err(wic_err)
+                if matches!(
+                    wic_err.source,
+                    DecodeError::TooLarge(..) | DecodeError::Orientation(_)
+                ) =>
+            {
+                return Err(wic_err);
+            }
+            Err(_) => {}
+        }
+    }
+
+    Ok(None)
 }
 
 fn read_page<R: Read + Seek>(decoder: &mut Decoder<R>, number: usize) -> Result<Page, DecodeError> {
@@ -508,6 +662,28 @@ fn read_pixels<R: Read + Seek>(
     height: u32,
 ) -> Result<DynamicImage, DecodeError> {
     let color = decoder.colortype()?;
+    let photometric = decoder
+        .find_tag_unsigned::<u16>(Tag::PhotometricInterpretation)
+        .ok()
+        .flatten();
+    let route_to_raw = matches!(photometric, Some(8..=10))
+        || (photometric == Some(0)
+            && matches!(color, ColorType::GrayA(_) | ColorType::Multiband { .. }))
+        || (photometric == Some(6)
+            && decoder
+                .find_tag_unsigned::<u16>(Tag::Compression)
+                .ok()
+                .flatten()
+                != Some(7)
+            && decoder
+                .find_tag_unsigned_vec::<u16>(Tag::Unknown(530))
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(&[1, 1]));
+    if route_to_raw {
+        return Err(DecodeError::Layout);
+    }
     let mut data = DecodingResult::U8(Vec::new());
     let layout = decoder.read_image_to_buffer(&mut data)?;
 
@@ -736,7 +912,7 @@ fn samples_to_u8(data: DecodingResult) -> (usize, Vec<u8>) {
     }
 }
 
-fn float_to_u8(value: f64) -> u8 {
+pub(crate) fn float_to_u8(value: f64) -> u8 {
     if !value.is_finite() {
         return 0;
     }
@@ -750,7 +926,7 @@ pub(crate) fn on_white(rgba: &RgbaImage, premultiplied: bool) -> RgbImage {
     })
 }
 
-fn composite_channel_on_white(channel: u8, alpha: u8, premultiplied: bool) -> u8 {
+pub(crate) fn composite_channel_on_white(channel: u8, alpha: u8, premultiplied: bool) -> u8 {
     let fg = if premultiplied {
         channel
     } else {
@@ -821,7 +997,7 @@ fn cmyka_to_rgb(
     RgbImage::from_raw(width, height, out).ok_or(DecodeError::Layout)
 }
 
-fn cmyk_pixel_to_rgb(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
+pub(crate) fn cmyk_pixel_to_rgb(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
     let inv_k = 255 - u16::from(k);
     [c, m, y].map(|ink| (((255 - u16::from(ink)) * inv_k + 127) / 255) as u8)
 }
@@ -849,6 +1025,43 @@ fn ycbcr_to_rgb(width: u32, height: u32, samples: &[u8]) -> Result<RgbImage, Dec
     RgbImage::from_raw(width, height, out).ok_or(DecodeError::Layout)
 }
 
+pub(crate) fn lab_star_to_srgb(l_star: f64, a_star: f64, b_star: f64) -> [u8; 3] {
+    let fy = (l_star + 16.0) / 116.0;
+    let fx = fy + a_star / 500.0;
+    let fz = fy - b_star / 200.0;
+    let lab_inv = |t: f64| {
+        let delta = 6.0 / 29.0;
+        if t > delta {
+            t.powi(3)
+        } else {
+            3.0 * delta * delta * (t - 4.0 / 29.0)
+        }
+    };
+    // D50 illuminant white point -> Bradford adaptation to D65 -> linear sRGB
+    let x50 = 0.964_22 * lab_inv(fx);
+    let y50 = 1.000_00 * lab_inv(fy);
+    let z50 = 0.825_21 * lab_inv(fz);
+
+    let x65 = 0.955_576_6 * x50 - 0.023_039_3 * y50 + 0.063_163_6 * z50;
+    let y65 = -0.028_289_5 * x50 + 1.009_941_6 * y50 + 0.021_007_7 * z50;
+    let z65 = 0.012_298_2 * x50 - 0.020_483_0 * y50 + 1.329_909_8 * z50;
+
+    let r_lin = 3.240_454_2 * x65 - 1.537_138_5 * y65 - 0.498_531_4 * z65;
+    let g_lin = -0.969_266_0 * x65 + 1.876_010_8 * y65 + 0.041_556_0 * z65;
+    let b_lin = 0.055_643_4 * x65 - 0.204_025_9 * y65 + 1.057_225_2 * z65;
+
+    let gamma = |c: f64| -> u8 {
+        let clamped = c.clamp(0.0, 1.0);
+        let srgb = if clamped <= 0.003_130_8 {
+            12.92 * clamped
+        } else {
+            1.055 * clamped.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    [gamma(r_lin), gamma(g_lin), gamma(b_lin)]
+}
+
 fn lab_to_rgb(width: u32, height: u32, samples: &[u8]) -> Result<RgbImage, DecodeError> {
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -862,41 +1075,7 @@ fn lab_to_rgb(width: u32, height: u32, samples: &[u8]) -> Result<RgbImage, Decod
         let l_star = f64::from(lc) * (100.0 / 255.0);
         let a_star = f64::from(ac) - 128.0;
         let b_star = f64::from(bc) - 128.0;
-
-        let fy = (l_star + 16.0) / 116.0;
-        let fx = fy + a_star / 500.0;
-        let fz = fy - b_star / 200.0;
-        let lab_inv = |t: f64| {
-            let delta = 6.0 / 29.0;
-            if t > delta {
-                t.powi(3)
-            } else {
-                3.0 * delta * delta * (t - 4.0 / 29.0)
-            }
-        };
-        // D50 illuminant white point -> Bradford adaptation to D65 -> linear sRGB
-        let x50 = 0.964_22 * lab_inv(fx);
-        let y50 = 1.000_00 * lab_inv(fy);
-        let z50 = 0.825_21 * lab_inv(fz);
-
-        let x65 = 0.955_576_6 * x50 - 0.023_039_3 * y50 + 0.063_163_6 * z50;
-        let y65 = -0.028_289_5 * x50 + 1.009_941_6 * y50 + 0.021_007_7 * z50;
-        let z65 = 0.012_298_2 * x50 - 0.020_483_0 * y50 + 1.329_909_8 * z50;
-
-        let r_lin = 3.240_454_2 * x65 - 1.537_138_5 * y65 - 0.498_531_4 * z65;
-        let g_lin = -0.969_266_0 * x65 + 1.876_010_8 * y65 + 0.041_556_0 * z65;
-        let b_lin = 0.055_643_4 * x65 - 0.204_025_9 * y65 + 1.057_225_2 * z65;
-
-        let gamma = |c: f64| -> u8 {
-            let clamped = c.clamp(0.0, 1.0);
-            let srgb = if clamped <= 0.003_130_8 {
-                12.92 * clamped
-            } else {
-                1.055 * clamped.powf(1.0 / 2.4) - 0.055
-            };
-            (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
-        };
-        out.extend_from_slice(&[gamma(r_lin), gamma(g_lin), gamma(b_lin)]);
+        out.extend_from_slice(&lab_star_to_srgb(l_star, a_star, b_star));
     }
     RgbImage::from_raw(width, height, out).ok_or(DecodeError::Layout)
 }

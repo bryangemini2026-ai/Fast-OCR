@@ -3,7 +3,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use fastocr_cli::{
-    Command, advisory_notice, format_summary_line, parse_args, run_pipeline, run_update, usage_text,
+    Command, advisory_notice, format_summary_line, parse_args, run_pipeline_with_password,
+    run_update, usage_text,
 };
 use fastocr_ocr::OarEngine;
 use fastocr_render::FontFace;
@@ -58,7 +59,7 @@ fn run() -> Result<()> {
     })?;
 
     let rules_label = args.rules_path.to_string_lossy().into_owned();
-    let summaries = run_pipeline(
+    let summaries = run_pipeline_with_password(
         &engine,
         &rules,
         &font,
@@ -66,6 +67,7 @@ fn run() -> Result<()> {
         &rules_label,
         &args.output_dir,
         args.force,
+        args.pdf_password.as_deref(),
     )?;
 
     for summary in &summaries {

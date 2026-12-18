@@ -37,7 +37,13 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 enum OcrEvent {
     PageProgress(usize),
+    PasswordNeeded { path: PathBuf, wrong_password: bool },
     Finished(Box<Result<(ReviewSession, Arc<OarEngine>), String>>),
+}
+
+struct PdfPasswordPrompt {
+    path: PathBuf,
+    wrong_password: bool,
 }
 
 struct ListRow {
@@ -76,6 +82,8 @@ pub struct FastOcrApp {
     last_error: Option<String>,
     show_help_modal: bool,
     confirm_close_modal: bool,
+    pdf_password_modal: Option<PdfPasswordPrompt>,
+    pdf_password_draft: String,
     allow_close_unsaved: bool,
     pending_export_and_close: bool,
 }
@@ -123,6 +131,8 @@ impl FastOcrApp {
             last_error: None,
             show_help_modal: false,
             confirm_close_modal: false,
+            pdf_password_modal: None,
+            pdf_password_draft: String::new(),
             allow_close_unsaved: false,
             pending_export_and_close: false,
         };
@@ -174,14 +184,17 @@ impl FastOcrApp {
                 "모든 도면 파일 (TIFF/PDF/이미지)",
                 &[
                     "tif", "tiff", "pdf", "png", "jpg", "jpeg", "bmp", "webp", "gif", "ico", "pnm",
-                    "pbm", "pgm", "ppm", "tga", "hdr", "dds", "wdp", "jxr", "heic", "heif", "avif",
+                    "pbm", "pgm", "ppm", "tga", "hdr", "exr", "dds", "wdp", "jxr", "heic", "heif",
+                    "avif",
                 ],
             )
             .add_filter("TIFF 도면", &["tif", "tiff"])
             .add_filter("PDF 문서", &["pdf"])
             .add_filter(
                 "이미지 파일",
-                &["png", "jpg", "jpeg", "bmp", "webp", "gif", "ico", "tga"],
+                &[
+                    "png", "jpg", "jpeg", "bmp", "webp", "gif", "ico", "tga", "exr",
+                ],
             )
             .add_filter("모든 파일", &["*"])
             .pick_file()
@@ -242,6 +255,15 @@ impl FastOcrApp {
     }
 
     fn start_tiff_ocr(&mut self, ctx: &egui::Context, tiff_path: PathBuf) {
+        self.start_ocr_with_password(ctx, tiff_path, None);
+    }
+
+    fn start_ocr_with_password(
+        &mut self,
+        ctx: &egui::Context,
+        tiff_path: PathBuf,
+        pdf_password: Option<String>,
+    ) {
         if self.pending_ocr.is_some() {
             self.set_error("이미 OCR 분석이 진행 중입니다.".to_owned());
             return;
@@ -254,6 +276,7 @@ impl FastOcrApp {
             .filter(|(dir, _)| dir == &assets_dir)
             .map(|(_, engine)| Arc::clone(engine));
         let ctx_clone = ctx.clone();
+        let target_for_pw = tiff_path.clone();
 
         let (tx, rx) = mpsc::channel();
         self.pending_ocr = Some(rx);
@@ -269,11 +292,12 @@ impl FastOcrApp {
                     Some(existing) => existing,
                     None => Arc::new(OarEngine::load(&assets_dir)?),
                 };
-                let session = ReviewSession::from_tiff_with_progress(
+                let session = ReviewSession::from_tiff_with_progress_and_password(
                     &tiff_path,
                     rules_path,
                     &rules,
                     engine.as_ref(),
+                    pdf_password.as_deref(),
                     |page_num| {
                         let _ = tx.send(OcrEvent::PageProgress(page_num));
                         ctx_clone.request_repaint();
@@ -281,6 +305,23 @@ impl FastOcrApp {
                 )?;
                 Ok((session, engine))
             })();
+            if let Err(err) = &outcome {
+                let pw_status = err.chain().find_map(|cause| match cause
+                    .downcast_ref::<fastocr_preprocess::DecodeError>(
+                ) {
+                    Some(fastocr_preprocess::DecodeError::WrongPassword) => Some(true),
+                    Some(fastocr_preprocess::DecodeError::PasswordRequired) => Some(false),
+                    _ => None,
+                });
+                if let Some(wrong_password) = pw_status {
+                    let _ = tx.send(OcrEvent::PasswordNeeded {
+                        path: target_for_pw,
+                        wrong_password,
+                    });
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            }
             let _ = tx.send(OcrEvent::Finished(Box::new(
                 outcome.map_err(|err| format!("{err:#}")),
             )));
@@ -293,6 +334,7 @@ impl FastOcrApp {
             return;
         };
         let mut finished = None;
+        let mut password_prompt = None;
         loop {
             match rx.try_recv() {
                 Ok(OcrEvent::PageProgress(page_num)) => {
@@ -301,6 +343,13 @@ impl FastOcrApp {
                         "오프라인 OCR 분석 중: {} ({}쪽 처리 중)",
                         self.ocr_target_name, page_num
                     );
+                }
+                Ok(OcrEvent::PasswordNeeded {
+                    path,
+                    wrong_password,
+                }) => {
+                    password_prompt = Some((path, wrong_password));
+                    break;
                 }
                 Ok(OcrEvent::Finished(result)) => {
                     finished = Some(*result);
@@ -314,6 +363,21 @@ impl FastOcrApp {
                     break;
                 }
             }
+        }
+
+        if let Some((path, wrong_password)) = password_prompt {
+            self.pending_ocr = None;
+            self.pdf_password_draft.clear();
+            self.pdf_password_modal = Some(PdfPasswordPrompt {
+                path,
+                wrong_password,
+            });
+            self.status_message = if wrong_password {
+                "PDF 암호가 올바르지 않습니다. 다시 입력하세요.".to_owned()
+            } else {
+                "암호로 보호된 PDF입니다. 암호를 입력하세요.".to_owned()
+            };
+            return;
         }
 
         if let Some(result) = finished {
@@ -557,10 +621,16 @@ impl FastOcrApp {
             self.open_any_path(ctx, first_path);
         }
 
-        if self.pending_ocr.is_some() || self.show_help_modal || self.confirm_close_modal {
+        if self.pending_ocr.is_some()
+            || self.show_help_modal
+            || self.confirm_close_modal
+            || self.pdf_password_modal.is_some()
+        {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.show_help_modal = false;
                 self.confirm_close_modal = false;
+                self.pdf_password_modal = None;
+                self.pdf_password_draft.clear();
             }
             return;
         }
@@ -2157,6 +2227,75 @@ impl FastOcrApp {
             if self.pick_and_export() {
                 self.allow_close_unsaved = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+
+        // Password-protected PDF modal
+        if let Some(prompt) = self.pdf_password_modal.take() {
+            let mut action = None; // Some(true) = submit, Some(false) = cancel
+            let mut still_open = true;
+            egui::Window::new("암호화된 PDF 열기")
+                .open(&mut still_open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!("대상 파일: {}", file_label(&prompt.path)));
+                    if prompt.wrong_password {
+                        ui.colored_label(pal.danger, "암호가 올바르지 않습니다. 다시 입력하세요.");
+                    } else {
+                        ui.label("이 PDF는 암호로 보호되어 있습니다. 암호를 입력하세요.");
+                    }
+                    ui.add_space(6.0);
+                    let resp = ui.add_sized(
+                        [280.0, 26.0],
+                        egui::TextEdit::singleline(&mut self.pdf_password_draft)
+                            .password(true)
+                            .hint_text("PDF 암호 입력"),
+                    );
+                    if ui.ctx().memory(|m| m.focused().is_none()) {
+                        resp.request_focus();
+                    }
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        action = Some(true);
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("열기").strong().color(pal.accent))
+                            .clicked()
+                        {
+                            action = Some(true);
+                        }
+                        if ui.button("취소").clicked() {
+                            action = Some(false);
+                        }
+                    });
+                });
+
+            if !still_open {
+                action = Some(false);
+            }
+
+            match action {
+                Some(true) => {
+                    let pw = std::mem::take(&mut self.pdf_password_draft);
+                    if pw.is_empty() {
+                        self.pdf_password_modal = Some(PdfPasswordPrompt {
+                            path: prompt.path,
+                            wrong_password: true,
+                        });
+                    } else {
+                        self.start_ocr_with_password(ctx, prompt.path, Some(pw));
+                    }
+                }
+                Some(false) => {
+                    self.pdf_password_draft.clear();
+                    self.status_message = "PDF 암호 입력이 취소되었습니다.".to_owned();
+                }
+                None => {
+                    self.pdf_password_modal = Some(prompt);
+                }
             }
         }
     }

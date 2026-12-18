@@ -45,7 +45,7 @@
 
 ## M1 · 멀티페이지 TIFF / 범용 이미지 · PDF 전처리
 
-[fastocr-preprocess](crates/fastocr-preprocess)는 매직 바이트로 형식을 자동 판별해 TIFF(CMYK·YCbCr·Multiband/GrayA·Lab·Planar·FillOrder=2·팔레트/팩스 WIC 폴백), PNG/JPG/BMP/WebP/GIF 등 일반 이미지, 멀티페이지 PDF(Windows 내장 `Windows.Data.Pdf`)를 순서대로 읽어 방향과 DPI, 흰 배경 알파 합성을 처리하고 RGB8로 변환한다.
+[fastocr-preprocess](crates/fastocr-preprocess)는 매직 바이트로 형식을 자동 판별해 TIFF(순수 Rust raw IFD 디코더 + Windows WIC 폴백으로 `CIELab`/`IccLab`/`ItuLab`, 서브샘플 `YCbCr`, `WhiteIsZero`+알파, 12비트/불균일 비트, `ColorMap`/`TransparencyMask`, CMYK·Planar·FillOrder=2·CCITT 1D/G3/G4 포함 전 형식), PNG/JPG/BMP/WebP/GIF/EXR 등 일반 이미지, 멀티페이지 PDF(Windows 내장 `Windows.Data.Pdf` + 암호 보호 PDF `--pdf-password`/GUI 암호 창, 비-Windows `pdftoppm` 오프라인 폴백)를 순서대로 읽어 방향과 DPI, 흰 배경 알파 합성을 처리하고 RGB8로 변환한다.
 전처리는 단독으로 사용할 수 있으며 모델과 ONNX Runtime이 필요 없다.
 [M1 작업 기록과 재현 절차](docs/m1-report.md) · [Windows CI](.github/workflows/ci.yml) · [진행 상황](PLANS.md)
 
