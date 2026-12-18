@@ -10,7 +10,8 @@
 
 [fastocr-ocr](crates/fastocr-ocr)는 `OcrEngine`을 통해 TIFF 페이지별 텍스트와 픽셀 좌표, 검출·인식 신뢰도를 반환한다.
 검증 예제 `ocr_tiff`는 로컬 자산만 사용하며 모든 페이지가 성공한 뒤 JSON을 출력한다.
-[M2 실행 방법과 측정 결과](docs/m2-report.md) · [고정 자산 SHA-256](crates/fastocr-ocr/assets.sha256)
+`feat/ocr-accuracy-98`에서 PP-OCRv6 Small 타일링 검출, 라인 방향 분류(`pp-lcnet_x1_0_textline_ori`), 한국어 폴백 및 픽셀 위상 지름 검증을 적용해 M0 7/7, M2 14/14, 5페이지 106라벨 벤치마크 104/106(98.11%)을 달성했다.
+[M2 실행 방법과 측정 결과](docs/m2-report.md) · [OCR 인식률 98%+ 고도화 보고서](docs/ocr-accuracy-report.md) · [고정 자산 SHA-256](crates/fastocr-ocr/assets.sha256)
 
 ## M1 · 멀티페이지 TIFF 전처리
 
