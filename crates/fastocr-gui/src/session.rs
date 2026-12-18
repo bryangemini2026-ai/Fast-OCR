@@ -56,6 +56,7 @@ pub struct ReviewSession {
     pub document: DocumentAnnotation,
     pub raw_pages: Vec<LoadedPage>,
     pub has_clean_base_images: bool,
+    pub is_marked: bool,
     pub rules_path: PathBuf,
     pub available_gauges: Vec<String>,
     pub current_page_idx: usize,
@@ -96,6 +97,122 @@ impl ReviewSession {
         )
     }
 
+    /// Recognize dimensions and evaluate YAML rules for one already-decoded drawing page.
+    pub fn recognize_page(
+        page: &LoadedPage,
+        dpi: Option<(f64, f64)>,
+        rules: &RuleEngine,
+        engine: &dyn OcrEngine,
+    ) -> Result<PageAnnotation> {
+        let regions = engine
+            .recognize(&page.raw_image)
+            .with_context(|| format!("도면 {}페이지 OCR 실패", page.page))?;
+
+        let parsed_dims: Vec<ParsedDimension<'_>> = regions
+            .iter()
+            .map(|r| {
+                parse_dimension(
+                    r.text.as_deref(),
+                    r.detection_confidence,
+                    r.recognition_confidence,
+                )
+            })
+            .collect();
+        let decisions = rules.evaluate_page(&parsed_dims);
+
+        let items = regions
+            .iter()
+            .zip(parsed_dims.iter())
+            .zip(decisions.iter())
+            .enumerate()
+            .map(|(idx, ((region, parsed), decision))| {
+                let polygon = region
+                    .polygon
+                    .iter()
+                    .map(|pt| Point { x: pt.x, y: pt.y })
+                    .collect();
+                AnnotationItem::from_evaluated(
+                    idx + 1,
+                    page.page,
+                    polygon,
+                    region.text.clone(),
+                    region.detection_confidence,
+                    region.recognition_confidence,
+                    parsed,
+                    decision,
+                )
+            })
+            .collect();
+
+        Ok(PageAnnotation {
+            page: page.page,
+            width_px: page.raw_image.width(),
+            height_px: page.raw_image.height(),
+            dpi,
+            image_file: None,
+            items,
+        })
+    }
+
+    /// Decode a multipage TIFF/PDF/image without running OCR so the user can inspect pages first.
+    pub fn open_unmarked_with_password(
+        tiff_path: &Path,
+        rules_path: PathBuf,
+        rules: &RuleEngine,
+        pdf_password: Option<&str>,
+    ) -> Result<Self> {
+        let file = File::open(tiff_path)
+            .with_context(|| format!("도면 파일을 열 수 없습니다: {}", tiff_path.display()))?;
+
+        let mut raw_pages = Vec::new();
+        let mut page_annotations = Vec::new();
+
+        for page_result in pages_with_password(file, pdf_password)? {
+            let page = page_result?;
+            page_annotations.push(PageAnnotation {
+                page: page.number,
+                width_px: page.image.width(),
+                height_px: page.image.height(),
+                dpi: page.dpi,
+                image_file: None,
+                items: Vec::new(),
+            });
+            raw_pages.push(LoadedPage {
+                page: page.number,
+                raw_image: page.image,
+            });
+        }
+
+        let document = DocumentAnnotation::new(
+            tiff_path.to_string_lossy().into_owned(),
+            rules_path.to_string_lossy().into_owned(),
+            page_annotations,
+        );
+
+        Ok(Self {
+            document,
+            raw_pages,
+            has_clean_base_images: true,
+            is_marked: false,
+            rules_path,
+            available_gauges: rules.configured_gauges(),
+            current_page_idx: 0,
+            selected_item_id: None,
+            filter: StatusFilter::All,
+            dirty: false,
+        })
+    }
+
+    /// Replace one page's annotations as streaming OCR completes for that page.
+    pub fn apply_marked_page(&mut self, page_idx: usize, page_annotation: PageAnnotation) {
+        if let Some(slot) = self.document.pages.get_mut(page_idx) {
+            *slot = page_annotation;
+            if page_idx == self.current_page_idx && self.selected_item_id.is_none() {
+                self.selected_item_id = first_selectable_id(&self.document, page_idx);
+            }
+        }
+    }
+
     /// Decode a multipage TIFF/PDF/image with an optional PDF password while reporting 1-based page numbers.
     pub fn from_tiff_with_progress_and_password<F>(
         tiff_path: &Path,
@@ -117,58 +234,13 @@ impl ReviewSession {
         for page_result in pages_with_password(file, pdf_password)? {
             let page = page_result?;
             on_progress(page.number);
-            let regions = engine
-                .recognize(&page.image)
-                .with_context(|| format!("도면 {}페이지 OCR 실패", page.number))?;
-
-            let parsed_dims: Vec<ParsedDimension<'_>> = regions
-                .iter()
-                .map(|r| {
-                    parse_dimension(
-                        r.text.as_deref(),
-                        r.detection_confidence,
-                        r.recognition_confidence,
-                    )
-                })
-                .collect();
-            let decisions = rules.evaluate_page(&parsed_dims);
-
-            let items = regions
-                .iter()
-                .zip(parsed_dims.iter())
-                .zip(decisions.iter())
-                .enumerate()
-                .map(|(idx, ((region, parsed), decision))| {
-                    let polygon = region
-                        .polygon
-                        .iter()
-                        .map(|pt| Point { x: pt.x, y: pt.y })
-                        .collect();
-                    AnnotationItem::from_evaluated(
-                        idx + 1,
-                        page.number,
-                        polygon,
-                        region.text.clone(),
-                        region.detection_confidence,
-                        region.recognition_confidence,
-                        parsed,
-                        decision,
-                    )
-                })
-                .collect();
-
-            page_annotations.push(PageAnnotation {
-                page: page.number,
-                width_px: page.image.width(),
-                height_px: page.image.height(),
-                dpi: page.dpi,
-                image_file: None,
-                items,
-            });
-            raw_pages.push(LoadedPage {
+            let loaded = LoadedPage {
                 page: page.number,
                 raw_image: page.image,
-            });
+            };
+            let annotation = Self::recognize_page(&loaded, page.dpi, rules, engine)?;
+            page_annotations.push(annotation);
+            raw_pages.push(loaded);
         }
 
         let document = DocumentAnnotation::new(
@@ -182,6 +254,7 @@ impl ReviewSession {
             document,
             raw_pages,
             has_clean_base_images: true,
+            is_marked: true,
             rules_path,
             available_gauges: rules.configured_gauges(),
             current_page_idx: 0,
@@ -209,6 +282,7 @@ impl ReviewSession {
             document,
             raw_pages,
             has_clean_base_images,
+            is_marked: true,
             rules_path,
             available_gauges: rules.configured_gauges(),
             current_page_idx: 0,

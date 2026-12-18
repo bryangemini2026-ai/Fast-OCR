@@ -660,3 +660,43 @@ fn session_handles_password_protected_pdf() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn unmarked_open_then_page_by_page_marking_matches_pipeline() {
+    let dir = fresh_temp_dir("two-step-mark");
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let tiff_path = dir.join("drawing.tiff");
+    write_two_page_tiff(&tiff_path);
+
+    let mut session =
+        ReviewSession::open_unmarked_with_password(&tiff_path, rules_path.clone(), &rules, None)
+            .unwrap();
+    assert!(!session.is_marked);
+    assert_eq!(session.raw_pages.len(), 2);
+    assert!(session.selected_item_id.is_none());
+    assert!(session.document.pages.iter().all(|p| p.items.is_empty()));
+
+    let engine = MockEngine::new();
+    for idx in 0..session.raw_pages.len() {
+        let dpi = session.document.pages[idx].dpi;
+        let marked =
+            ReviewSession::recognize_page(&session.raw_pages[idx], dpi, &rules, &engine).unwrap();
+        session.apply_marked_page(idx, marked);
+    }
+    session.is_marked = true;
+
+    let baseline =
+        ReviewSession::from_tiff(&tiff_path, rules_path, &rules, &MockEngine::new()).unwrap();
+    assert_eq!(
+        session.summary_counts().total,
+        baseline.summary_counts().total
+    );
+    assert_eq!(
+        session.summary_counts().needs_review,
+        baseline.summary_counts().needs_review
+    );
+    assert!(session.selected_item_id.is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1,6 +1,6 @@
-//! Commercial CAD inspection workbench: left navigation & review sidebar + right full-height drawing viewport.
+//! CAD inspection workbench: all menus and review controls on the left, full-height live drawing canvas on the right.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -21,8 +21,8 @@ use eframe::{
 use fastocr_ocr::{OarEngine, REQUIRED_ASSET_FILES};
 use fastocr_parse::{Kind, Tolerance};
 use fastocr_render::{
-    ADVISORY_NOTICE, AnnotationItem, FontFace, InspectionStatus, font::read_font_bytes,
-    read_system_malgun_bytes,
+    ADVISORY_NOTICE, AnnotationItem, FontFace, InspectionStatus, PageAnnotation,
+    font::read_font_bytes, read_system_malgun_bytes,
 };
 use fastocr_rules::RuleEngine;
 use rfd::FileDialog;
@@ -30,7 +30,8 @@ use rfd::FileDialog;
 use crate::{
     args::GuiArgs,
     canvas::{
-        LoupeCropMeta, build_loupe_crop, make_thumbnail, paint_item_overlay, paint_spotlight_dim,
+        LoupeCropMeta, PageRevealAnim, build_loupe_crop, make_thumbnail, paint_item_overlay,
+        paint_scanline_overlay, paint_spotlight_dim,
     },
     session::{ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
     theme::{Palette, ThemeMode, apply_theme},
@@ -45,10 +46,36 @@ enum SidebarTab {
     Settings,
 }
 
-enum OcrEvent {
-    PageProgress(usize),
+enum LoadEvent {
     PasswordNeeded { path: PathBuf, wrong_password: bool },
-    Finished(Box<Result<(ReviewSession, Arc<OarEngine>), String>>),
+    Finished(Box<Result<ReviewSession, String>>),
+}
+
+struct LoadJob {
+    rx: Receiver<LoadEvent>,
+    target_name: String,
+}
+
+enum MarkingEvent {
+    LoadingModel,
+    ScanningPage {
+        page_idx: usize,
+        total_pages: usize,
+    },
+    PageMarked {
+        page_idx: usize,
+        page_annotation: PageAnnotation,
+    },
+    Finished(Arc<OarEngine>),
+    Failed(String),
+}
+
+struct MarkingJob {
+    rx: Receiver<MarkingEvent>,
+    total_pages: usize,
+    completed_pages: usize,
+    scanning_page: Option<usize>,
+    stage_text: String,
 }
 
 struct PdfPasswordPrompt {
@@ -74,9 +101,9 @@ pub struct FastOcrApp {
     sidebar_tab: SidebarTab,
     session: Option<ReviewSession>,
     cached_engine: Option<(PathBuf, Arc<OarEngine>)>,
-    pending_ocr: Option<Receiver<OcrEvent>>,
-    ocr_progress_page: usize,
-    ocr_target_name: String,
+    pending_load: Option<LoadJob>,
+    pending_marking: Option<MarkingJob>,
+    page_reveals: HashMap<usize, PageRevealAnim>,
     main_texture: Option<(usize, TextureHandle)>,
     thumb_textures: Vec<Option<TextureHandle>>,
     loupe_cache: Option<((usize, usize), TextureHandle, LoupeCropMeta)>,
@@ -87,7 +114,8 @@ pub struct FastOcrApp {
     show_overlay: bool,
     spotlight_selected: bool,
     show_text_with_gauge: bool,
-    show_loupe_bar: bool,
+    show_loupe_preview: bool,
+    enable_marking_animation: bool,
     hovered_list_item_id: Option<usize>,
     scroll_list_to_selected: bool,
     allow_overwrite: bool,
@@ -126,9 +154,9 @@ impl FastOcrApp {
             sidebar_tab: SidebarTab::Review,
             session: None,
             cached_engine: None,
-            pending_ocr: None,
-            ocr_progress_page: 0,
-            ocr_target_name: String::new(),
+            pending_load: None,
+            pending_marking: None,
+            page_reveals: HashMap::new(),
             main_texture: None,
             thumb_textures: Vec::new(),
             loupe_cache: None,
@@ -139,7 +167,8 @@ impl FastOcrApp {
             show_overlay: true,
             spotlight_selected: true,
             show_text_with_gauge: false,
-            show_loupe_bar: true,
+            show_loupe_preview: true,
+            enable_marking_animation: true,
             hovered_list_item_id: None,
             scroll_list_to_selected: false,
             allow_overwrite: true,
@@ -148,7 +177,7 @@ impl FastOcrApp {
             note_draft: String::new(),
             draft_key: None,
             status_message: if status_notes.is_empty() {
-                "도면(TIFF/PDF/이미지/EXR) 또는 검토 결과(results.json)를 열어 작업을 시작하세요."
+                "도면(TIFF/PDF/이미지/EXR)을 열면 우측 캔버스에 표시되며 '계측기 마킹 시작'이 활성화됩니다."
                     .to_owned()
             } else {
                 status_notes.join(" | ")
@@ -174,7 +203,15 @@ impl FastOcrApp {
         Palette::for_mode(self.theme_mode)
     }
 
+    fn is_busy(&self) -> bool {
+        self.pending_load.is_some() || self.pending_marking.is_some()
+    }
+
     fn open_any_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.is_busy() {
+            self.set_error("현재 도면 로드 또는 계측기 마킹이 진행 중입니다.".to_owned());
+            return;
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -196,13 +233,13 @@ impl FastOcrApp {
                 self.reload_rules_from_path(path);
             }
             _ => {
-                self.start_tiff_ocr(ctx, path);
+                self.start_open_drawing_with_password(ctx, path, None);
             }
         }
     }
 
-    fn pick_and_open_tiff(&mut self, ctx: &egui::Context) {
-        if self.pending_ocr.is_some() {
+    fn pick_and_open_drawing(&mut self, ctx: &egui::Context) {
+        if self.is_busy() {
             return;
         }
         if let Some(path) = FileDialog::new()
@@ -225,12 +262,12 @@ impl FastOcrApp {
             .add_filter("모든 파일", &["*"])
             .pick_file()
         {
-            self.start_tiff_ocr(ctx, path);
+            self.start_open_drawing_with_password(ctx, path, None);
         }
     }
 
     fn pick_and_open_json(&mut self, ctx: &egui::Context) {
-        if self.pending_ocr.is_some() {
+        if self.is_busy() {
             return;
         }
         if let Some(path) = FileDialog::new()
@@ -280,56 +317,39 @@ impl FastOcrApp {
         self.export_session(dir)
     }
 
-    fn start_tiff_ocr(&mut self, ctx: &egui::Context, tiff_path: PathBuf) {
-        self.start_ocr_with_password(ctx, tiff_path, None);
-    }
-
-    fn start_ocr_with_password(
+    fn start_open_drawing_with_password(
         &mut self,
         ctx: &egui::Context,
-        tiff_path: PathBuf,
+        drawing_path: PathBuf,
         pdf_password: Option<String>,
     ) {
-        if self.pending_ocr.is_some() {
-            self.set_error("이미 OCR 분석이 진행 중입니다.".to_owned());
+        if self.is_busy() {
+            self.set_error("현재 다른 작업이 진행 중입니다.".to_owned());
             return;
         }
+
         let rules_path = self.rules_path.clone();
-        let assets_dir = self.assets_dir.clone();
-        let reusable_engine = self
-            .cached_engine
-            .as_ref()
-            .filter(|(dir, _)| dir == &assets_dir)
-            .map(|(_, engine)| Arc::clone(engine));
         let ctx_clone = ctx.clone();
-        let target_for_pw = tiff_path.clone();
+        let target_for_pw = drawing_path.clone();
+        let target_name = file_label(&drawing_path);
 
         let (tx, rx) = mpsc::channel();
-        self.pending_ocr = Some(rx);
-        self.ocr_progress_page = 0;
-        self.ocr_target_name = file_label(&tiff_path);
+        self.pending_load = Some(LoadJob {
+            rx,
+            target_name: target_name.clone(),
+        });
         self.last_error = None;
-        self.status_message = format!("오프라인 OCR 준비 중: {}", tiff_path.display());
+        self.status_message = format!("도면 파일 불러오는 중: {target_name}");
 
         thread::spawn(move || {
-            let outcome = (|| -> anyhow::Result<(ReviewSession, Arc<OarEngine>)> {
+            let outcome = (|| -> anyhow::Result<ReviewSession> {
                 let rules = RuleEngine::from_yaml_file(&rules_path)?;
-                let engine = match reusable_engine {
-                    Some(existing) => existing,
-                    None => Arc::new(OarEngine::load(&assets_dir)?),
-                };
-                let session = ReviewSession::from_tiff_with_progress_and_password(
-                    &tiff_path,
+                ReviewSession::open_unmarked_with_password(
+                    &drawing_path,
                     rules_path,
                     &rules,
-                    engine.as_ref(),
                     pdf_password.as_deref(),
-                    |page_num| {
-                        let _ = tx.send(OcrEvent::PageProgress(page_num));
-                        ctx_clone.request_repaint();
-                    },
-                )?;
-                Ok((session, engine))
+                )
             })();
             if let Err(err) = &outcome {
                 let pw_status = err.chain().find_map(|cause| match cause
@@ -340,7 +360,7 @@ impl FastOcrApp {
                     _ => None,
                 });
                 if let Some(wrong_password) = pw_status {
-                    let _ = tx.send(OcrEvent::PasswordNeeded {
+                    let _ = tx.send(LoadEvent::PasswordNeeded {
                         path: target_for_pw,
                         wrong_password,
                     });
@@ -348,51 +368,147 @@ impl FastOcrApp {
                     return;
                 }
             }
-            let _ = tx.send(OcrEvent::Finished(Box::new(
+            let _ = tx.send(LoadEvent::Finished(Box::new(
                 outcome.map_err(|err| format!("{err:#}")),
             )));
             ctx_clone.request_repaint();
         });
     }
 
-    fn poll_pending_ocr(&mut self) {
-        let Some(rx) = self.pending_ocr.as_ref() else {
+    fn start_marking(&mut self, ctx: &egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(session) = self.session.as_mut() else {
+            self.set_error("먼저 도면 파일을 여세요.".to_owned());
+            return;
+        };
+        if !session.has_clean_base_images {
+            self.set_error("원본 도면 이미지가 없어 재마킹할 수 없습니다.".to_owned());
+            return;
+        }
+
+        // Reset existing items so live streaming reveals fresh page results cleanly.
+        session.is_marked = false;
+        session.selected_item_id = None;
+        for page in &mut session.document.pages {
+            page.items.clear();
+        }
+        self.page_reveals.clear();
+        self.loupe_cache = None;
+        self.draft_key = None;
+        self.hovered_list_item_id = None;
+        self.last_error = None;
+
+        let total_pages = session.raw_pages.len();
+        let page_inputs: Vec<_> = session
+            .raw_pages
+            .iter()
+            .enumerate()
+            .map(|(idx, raw)| {
+                let dpi = session.document.pages.get(idx).and_then(|p| p.dpi);
+                (idx, raw.clone(), dpi)
+            })
+            .collect();
+
+        let rules_path = self.rules_path.clone();
+        let assets_dir = self.assets_dir.clone();
+        let reusable_engine = self
+            .cached_engine
+            .as_ref()
+            .filter(|(dir, _)| dir == &assets_dir)
+            .map(|(_, engine)| Arc::clone(engine));
+        let ctx_clone = ctx.clone();
+
+        let (tx, rx) = mpsc::channel();
+        self.pending_marking = Some(MarkingJob {
+            rx,
+            total_pages,
+            completed_pages: 0,
+            scanning_page: Some(0),
+            stage_text: "오프라인 OCR 모델 준비 중...".to_owned(),
+        });
+        self.status_message = "계측기 마킹을 시작합니다...".to_owned();
+
+        thread::spawn(move || {
+            let outcome = (|| -> anyhow::Result<Arc<OarEngine>> {
+                let _ = tx.send(MarkingEvent::LoadingModel);
+                ctx_clone.request_repaint();
+
+                let rules = RuleEngine::from_yaml_file(&rules_path)?;
+                let engine = match reusable_engine {
+                    Some(existing) => existing,
+                    None => Arc::new(OarEngine::load(&assets_dir)?),
+                };
+
+                for (page_idx, loaded_page, dpi) in page_inputs {
+                    let _ = tx.send(MarkingEvent::ScanningPage {
+                        page_idx,
+                        total_pages,
+                    });
+                    ctx_clone.request_repaint();
+
+                    let page_annotation =
+                        ReviewSession::recognize_page(&loaded_page, dpi, &rules, engine.as_ref())?;
+                    let _ = tx.send(MarkingEvent::PageMarked {
+                        page_idx,
+                        page_annotation,
+                    });
+                    ctx_clone.request_repaint();
+                }
+
+                Ok(engine)
+            })();
+
+            match outcome {
+                Ok(engine) => {
+                    let _ = tx.send(MarkingEvent::Finished(engine));
+                }
+                Err(err) => {
+                    let _ = tx.send(MarkingEvent::Failed(format!("{err:#}")));
+                }
+            }
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_background_jobs(&mut self, ctx: &egui::Context) {
+        self.poll_pending_load();
+        self.poll_pending_marking(ctx);
+
+        let now = ctx.input(|i| i.time);
+        self.page_reveals.retain(|_, anim| !anim.is_finished(now));
+        if self.pending_marking.is_some() || !self.page_reveals.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn poll_pending_load(&mut self) {
+        let Some(job) = self.pending_load.as_ref() else {
             return;
         };
         let mut finished = None;
         let mut password_prompt = None;
-        loop {
-            match rx.try_recv() {
-                Ok(OcrEvent::PageProgress(page_num)) => {
-                    self.ocr_progress_page = page_num;
-                    self.status_message = format!(
-                        "오프라인 OCR 분석 중: {} ({}쪽 처리 중)",
-                        self.ocr_target_name, page_num
-                    );
-                }
-                Ok(OcrEvent::PasswordNeeded {
-                    path,
-                    wrong_password,
-                }) => {
-                    password_prompt = Some((path, wrong_password));
-                    break;
-                }
-                Ok(OcrEvent::Finished(result)) => {
-                    finished = Some(*result);
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    finished = Some(Err(
-                        "OCR 작업 스레드가 예기치 않게 종료되었습니다.".to_owned()
-                    ));
-                    break;
-                }
+        match job.rx.try_recv() {
+            Ok(LoadEvent::PasswordNeeded {
+                path,
+                wrong_password,
+            }) => {
+                password_prompt = Some((path, wrong_password));
+            }
+            Ok(LoadEvent::Finished(res)) => {
+                finished = Some(*res);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                finished = Some(Err(
+                    "도면 로딩 스레드가 예기치 않게 종료되었습니다.".to_owned()
+                ));
             }
         }
 
         if let Some((path, wrong_password)) = password_prompt {
-            self.pending_ocr = None;
+            self.pending_load = None;
             self.pdf_password_draft.clear();
             self.pdf_password_modal = Some(PdfPasswordPrompt {
                 path,
@@ -407,23 +523,135 @@ impl FastOcrApp {
         }
 
         if let Some(result) = finished {
-            self.pending_ocr = None;
+            self.pending_load = None;
             match result {
-                Ok((session, engine)) => {
-                    self.cached_engine = Some((self.assets_dir.clone(), engine));
-                    let counts = session.summary_counts();
+                Ok(session) => {
                     let msg = format!(
-                        "OCR 완료: {} ({}쪽, 전체 {} / Auto {} / 검토필요 {})",
+                        "도면 열기 완료: {} ({}쪽) — 좌측 '계측기 마킹 시작'을 누르세요.",
                         file_label(Path::new(&session.document.source_file)),
                         session.document.pages.len(),
-                        counts.total,
-                        counts.auto,
-                        counts.needs_review
                     );
                     self.install_session(session, msg);
                 }
-                Err(err) => self.set_error(format!("도면 OCR 실패: {err}")),
+                Err(err) => self.set_error(format!("도면 열기 실패: {err}")),
             }
+        }
+    }
+
+    fn poll_pending_marking(&mut self, ctx: &egui::Context) {
+        let mut clear_job = false;
+        let mut cached_engine_update: Option<Arc<OarEngine>> = None;
+        let mut error_msg: Option<String> = None;
+        let mut events = Vec::new();
+
+        if let Some(job) = self.pending_marking.as_ref() {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        error_msg = Some(
+                            "계측기 마킹 작업 스레드가 예기치 않게 종료되었습니다.".to_owned(),
+                        );
+                        clear_job = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let now = ctx.input(|i| i.time);
+        for ev in events {
+            match ev {
+                MarkingEvent::LoadingModel => {
+                    if let Some(job) = self.pending_marking.as_mut() {
+                        job.stage_text = "오프라인 OCR 모델 로딩 중...".to_owned();
+                    }
+                    self.status_message = "오프라인 OCR 모델 로딩 중...".to_owned();
+                }
+                MarkingEvent::ScanningPage {
+                    page_idx,
+                    total_pages,
+                } => {
+                    if let Some(job) = self.pending_marking.as_mut() {
+                        job.scanning_page = Some(page_idx);
+                        job.stage_text = format!(
+                            "{}/{}쪽 치수 검출 및 계측기 판정 중...",
+                            page_idx + 1,
+                            total_pages
+                        );
+                    }
+                    if let Some(session) = self.session.as_mut()
+                        && session.current_page_idx != page_idx
+                    {
+                        session.select_page(page_idx);
+                        self.main_texture = None;
+                        self.loupe_cache = None;
+                        self.fit_next_frame = true;
+                        self.draft_key = None;
+                    }
+                    self.status_message =
+                        format!("{}/{}쪽 스캔 및 마킹 중...", page_idx + 1, total_pages);
+                }
+                MarkingEvent::PageMarked {
+                    page_idx,
+                    page_annotation,
+                } => {
+                    if let Some(job) = self.pending_marking.as_mut() {
+                        job.completed_pages += 1;
+                    }
+                    if let Some(session) = self.session.as_mut() {
+                        session.apply_marked_page(page_idx, page_annotation);
+                        if self.enable_marking_animation
+                            && let Some(items) =
+                                session.document.pages.get(page_idx).map(|p| &p.items)
+                            && !items.is_empty()
+                        {
+                            self.page_reveals
+                                .insert(page_idx, PageRevealAnim::from_items(items, now));
+                        }
+                    }
+                    self.scroll_list_to_selected = true;
+                    self.loupe_cache = None;
+                }
+                MarkingEvent::Finished(engine) => {
+                    cached_engine_update = Some(engine);
+                    clear_job = true;
+                }
+                MarkingEvent::Failed(err) => {
+                    error_msg = Some(format!("계측기 마킹 실패: {err}"));
+                    clear_job = true;
+                }
+            }
+        }
+
+        if let Some(engine) = cached_engine_update {
+            self.cached_engine = Some((self.assets_dir.clone(), engine));
+            if let Some(session) = self.session.as_mut() {
+                session.is_marked = true;
+                if session.document.pages.len() > 1 && session.current_page_idx != 0 {
+                    session.select_page(0);
+                    self.main_texture = None;
+                    self.fit_next_frame = true;
+                }
+                let counts = session.summary_counts();
+                self.status_message = format!(
+                    "마킹 완료: {} ({}쪽, 전체 {} / Auto {} / 검토필요 {})",
+                    file_label(Path::new(&session.document.source_file)),
+                    session.document.pages.len(),
+                    counts.total,
+                    counts.auto,
+                    counts.needs_review
+                );
+            }
+            self.show_overlay = true;
+            self.sidebar_tab = SidebarTab::Review;
+        }
+        if let Some(err) = error_msg {
+            self.set_error(err);
+        }
+        if clear_job {
+            self.pending_marking = None;
         }
     }
 
@@ -434,6 +662,7 @@ impl FastOcrApp {
         self.main_texture = None;
         self.thumb_textures = vec![None; page_len];
         self.loupe_cache = None;
+        self.page_reveals.clear();
         self.hovered_list_item_id = None;
         self.scroll_list_to_selected = true;
         self.fit_next_frame = true;
@@ -655,7 +884,7 @@ impl FastOcrApp {
             self.open_any_path(ctx, first_path);
         }
 
-        if self.pending_ocr.is_some()
+        if self.is_busy()
             || self.show_help_modal
             || self.confirm_close_modal
             || self.pdf_password_modal.is_some()
@@ -671,10 +900,12 @@ impl FastOcrApp {
 
         let typing = ctx.egui_wants_keyboard_input();
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
-            self.pick_and_open_tiff(ctx);
+            self.pick_and_open_drawing(ctx);
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) && self.session.is_some() {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S))
+            && self.session.as_ref().is_some_and(|s| s.is_marked)
+        {
             self.pick_and_export();
             return;
         }
@@ -756,12 +987,21 @@ impl FastOcrApp {
 
         egui::Panel::left("left_sidebar")
             .resizable(true)
-            .default_size(390.0)
-            .min_size(330.0)
-            .max_size(560.0)
+            .default_size(420.0)
+            .min_size(360.0)
+            .max_size(580.0)
             .frame(frame)
             .show(ui, |ui| {
+                // Pin status & advisory footer cleanly inside the left sidebar.
+                self.render_left_footer(ui, pal);
+
                 self.render_sidebar_header(ui, pal);
+                ui.add_space(6.0);
+                self.render_marking_action_card(ui, pal);
+                if self.session.is_some() {
+                    ui.add_space(6.0);
+                    self.render_canvas_controls_strip(ui, pal);
+                }
                 ui.add_space(6.0);
                 self.render_sidebar_nav_tabs(ui, pal);
                 ui.add_space(6.0);
@@ -774,10 +1014,43 @@ impl FastOcrApp {
             });
     }
 
-    fn render_sidebar_header(&mut self, ui: &mut Ui, pal: Palette) {
-        let busy = self.pending_ocr.is_some();
+    fn render_left_footer(&self, ui: &mut Ui, pal: Palette) {
+        let footer_frame = Frame::NONE
+            .fill(pal.card_bg)
+            .inner_margin(Margin::symmetric(8, 6))
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(6));
 
-        // Brand bar + theme & shortcuts icons
+        egui::Panel::bottom("left_sidebar_footer")
+            .frame(footer_frame)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.is_busy() {
+                        ui.spinner();
+                    }
+                    if let Some(err) = self.last_error.as_deref() {
+                        ui.label(RichText::new(err).color(pal.danger).size(11.5));
+                    } else {
+                        ui.label(
+                            RichText::new(&self.status_message)
+                                .size(11.5)
+                                .color(pal.text),
+                        );
+                    }
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(ADVISORY_NOTICE)
+                        .strong()
+                        .size(11.0)
+                        .color(pal.review),
+                );
+            });
+    }
+
+    fn render_sidebar_header(&mut self, ui: &mut Ui, pal: Palette) {
+        let busy = self.is_busy();
+
         ui.horizontal(|ui| {
             Frame::NONE
                 .fill(pal.accent)
@@ -812,7 +1085,6 @@ impl FastOcrApp {
 
         ui.add_space(6.0);
 
-        // Primary file action bar
         let mut open_doc = false;
         let mut open_json = false;
         ui.columns(2, |cols| {
@@ -825,7 +1097,7 @@ impl FastOcrApp {
             .min_size(Vec2::new(cols[0].available_width(), 30.0));
             if cols[0]
                 .add_enabled(!busy, doc_btn)
-                .on_hover_text("TIFF · PDF · PNG/JPG/EXR 등 열기")
+                .on_hover_text("TIFF · PDF · PNG/JPG/WebP/EXR 도면 열기")
                 .clicked()
             {
                 open_doc = true;
@@ -843,61 +1115,289 @@ impl FastOcrApp {
         });
 
         if open_doc {
-            self.pick_and_open_tiff(ui.ctx());
+            self.pick_and_open_drawing(ui.ctx());
         } else if open_json {
             self.pick_and_open_json(ui.ctx());
         }
+    }
 
-        // Active document strip + Export action
-        if let Some((file_title, page_len, dirty)) = self.session.as_ref().map(|s| {
-            (
-                file_label(Path::new(&s.document.source_file)),
-                s.document.pages.len(),
-                s.dirty,
-            )
-        }) {
-            ui.add_space(5.0);
-            Frame::NONE
-                .fill(pal.card_bg)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
+    fn render_marking_action_card(&mut self, ui: &mut Ui, pal: Palette) {
+        let mut start_mark_clicked = false;
+        let mut skip_anim_clicked = false;
+        let mut export_clicked = false;
+        let now = ui.ctx().input(|i| i.time);
+
+        Frame::NONE
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                if let Some(load) = self.pending_load.as_ref() {
                     ui.horizontal(|ui| {
-                        let dirty_dot = if dirty { " ●" } else { "" };
+                        ui.spinner();
                         ui.label(
-                            RichText::new(format!("{file_title}{dirty_dot}"))
+                            RichText::new(format!("도면 불러오는 중: {}", load.target_name))
+                                .strong()
+                                .size(12.5),
+                        );
+                    });
+                    return;
+                }
+
+                if let Some(job) = self.pending_marking.as_ref() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(&job.stage_text).strong().size(12.5));
+                    });
+                    ui.add_space(4.0);
+                    let denom = job.total_pages.max(1) as f32;
+                    let ratio = (job.completed_pages as f32 / denom).clamp(0.05, 1.0);
+                    ui.add(
+                        ProgressBar::new(ratio)
+                            .desired_height(15.0)
+                            .fill(pal.accent)
+                            .corner_radius(CornerRadius::same(4))
+                            .text(format!(
+                                "{}/{} 페이지 완료",
+                                job.completed_pages, job.total_pages
+                            )),
+                    );
+                    return;
+                }
+
+                if !self.page_reveals.is_empty() {
+                    let cur_idx = self.session.as_ref().map_or(0, |s| s.current_page_idx);
+                    let (rev, tot) = self
+                        .page_reveals
+                        .get(&cur_idx)
+                        .map(|a| (a.revealed_count(now), a.total_count()))
+                        .unwrap_or((0, 0));
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!("도면에 실시간 마킹 표시 중 ({rev}/{tot})"))
                                 .strong()
                                 .size(12.5)
                                 .color(pal.accent),
                         );
-                        ui.label(
-                            RichText::new(format!("{page_len}쪽"))
-                                .size(11.5)
-                                .color(pal.muted),
-                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let export_btn = Button::new(
-                                RichText::new("내보내기")
-                                    .strong()
-                                    .size(12.0)
-                                    .color(if busy { pal.muted } else { Color32::WHITE }),
-                            )
-                            .fill(if busy {
-                                pal.surface_subtle
-                            } else {
-                                pal.confirmed
-                            });
-                            if ui
-                                .add_enabled(!busy, export_btn)
-                                .on_hover_text("수정된 오버레이 PNG · CSV · JSON 저장 (Ctrl+S)")
-                                .clicked()
-                            {
-                                self.pick_and_export();
+                            if ui.small_button("즉시 표시").clicked() {
+                                skip_anim_clicked = true;
                             }
                         });
                     });
+                    let ratio = if tot > 0 {
+                        rev as f32 / tot as f32
+                    } else {
+                        1.0
+                    };
+                    ui.add_space(4.0);
+                    ui.add(
+                        ProgressBar::new(ratio)
+                            .desired_height(14.0)
+                            .fill(pal.confirmed)
+                            .corner_radius(CornerRadius::same(4)),
+                    );
+                    return;
+                }
+
+                let Some((file_title, page_len, is_marked, can_remark, dirty)) =
+                    self.session.as_ref().map(|s| {
+                        (
+                            file_label(Path::new(&s.document.source_file)),
+                            s.document.pages.len(),
+                            s.is_marked,
+                            s.has_clean_base_images,
+                            s.dirty,
+                        )
+                    })
+                else {
+                    let disabled_btn = Button::new(
+                        RichText::new("▶ 계측기 마킹 시작 (먼저 도면을 여세요)")
+                            .size(12.5)
+                            .color(pal.muted),
+                    )
+                    .fill(pal.surface_subtle)
+                    .min_size(Vec2::new(ui.available_width(), 32.0));
+                    ui.add_enabled(false, disabled_btn);
+                    return;
+                };
+
+                ui.horizontal(|ui| {
+                    let dirty_dot = if dirty { " ●" } else { "" };
+                    ui.label(
+                        RichText::new(format!("{file_title}{dirty_dot}"))
+                            .strong()
+                            .size(12.5)
+                            .color(pal.accent),
+                    );
+                    ui.label(
+                        RichText::new(format!("{page_len}쪽"))
+                            .size(11.5)
+                            .color(pal.muted),
+                    );
+                    if !is_marked {
+                        Frame::NONE
+                            .fill(pal.review_bg)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("마킹 대기")
+                                        .strong()
+                                        .size(11.0)
+                                        .color(pal.review),
+                                );
+                            });
+                    }
                 });
+
+                ui.add_space(6.0);
+
+                if !is_marked {
+                    let start_btn = Button::new(
+                        RichText::new("▶ 계측기 마킹 시작")
+                            .strong()
+                            .size(13.5)
+                            .color(pal.accent_text),
+                    )
+                    .fill(pal.accent)
+                    .min_size(Vec2::new(ui.available_width(), 34.0));
+                    if ui
+                        .add_enabled(can_remark, start_btn)
+                        .on_hover_text("오프라인 OCR로 치수를 검출하고 계측기 마킹을 실행합니다")
+                        .clicked()
+                    {
+                        start_mark_clicked = true;
+                    }
+                } else {
+                    ui.columns(2, |cols| {
+                        let remark_btn = Button::new("↻ 다시 마킹")
+                            .min_size(Vec2::new(cols[0].available_width(), 28.0));
+                        if cols[0]
+                            .add_enabled(can_remark, remark_btn)
+                            .on_hover_text("현재 YAML 규칙과 모델로 도면을 다시 마킹")
+                            .clicked()
+                        {
+                            start_mark_clicked = true;
+                        }
+
+                        let export_btn = Button::new(
+                            RichText::new("내보내기 (Ctrl+S)")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.confirmed)
+                        .min_size(Vec2::new(cols[1].available_width(), 28.0));
+                        if cols[1]
+                            .add(export_btn)
+                            .on_hover_text("오버레이 PNG · CSV · JSON 저장")
+                            .clicked()
+                        {
+                            export_clicked = true;
+                        }
+                    });
+                }
+            });
+
+        if skip_anim_clicked {
+            self.page_reveals.clear();
+        } else if start_mark_clicked {
+            self.start_marking(ui.ctx());
+        } else if export_clicked {
+            self.pick_and_export();
+        }
+    }
+
+    fn render_canvas_controls_strip(&mut self, ui: &mut Ui, pal: Palette) {
+        let mut switch_delta: Option<isize> = None;
+
+        Frame::NONE
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let (page_idx, total_pages, has_clean) =
+                    self.session.as_ref().map_or((0, 1, true), |s| {
+                        (
+                            s.current_page_idx,
+                            s.document.pages.len().max(1),
+                            s.has_clean_base_images,
+                        )
+                    });
+
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(page_idx > 0, Button::new("◀")).clicked() {
+                        switch_delta = Some(-1);
+                    }
+                    ui.label(
+                        RichText::new(format!("{}/{}쪽", page_idx + 1, total_pages))
+                            .strong()
+                            .size(12.0),
+                    );
+                    if ui
+                        .add_enabled(page_idx + 1 < total_pages, Button::new("▶"))
+                        .clicked()
+                    {
+                        switch_delta = Some(1);
+                    }
+
+                    ui.separator();
+
+                    if ui.small_button("-").clicked() {
+                        self.zoom = (self.zoom * 0.8).clamp(0.1, 8.0);
+                    }
+                    ui.label(
+                        RichText::new(format!("{:.0}%", self.zoom * 100.0))
+                            .monospace()
+                            .size(11.5),
+                    );
+                    if ui.small_button("+").clicked() {
+                        self.zoom = (self.zoom * 1.25).clamp(0.1, 8.0);
+                    }
+                    if ui
+                        .small_button("맞춤")
+                        .on_hover_text("화면 맞춤 (0)")
+                        .clicked()
+                    {
+                        self.fit_next_frame = true;
+                    }
+                    if ui
+                        .small_button("선택확대")
+                        .on_hover_text("선택 치수 중심으로 이동 (F)")
+                        .clicked()
+                    {
+                        self.focus_selected_item();
+                    }
+                });
+
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.show_overlay, "마킹(V)");
+                    ui.checkbox(&mut self.spotlight_selected, "집중(H)");
+                    ui.checkbox(&mut self.show_text_with_gauge, "원문(T)");
+                    ui.checkbox(&mut self.enable_marking_animation, "애니메이션");
+                });
+
+                if !has_clean {
+                    ui.label(
+                        RichText::new("참고: 원본 도면 없이 기존 오버레이 PNG에서 열림")
+                            .size(11.0)
+                            .color(pal.danger),
+                    );
+                }
+            });
+
+        if let Some(delta) = switch_delta
+            && let Some(cur) = self.session.as_ref().map(|s| s.current_page_idx)
+        {
+            let target = (cur as isize + delta).max(0) as usize;
+            self.switch_page(target);
         }
     }
 
@@ -956,11 +1456,13 @@ impl FastOcrApp {
     }
 
     fn render_sidebar_review_tab(&mut self, ui: &mut Ui, pal: Palette) {
-        let Some((counts, next_review_available)) = self
-            .session
-            .as_ref()
-            .map(|s| (s.summary_counts(), s.next_needs_review().is_some()))
-        else {
+        let Some((is_marked, counts, next_review_available)) = self.session.as_ref().map(|s| {
+            (
+                s.is_marked,
+                s.summary_counts(),
+                s.next_needs_review().is_some(),
+            )
+        }) else {
             self.hovered_list_item_id = None;
             Frame::NONE
                 .fill(pal.card_bg)
@@ -969,24 +1471,42 @@ impl FastOcrApp {
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("치수 검토 목록").strong().size(14.0));
+                    ui.label(RichText::new("치수 · 계측기 검토 메뉴").strong().size(13.5));
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "오른쪽 영역이나 상단 '도면 열기'에서 도면을 불러오면 인식된 치수와 계측기 목록이 여기에 표시됩니다.",
+                            "모든 메뉴와 컨트롤은 좌측에 배치되어 있으며, 우측은 100% 도면 작업 캔버스입니다.\n'도면 열기' 후 상단의 '계측기 마킹 시작'을 누르세요.",
                         )
-                        .size(12.5)
+                        .size(12.0)
                         .color(pal.muted),
                     );
-                    ui.add_space(8.0);
-                    if ui.button("환경 및 규칙 설정 보기 →").clicked() {
-                        self.sidebar_tab = SidebarTab::Settings;
-                    }
                 });
             return;
         };
 
-        // 1. Clickable KPI filter tiles + completion progress bar
+        if !is_marked && self.pending_marking.is_none() {
+            self.hovered_list_item_id = None;
+            Frame::NONE
+                .fill(pal.card_bg)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("도면 확인 준비 완료").strong().size(13.5));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "우측 캔버스에서 도면을 먼저 확인한 뒤, 위의 파란 '▶ 계측기 마킹 시작' 버튼을 눌러 치수 인식과 마킹을 실행하세요.",
+                        )
+                        .size(12.0)
+                        .color(pal.muted),
+                    );
+                });
+            return;
+        }
+
+        // 1. Clickable 4-tile KPI filter grid + progress
         Frame::NONE
             .fill(pal.card_bg)
             .stroke(Stroke::new(1.0, pal.border))
@@ -1040,7 +1560,7 @@ impl FastOcrApp {
                     session.filter = picked_filter;
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(5.0);
                 let ratio = if counts.total > 0 {
                     counts.confirmed as f32 / counts.total as f32
                 } else {
@@ -1048,7 +1568,7 @@ impl FastOcrApp {
                 };
                 ui.add(
                     ProgressBar::new(ratio)
-                        .desired_height(16.0)
+                        .desired_height(15.0)
                         .fill(pal.confirmed)
                         .corner_radius(CornerRadius::same(5))
                         .text(format!(
@@ -1062,10 +1582,10 @@ impl FastOcrApp {
 
         ui.add_space(6.0);
 
-        // 2. Search + workflow actions
+        // 2. Search + batch actions
         ui.horizontal(|ui| {
             ui.add_sized(
-                [ui.available_width() - 32.0, 26.0],
+                [ui.available_width() - 32.0, 25.0],
                 TextEdit::singleline(&mut self.search_query)
                     .hint_text("원문, 계측기, 메모, #ID 검색..."),
             );
@@ -1109,16 +1629,19 @@ impl FastOcrApp {
 
         ui.add_space(4.0);
 
-        // 3. Hover-synced marked dimension list
+        // 3. Live hover-synced marked item list
+        let now = ui.ctx().input(|i| i.time);
         let (page_idx, selected_id, list_rows) = {
             let Some(session) = self.session.as_ref() else {
                 return;
             };
             let pidx = session.current_page_idx;
             let sel = session.selected_item_id;
+            let anim_opt = self.page_reveals.get(&pidx);
             let rows: Vec<ListRow> = session
                 .visible_items_filtered(pidx, &self.search_query)
                 .into_iter()
+                .filter(|it| anim_opt.is_none_or(|anim| anim.item_progress(it.id, now).is_some()))
                 .map(|it| {
                     let min_conf = match (it.detection_confidence, it.recognition_confidence) {
                         (Some(d), Some(r)) if d.is_finite() && r.is_finite() => Some(d.min(r)),
@@ -1140,7 +1663,7 @@ impl FastOcrApp {
         let prev_hover = self.hovered_list_item_id;
         let mut new_hover = None;
         let mut next_selected = selected_id;
-        let list_h = (ui.available_height() * 0.42).clamp(140.0, 290.0);
+        let list_h = (ui.available_height() * 0.36).clamp(115.0, 240.0);
 
         ScrollArea::vertical()
             .id_salt("dimension_list")
@@ -1174,14 +1697,14 @@ impl FastOcrApp {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 let (bar_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(4.0, 22.0), Sense::hover());
+                                    ui.allocate_exact_size(Vec2::new(4.0, 20.0), Sense::hover());
                                 ui.painter()
                                     .rect_filled(bar_rect, CornerRadius::same(2), fg);
 
                                 ui.label(
                                     RichText::new(format!("#{}", row.id))
                                         .monospace()
-                                        .size(12.0)
+                                        .size(11.5)
                                         .color(pal.muted),
                                 );
                                 ui.label(RichText::new(&row.raw).strong().size(13.0));
@@ -1232,8 +1755,8 @@ impl FastOcrApp {
                 }
                 if list_rows.is_empty() {
                     ui.label(
-                        RichText::new("현재 필터/검색 조건에 맞는 치수 항목이 없습니다.")
-                            .size(12.5)
+                        RichText::new("조건에 맞는 치수 항목이 없습니다.")
+                            .size(12.0)
                             .color(pal.muted),
                     );
                 }
@@ -1255,15 +1778,22 @@ impl FastOcrApp {
         self.sync_drafts();
         ui.add_space(6.0);
 
-        // 4. Compact Selected Item Editor
+        // 4. Selected Item Editor + Embedded Magnifier Loupe
         self.render_selected_item_editor(ui, page_idx, pal);
     }
 
     fn render_selected_item_editor(&mut self, ui: &mut Ui, page_idx: usize, pal: Palette) {
-        let Some(session) = self.session.as_mut() else {
+        let Some((item, available_gauges, raw_page_opt)) = self.session.as_ref().map(|s| {
+            (
+                s.selected_item().cloned(),
+                s.available_gauges.clone(),
+                s.current_raw_page().cloned(),
+            )
+        }) else {
             return;
         };
-        let Some(item) = session.selected_item().cloned() else {
+
+        let Some(item) = item else {
             Frame::NONE
                 .fill(pal.card_bg)
                 .stroke(Stroke::new(1.0, pal.border))
@@ -1272,15 +1802,42 @@ impl FastOcrApp {
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new("목록 또는 우측 도면에서 치수를 클릭해 확인·수정하세요.")
-                            .size(12.5)
+                            .size(12.0)
                             .color(pal.muted),
                     );
                 });
             return;
         };
-        let available_gauges = session.available_gauges.clone();
+
         let item_id = item.id;
+        let bbox = finite_bbox(&item.polygon);
+        if self.show_loupe_preview
+            && let (Some(bbox_coords), Some(raw_page)) = (bbox, raw_page_opt.as_ref())
+        {
+            let key = (page_idx, item_id);
+            if self
+                .loupe_cache
+                .as_ref()
+                .is_none_or(|(cached_key, _, _)| *cached_key != key)
+            {
+                let crop = build_loupe_crop(&raw_page.raw_image, bbox_coords, 360, 86);
+                let handle = ui.ctx().load_texture(
+                    format!("fastocr-loupe-{page_idx}-{item_id}"),
+                    crop.image,
+                    TextureOptions::LINEAR,
+                );
+                self.loupe_cache = Some((key, handle, crop.meta));
+            }
+        } else {
+            self.loupe_cache = None;
+        }
+
         let mut focus_requested = false;
+        let mut reset_requested = false;
+        let mut clicked_gauge: Option<Option<String>> = None;
+        let mut apply_custom_gauge = false;
+        let mut next_status: Option<InspectionStatus> = None;
+        let mut note_changed = false;
 
         ScrollArea::vertical()
             .id_salt("selected_editor_scroll")
@@ -1289,14 +1846,14 @@ impl FastOcrApp {
                     .fill(pal.card_bg)
                     .stroke(Stroke::new(1.0, pal.border))
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10))
+                    .inner_margin(Margin::same(9))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!("항목 #{item_id} · {}쪽", item.page))
                                     .strong()
-                                    .size(14.0),
+                                    .size(13.5),
                             );
                             Frame::NONE
                                 .fill(pal.status_bg(item.status))
@@ -1306,18 +1863,17 @@ impl FastOcrApp {
                                     ui.label(
                                         RichText::new(status_korean(item.status))
                                             .strong()
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(pal.status_fg(item.status)),
                                     );
                                 });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("자동값 복원").clicked() {
-                                    session.reset_item_to_auto(page_idx, item_id);
-                                    self.draft_key = None;
+                                if ui.small_button("자동 복원").clicked() {
+                                    reset_requested = true;
                                 }
                                 if ui
                                     .small_button("도면 중심 (F)")
-                                    .on_hover_text("오른쪽 도면에서 이 치수를 중앙 확대")
+                                    .on_hover_text("우측 도면에서 이 치수를 중앙 확대")
                                     .clicked()
                                 {
                                     focus_requested = true;
@@ -1325,32 +1881,84 @@ impl FastOcrApp {
                             });
                         });
 
-                        ui.separator();
+                        // Embedded Magnifier Loupe right inside the left sidebar
+                        if self.show_loupe_preview
+                            && let Some((_, tex, meta)) = self.loupe_cache.as_ref()
+                        {
+                            ui.add_space(4.0);
+                            let box_w = ui.available_width().max(180.0);
+                            let box_h = ((box_w * (meta.out_h as f32 / meta.out_w.max(1) as f32))
+                                .clamp(56.0, 86.0))
+                            .min(86.0);
+                            let (crop_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(box_w, box_h), Sense::hover());
+                            ui.painter().rect_filled(
+                                crop_rect,
+                                CornerRadius::same(4),
+                                pal.canvas_bg,
+                            );
+                            ui.painter().image(
+                                tex.id(),
+                                crop_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            if let Some((bmin_x, bmin_y, bmax_x, bmax_y)) = bbox {
+                                let sx = box_w / meta.crop_w.max(1) as f32;
+                                let sy = box_h / meta.crop_h.max(1) as f32;
+                                let hi = Rect::from_min_max(
+                                    Pos2::new(
+                                        crop_rect.min.x + (bmin_x - meta.crop_x as f32) * sx,
+                                        crop_rect.min.y + (bmin_y - meta.crop_y as f32) * sy,
+                                    ),
+                                    Pos2::new(
+                                        crop_rect.min.x + (bmax_x - meta.crop_x as f32) * sx,
+                                        crop_rect.min.y + (bmax_y - meta.crop_y as f32) * sy,
+                                    ),
+                                )
+                                .intersect(crop_rect);
+                                if hi.is_positive() {
+                                    ui.painter().rect_stroke(
+                                        hi.expand(2.0),
+                                        CornerRadius::same(2),
+                                        Stroke::new(2.0, pal.selected),
+                                        StrokeKind::Outside,
+                                    );
+                                }
+                            }
+                            ui.painter().rect_stroke(
+                                crop_rect,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, pal.border),
+                                StrokeKind::Outside,
+                            );
+                        }
 
+                        ui.add_space(4.0);
                         Grid::new("item_props_grid")
                             .num_columns(4)
-                            .spacing([8.0, 4.0])
+                            .spacing([8.0, 3.0])
                             .show(ui, |ui| {
-                                ui.label(RichText::new("원문").size(12.0).color(pal.muted));
+                                ui.label(RichText::new("원문").size(11.5).color(pal.muted));
                                 ui.label(
                                     RichText::new(item.raw_text.as_deref().unwrap_or("(없음)"))
                                         .strong()
                                         .size(12.5),
                                 );
-                                ui.label(RichText::new("유형").size(12.0).color(pal.muted));
-                                ui.label(RichText::new(kind_korean(item.kind)).size(12.0));
+                                ui.label(RichText::new("유형").size(11.5).color(pal.muted));
+                                ui.label(RichText::new(kind_korean(item.kind)).size(11.5));
                                 ui.end_row();
 
-                                ui.label(RichText::new("공칭값").size(12.0).color(pal.muted));
+                                ui.label(RichText::new("공칭값").size(11.5).color(pal.muted));
                                 ui.label(
                                     RichText::new(
                                         item.nominal
                                             .map(|n| format!("{n}"))
                                             .unwrap_or_else(|| "-".to_owned()),
                                     )
-                                    .size(12.0),
+                                    .size(11.5),
                                 );
-                                ui.label(RichText::new("공차").size(12.0).color(pal.muted));
+                                ui.label(RichText::new("공차").size(11.5).color(pal.muted));
                                 let tol_str = if let Some(tol) = item.tolerance {
                                     format_tolerance(tol)
                                 } else if let Some(hw) = item.applied_tolerance_plus_minus {
@@ -1358,28 +1966,28 @@ impl FastOcrApp {
                                 } else {
                                     "-".to_owned()
                                 };
-                                ui.label(RichText::new(tol_str).size(12.0));
+                                ui.label(RichText::new(tol_str).size(11.5));
                                 ui.end_row();
 
-                                ui.label(RichText::new("신뢰도").size(12.0).color(pal.muted));
+                                ui.label(RichText::new("신뢰도").size(11.5).color(pal.muted));
                                 ui.label(
                                     RichText::new(format!(
                                         "{} / {}",
                                         format_conf(item.detection_confidence),
                                         format_conf(item.recognition_confidence)
                                     ))
-                                    .size(12.0),
+                                    .size(11.5),
                                 );
-                                ui.label(RichText::new("자동추천").size(12.0).color(pal.muted));
+                                ui.label(RichText::new("자동추천").size(11.5).color(pal.muted));
                                 ui.label(
                                     RichText::new(item.auto_gauge.as_deref().unwrap_or("없음"))
-                                        .size(12.0),
+                                        .size(11.5),
                                 );
                                 ui.end_row();
                             });
 
                         if !item.review_reasons.is_empty() {
-                            ui.add_space(6.0);
+                            ui.add_space(5.0);
                             Frame::NONE
                                 .fill(pal.review_bg)
                                 .stroke(Stroke::new(1.0, pal.review))
@@ -1393,22 +2001,14 @@ impl FastOcrApp {
                                                 "• {}",
                                                 format_reason_korean(reason)
                                             ))
-                                            .size(12.0)
+                                            .size(11.5)
                                             .color(pal.review),
                                         );
                                     }
                                 });
                         }
 
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("계측기 변경 (원클릭)")
-                                .strong()
-                                .size(12.0)
-                                .color(pal.muted),
-                        );
-
-                        let mut clicked_chip: Option<Option<String>> = None;
+                        ui.add_space(5.0);
                         ui.horizontal_wrapped(|ui| {
                             for g in &available_gauges {
                                 let active = item.gauge.as_deref() == Some(g.as_str());
@@ -1425,11 +2025,11 @@ impl FastOcrApp {
                                     pal.panel_bg
                                 });
                                 if ui.add(btn).clicked() {
-                                    clicked_chip = Some(Some(g.clone()));
+                                    clicked_gauge = Some(Some(g.clone()));
                                 }
                             }
                             let none_active = item.gauge.is_none();
-                            let none_btn = Button::new(RichText::new("(미할당)").size(12.0).color(
+                            let none_btn = Button::new(RichText::new("(미할당)").size(11.5).color(
                                 if none_active {
                                     pal.accent_text
                                 } else {
@@ -1442,38 +2042,32 @@ impl FastOcrApp {
                                 pal.panel_bg
                             });
                             if ui.add(none_btn).clicked() {
-                                clicked_chip = Some(None);
+                                clicked_gauge = Some(None);
                             }
                         });
-                        if let Some(new_gauge) = clicked_chip {
-                            session.set_item_gauge(page_idx, item_id, new_gauge.clone());
-                            self.custom_gauge_draft = new_gauge.unwrap_or_default();
-                        }
 
                         ui.horizontal(|ui| {
                             ui.add_sized(
-                                [ui.available_width() - 56.0, 25.0],
+                                [ui.available_width() - 56.0, 24.0],
                                 TextEdit::singleline(&mut self.custom_gauge_draft)
                                     .hint_text("직접 계측기명 입력..."),
                             );
                             if ui.button("적용").clicked() {
-                                let val = self.custom_gauge_draft.clone();
-                                session.set_item_gauge(page_idx, item_id, Some(val));
+                                apply_custom_gauge = true;
                             }
                         });
 
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
                         ui.horizontal_wrapped(|ui| {
                             let conf_active = item.status == InspectionStatus::Confirmed;
                             let confirm_btn = Button::new(
-                                RichText::new("확정 완료 (Enter)")
-                                    .strong()
-                                    .size(12.0)
-                                    .color(if conf_active {
+                                RichText::new("확정 (Enter)").strong().size(12.0).color(
+                                    if conf_active {
                                         Color32::WHITE
                                     } else {
                                         pal.confirmed
-                                    }),
+                                    },
+                                ),
                             )
                             .fill(if conf_active {
                                 pal.confirmed
@@ -1481,11 +2075,7 @@ impl FastOcrApp {
                                 pal.confirmed_bg
                             });
                             if ui.add(confirm_btn).clicked() {
-                                session.set_item_status(
-                                    page_idx,
-                                    item_id,
-                                    InspectionStatus::Confirmed,
-                                );
+                                next_status = Some(InspectionStatus::Confirmed);
                             }
 
                             let rev_active = item.status == InspectionStatus::NeedsReview;
@@ -1503,11 +2093,7 @@ impl FastOcrApp {
                                     pal.review_bg
                                 });
                             if ui.add(rev_btn).clicked() {
-                                session.set_item_status(
-                                    page_idx,
-                                    item_id,
-                                    InspectionStatus::NeedsReview,
-                                );
+                                next_status = Some(InspectionStatus::NeedsReview);
                             }
 
                             let auto_active = item.status == InspectionStatus::Auto;
@@ -1525,7 +2111,7 @@ impl FastOcrApp {
                                     pal.auto_bg
                                 });
                             if ui.add(auto_btn).clicked() {
-                                session.set_item_status(page_idx, item_id, InspectionStatus::Auto);
+                                next_status = Some(InspectionStatus::Auto);
                             }
                         });
 
@@ -1536,11 +2122,30 @@ impl FastOcrApp {
                                 .desired_width(f32::INFINITY),
                         );
                         if note_resp.changed() {
-                            session.set_item_note(page_idx, item_id, Some(self.note_draft.clone()));
+                            note_changed = true;
                         }
                     });
             });
 
+        if let Some(session) = self.session.as_mut() {
+            if reset_requested {
+                session.reset_item_to_auto(page_idx, item_id);
+                self.draft_key = None;
+            }
+            if let Some(new_gauge) = clicked_gauge {
+                session.set_item_gauge(page_idx, item_id, new_gauge.clone());
+                self.custom_gauge_draft = new_gauge.unwrap_or_default();
+            }
+            if apply_custom_gauge {
+                session.set_item_gauge(page_idx, item_id, Some(self.custom_gauge_draft.clone()));
+            }
+            if let Some(st) = next_status {
+                session.set_item_status(page_idx, item_id, st);
+            }
+            if note_changed {
+                session.set_item_note(page_idx, item_id, Some(self.note_draft.clone()));
+            }
+        }
         if focus_requested {
             self.focus_selected_item();
         }
@@ -1583,7 +2188,11 @@ impl FastOcrApp {
         }
 
         let mut next_page: Option<usize> = None;
-        let active_idx = self.session.as_ref().map_or(0, |s| s.current_page_idx);
+        let (active_idx, is_marked) = self
+            .session
+            .as_ref()
+            .map_or((0, false), |s| (s.current_page_idx, s.is_marked));
+        let scanning_page = self.pending_marking.as_ref().and_then(|j| j.scanning_page);
 
         ScrollArea::vertical()
             .id_salt("sidebar_pages_scroll")
@@ -1614,7 +2223,18 @@ impl FastOcrApp {
                                     RichText::new(format!("{}쪽", idx + 1)).strong().size(13.5),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if counts.needs_review > 0 {
+                                    if scanning_page == Some(idx) {
+                                        ui.label(
+                                            RichText::new("스캔 중...")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(pal.accent),
+                                        );
+                                    } else if !is_marked && counts.total == 0 {
+                                        ui.label(
+                                            RichText::new("마킹 대기").size(11.5).color(pal.review),
+                                        );
+                                    } else if counts.needs_review > 0 {
                                         ui.label(
                                             RichText::new(format!(
                                                 "검토 필요 {} / 전체 {}",
@@ -1643,7 +2263,7 @@ impl FastOcrApp {
                             if let Some(Some(tex)) = self.thumb_textures.get(idx) {
                                 ui.add_space(4.0);
                                 let tsize = tex.resolution_vec2();
-                                let w = ui.available_width().min(280.0);
+                                let w = ui.available_width().min(300.0);
                                 let h = (w * (tsize.y / tsize.x.max(1.0))).clamp(60.0, 170.0);
                                 ui.add(egui::Image::new((tex.id(), Vec2::new(w, h))));
                             }
@@ -1677,7 +2297,6 @@ impl FastOcrApp {
         ScrollArea::vertical()
             .id_salt("sidebar_settings_scroll")
             .show(ui, |ui| {
-                // Card 1: YAML Rules
                 Frame::NONE
                     .fill(pal.card_bg)
                     .stroke(Stroke::new(1.0, pal.border))
@@ -1726,7 +2345,6 @@ impl FastOcrApp {
 
                 ui.add_space(8.0);
 
-                // Card 2: OCR Assets
                 Frame::NONE
                     .fill(pal.card_bg)
                     .stroke(Stroke::new(1.0, pal.border))
@@ -1770,7 +2388,6 @@ impl FastOcrApp {
 
                 ui.add_space(8.0);
 
-                // Card 3: Display & Export Toggles
                 Frame::NONE
                     .fill(pal.card_bg)
                     .stroke(Stroke::new(1.0, pal.border))
@@ -1778,16 +2395,19 @@ impl FastOcrApp {
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("도면 표시 및 내보내기 옵션")
-                                .strong()
-                                .size(13.5),
-                        );
+                        ui.label(RichText::new("도면 표시 · 마킹 옵션").strong().size(13.5));
                         ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.enable_marking_animation,
+                            "실시간 스캔 · 팝인 마킹 애니메이션",
+                        );
                         ui.checkbox(&mut self.show_overlay, "도면 위 계측기 마킹·배지 표시 (V)");
                         ui.checkbox(&mut self.spotlight_selected, "선택 영역 집중 강조 (H)");
                         ui.checkbox(&mut self.show_text_with_gauge, "배지에 원문 함께 표시 (T)");
-                        ui.checkbox(&mut self.show_loupe_bar, "하단 선택 치수 확대 확인 바 표시");
+                        ui.checkbox(
+                            &mut self.show_loupe_preview,
+                            "좌측 편집기에 확대 미리보기 표시",
+                        );
                         ui.checkbox(
                             &mut self.allow_overwrite,
                             "내보내기 시 기존 파일 덮어쓰기 허용",
@@ -1796,7 +2416,6 @@ impl FastOcrApp {
 
                 ui.add_space(8.0);
 
-                // Card 4: Font & Security
                 Frame::NONE
                     .fill(pal.card_bg)
                     .stroke(Stroke::new(1.0, pal.border))
@@ -1843,486 +2462,6 @@ impl FastOcrApp {
         }
     }
 
-    fn render_right_topbar(&mut self, ui: &mut Ui) {
-        if self.session.is_none() {
-            return;
-        }
-        let pal = self.palette();
-        let frame = Frame::NONE
-            .fill(pal.card_bg)
-            .inner_margin(Margin::symmetric(12, 6))
-            .stroke(Stroke::new(1.0, pal.border));
-
-        let mut switch_delta: Option<isize> = None;
-
-        egui::Panel::top("right_viewport_topbar")
-            .frame(frame)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let (page_idx, total_pages, has_clean) =
-                        self.session.as_ref().map_or((0, 1, true), |s| {
-                            (
-                                s.current_page_idx,
-                                s.document.pages.len().max(1),
-                                s.has_clean_base_images,
-                            )
-                        });
-
-                    if ui.add_enabled(page_idx > 0, Button::new("◀")).clicked() {
-                        switch_delta = Some(-1);
-                    }
-                    ui.label(
-                        RichText::new(format!("{} / {}쪽", page_idx + 1, total_pages))
-                            .strong()
-                            .size(12.5),
-                    );
-                    if ui
-                        .add_enabled(page_idx + 1 < total_pages, Button::new("▶"))
-                        .clicked()
-                    {
-                        switch_delta = Some(1);
-                    }
-
-                    if !has_clean {
-                        ui.separator();
-                        ui.label(
-                            RichText::new("원본 없이 오버레이 PNG에서 열림")
-                                .size(11.5)
-                                .color(pal.danger),
-                        );
-                    }
-
-                    ui.separator();
-                    if let Some(session) = self.session.as_mut() {
-                        ui.selectable_value(&mut session.filter, StatusFilter::All, "전체");
-                        ui.selectable_value(
-                            &mut session.filter,
-                            StatusFilter::NeedsReview,
-                            "검토필요",
-                        );
-                        ui.selectable_value(&mut session.filter, StatusFilter::Auto, "Auto");
-                        ui.selectable_value(&mut session.filter, StatusFilter::Confirmed, "확정");
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .button("선택 확대 (F)")
-                            .on_hover_text("선택한 치수로 도면 중심 이동")
-                            .clicked()
-                        {
-                            self.focus_selected_item();
-                        }
-                        if ui.button("맞춤 (0)").clicked() {
-                            self.fit_next_frame = true;
-                        }
-                        if ui.button("+").clicked() {
-                            self.zoom = (self.zoom * 1.25).clamp(0.1, 8.0);
-                        }
-                        ui.label(
-                            RichText::new(format!("{:.0}%", self.zoom * 100.0))
-                                .monospace()
-                                .size(12.0),
-                        );
-                        if ui.button("-").clicked() {
-                            self.zoom = (self.zoom * 0.8).clamp(0.1, 8.0);
-                        }
-                        ui.separator();
-                        ui.checkbox(&mut self.show_text_with_gauge, "원문 (T)");
-                        ui.checkbox(&mut self.spotlight_selected, "집중 (H)");
-                        ui.checkbox(&mut self.show_overlay, "마킹 (V)");
-                    });
-                });
-            });
-
-        if let Some(delta) = switch_delta
-            && let Some(cur) = self.session.as_ref().map(|s| s.current_page_idx)
-        {
-            let target = (cur as isize + delta).max(0) as usize;
-            self.switch_page(target);
-        }
-    }
-
-    fn render_right_status_bar(&self, ui: &mut Ui) {
-        let pal = self.palette();
-        let frame = Frame::NONE
-            .fill(pal.card_bg)
-            .inner_margin(Margin::symmetric(12, 5))
-            .stroke(Stroke::new(1.0, pal.border));
-
-        egui::Panel::bottom("right_status_bar")
-            .frame(frame)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if self.pending_ocr.is_some() {
-                        ui.spinner();
-                    }
-                    if let Some(err) = self.last_error.as_deref() {
-                        ui.label(RichText::new(err).color(pal.danger).size(12.0));
-                    } else {
-                        ui.label(RichText::new(&self.status_message).size(12.0));
-                    }
-                    if let Some((cx, cy)) = self.hover_canvas_coords {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("{cx}, {cy} px"))
-                                .monospace()
-                                .size(11.5)
-                                .color(pal.muted),
-                        );
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(ADVISORY_NOTICE)
-                                .strong()
-                                .size(12.0)
-                                .color(pal.review),
-                        );
-                    });
-                });
-            });
-    }
-
-    fn render_right_loupe_panel(&mut self, ui: &mut Ui) {
-        let (page_idx, item_opt, available_gauges) = {
-            let Some(session) = self.session.as_ref() else {
-                return;
-            };
-            (
-                session.current_page_idx,
-                session.selected_item().cloned(),
-                session.available_gauges.clone(),
-            )
-        };
-        let Some(item) = item_opt else {
-            return;
-        };
-        let pal = self.palette();
-        let frame = Frame::NONE
-            .fill(pal.card_bg)
-            .inner_margin(Margin::symmetric(12, 7))
-            .stroke(Stroke::new(1.0, pal.border));
-
-        egui::Panel::bottom("right_loupe_bar")
-            .frame(frame)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "선택 치수 확대 확인 — #{} · {}",
-                            item.id,
-                            item.raw_text.as_deref().unwrap_or("(빈 값)")
-                        ))
-                        .strong()
-                        .size(12.5),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let toggle_text = if self.show_loupe_bar {
-                            "접기"
-                        } else {
-                            "펼치기"
-                        };
-                        if ui.small_button(toggle_text).clicked() {
-                            self.show_loupe_bar = !self.show_loupe_bar;
-                        }
-                    });
-                });
-
-                if !self.show_loupe_bar {
-                    return;
-                }
-
-                ui.add_space(4.0);
-                // Lazily build crisp crop around selected item
-                let bbox = finite_bbox(&item.polygon);
-                if let Some(bbox_coords) = bbox
-                    && let Some(raw_page) = self.session.as_ref().and_then(|s| s.current_raw_page())
-                {
-                    let key = (page_idx, item.id);
-                    if self
-                        .loupe_cache
-                        .as_ref()
-                        .is_none_or(|(cached_key, _, _)| *cached_key != key)
-                    {
-                        let crop = build_loupe_crop(&raw_page.raw_image, bbox_coords, 260, 82);
-                        let handle = ui.ctx().load_texture(
-                            format!("fastocr-loupe-{page_idx}-{}", item.id),
-                            crop.image,
-                            TextureOptions::LINEAR,
-                        );
-                        self.loupe_cache = Some((key, handle, crop.meta));
-                    }
-                } else {
-                    self.loupe_cache = None;
-                }
-
-                let mut jump_next = false;
-                let mut focus_clicked = false;
-                ui.horizontal(|ui| {
-                    // Left: Zoomed crop of drawing around the recognized item
-                    if let Some((_, tex, meta)) = self.loupe_cache.as_ref() {
-                        let draw_w = (meta.out_w as f32).clamp(160.0, 260.0);
-                        let draw_h = (meta.out_h as f32).clamp(60.0, 82.0);
-                        let (crop_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(draw_w, draw_h), Sense::hover());
-                        ui.painter()
-                            .rect_filled(crop_rect, CornerRadius::same(4), pal.canvas_bg);
-                        ui.painter().image(
-                            tex.id(),
-                            crop_rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                        if let Some((bmin_x, bmin_y, bmax_x, bmax_y)) = bbox {
-                            let sx = draw_w / meta.crop_w.max(1) as f32;
-                            let sy = draw_h / meta.crop_h.max(1) as f32;
-                            let hi = Rect::from_min_max(
-                                Pos2::new(
-                                    crop_rect.min.x + (bmin_x - meta.crop_x as f32) * sx,
-                                    crop_rect.min.y + (bmin_y - meta.crop_y as f32) * sy,
-                                ),
-                                Pos2::new(
-                                    crop_rect.min.x + (bmax_x - meta.crop_x as f32) * sx,
-                                    crop_rect.min.y + (bmax_y - meta.crop_y as f32) * sy,
-                                ),
-                            )
-                            .intersect(crop_rect);
-                            if hi.is_positive() {
-                                ui.painter().rect_stroke(
-                                    hi.expand(2.0),
-                                    CornerRadius::same(2),
-                                    Stroke::new(2.0, pal.selected),
-                                    StrokeKind::Outside,
-                                );
-                            }
-                        }
-                        ui.painter().rect_stroke(
-                            crop_rect,
-                            CornerRadius::same(4),
-                            Stroke::new(1.0, pal.border),
-                            StrokeKind::Outside,
-                        );
-                    }
-
-                    ui.add_space(8.0);
-
-                    // Center: Quick info + 1-click gauge chips
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(item.raw_text.as_deref().unwrap_or("(없음)"))
-                                    .strong()
-                                    .size(15.0),
-                            );
-                            let tol_text = if let Some(tol) = item.tolerance {
-                                format_tolerance(tol)
-                            } else if let Some(hw) = item.applied_tolerance_plus_minus {
-                                format!("±{hw}")
-                            } else {
-                                "-".to_owned()
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · 공차 {tol_text}",
-                                    kind_korean(item.kind)
-                                ))
-                                .size(12.0)
-                                .color(pal.muted),
-                            );
-                            if let Some(first_reason) = item.review_reasons.first() {
-                                Frame::NONE
-                                    .fill(pal.review_bg)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(6, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format_reason_korean(first_reason))
-                                                .size(11.5)
-                                                .color(pal.review),
-                                        );
-                                    });
-                            }
-                        });
-
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some(session) = self.session.as_mut() {
-                                for g in &available_gauges {
-                                    let active = item.gauge.as_deref() == Some(g.as_str());
-                                    let btn = Button::new(
-                                        RichText::new(g).strong().size(12.0).color(if active {
-                                            pal.accent_text
-                                        } else {
-                                            pal.text
-                                        }),
-                                    )
-                                    .fill(if active { pal.accent } else { pal.panel_bg });
-                                    if ui.add(btn).clicked() {
-                                        session.set_item_gauge(page_idx, item.id, Some(g.clone()));
-                                        self.custom_gauge_draft = g.clone();
-                                    }
-                                }
-                            }
-                        });
-                    });
-
-                    // Right: Quick Verify Buttons
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("도면 확대 (F)").clicked() {
-                            focus_clicked = true;
-                        }
-                        let next_btn =
-                            Button::new(RichText::new("다음 검토 (N)").color(Color32::WHITE))
-                                .fill(pal.review);
-                        if ui.add(next_btn).clicked() {
-                            jump_next = true;
-                        }
-                        let conf_btn = Button::new(
-                            RichText::new("확정 (Enter)").strong().color(Color32::WHITE),
-                        )
-                        .fill(pal.confirmed);
-                        if ui.add(conf_btn).clicked()
-                            && let Some(session) = self.session.as_mut()
-                        {
-                            session.set_item_status(page_idx, item.id, InspectionStatus::Confirmed);
-                            self.status_message = format!("항목 #{} 확정 완료", item.id);
-                        }
-                    });
-                });
-
-                if jump_next {
-                    self.jump_next_needs_review();
-                } else if focus_clicked {
-                    self.focus_selected_item();
-                }
-            });
-    }
-
-    fn render_empty_right_workspace(&mut self, ui: &mut Ui, avail_rect: Rect, pal: Palette) {
-        let missing_assets = OarEngine::missing_assets(&self.assets_dir);
-        let busy = self.pending_ocr.is_some();
-        let mut open_doc = false;
-        let mut open_json = false;
-        let mut open_settings = false;
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(avail_rect), |ui| {
-            ui.centered_and_justified(|ui| {
-                let card_w = (avail_rect.width() - 64.0).clamp(380.0, 620.0);
-                Frame::NONE
-                    .fill(pal.card_bg)
-                    .stroke(Stroke::new(1.0, pal.border))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(26))
-                    .show(ui, |ui| {
-                        ui.set_width(card_w);
-                        ui.vertical_centered(|ui| {
-                            Frame::NONE
-                                .fill(pal.accent)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(12, 5))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("FAST-OCR WORKBENCH")
-                                            .strong()
-                                            .size(12.5)
-                                            .color(pal.accent_text),
-                                    );
-                                });
-                            ui.add_space(10.0);
-                            ui.label(
-                                RichText::new("도면 치수 · 계측기 실시간 검토 화면")
-                                    .strong()
-                                    .size(21.0),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "좌측에서 메뉴와 치수 항목을 선택·수정하고, 우측 전체 화면에서 도면 위치와 확대 영역을 바로 확인하세요.",
-                                )
-                                .size(13.0)
-                                .color(pal.muted),
-                            );
-
-                            ui.add_space(18.0);
-                            Frame::NONE
-                                .fill(pal.panel_bg)
-                                .stroke(Stroke::new(1.5, pal.accent))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::same(20))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new(
-                                                "TIFF · PDF · PNG · JPG · WebP · EXR 또는 results.json 파일을 끌어다 놓으세요",
-                                            )
-                                            .strong()
-                                            .size(14.0),
-                                        );
-                                        ui.add_space(12.0);
-                                        ui.horizontal(|ui| {
-                                            let w = ui.available_width();
-                                            ui.add_space(((w - 330.0) * 0.5).max(0.0));
-                                            let primary = Button::new(
-                                                RichText::new("  도면 열기 (Ctrl+O)  ")
-                                                    .strong()
-                                                    .size(14.0)
-                                                    .color(pal.accent_text),
-                                            )
-                                            .fill(pal.accent)
-                                            .min_size(Vec2::new(160.0, 34.0));
-                                            if ui.add_enabled(!busy, primary).clicked() {
-                                                open_doc = true;
-                                            }
-                                            ui.add_space(8.0);
-                                            let secondary = Button::new(
-                                                RichText::new("  결과 열기 (.json)  ").size(13.5),
-                                            )
-                                            .min_size(Vec2::new(150.0, 34.0));
-                                            if ui.add_enabled(!busy, secondary).clicked() {
-                                                open_json = true;
-                                            }
-                                        });
-                                    });
-                                });
-
-                            ui.add_space(14.0);
-                            ui.horizontal(|ui| {
-                                let status_str = if missing_assets.is_empty() {
-                                    format!(
-                                        "OCR 모델 준비 완료 ({}/{})  |  규칙: {}",
-                                        REQUIRED_ASSET_FILES.len(),
-                                        REQUIRED_ASSET_FILES.len(),
-                                        file_label(&self.rules_path)
-                                    )
-                                } else {
-                                    format!(
-                                        "모델 파일 {}개 누락 (설정 탭에서 폴더 지정 가능)  |  규칙: {}",
-                                        missing_assets.len(),
-                                        file_label(&self.rules_path)
-                                    )
-                                };
-                                ui.label(RichText::new(status_str).size(12.0).color(pal.muted));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("설정 열기").clicked() {
-                                        open_settings = true;
-                                    }
-                                });
-                            });
-                        });
-                    });
-            });
-        });
-
-        if open_doc {
-            self.pick_and_open_tiff(ui.ctx());
-        } else if open_json {
-            self.pick_and_open_json(ui.ctx());
-        } else if open_settings {
-            self.sidebar_tab = SidebarTab::Settings;
-        }
-    }
-
     fn render_right_canvas(&mut self, ui: &mut Ui) {
         let pal = self.palette();
         self.hover_canvas_coords = None;
@@ -2333,15 +2472,56 @@ impl FastOcrApp {
                 let avail_rect = ui.available_rect_before_wrap();
                 self.canvas_avail_size = avail_rect.size();
 
-                if self.session.is_none() {
-                    ui.painter().rect_filled(avail_rect, 0.0, pal.canvas_bg);
-                    self.render_empty_right_workspace(ui, avail_rect, pal);
-                    return;
-                }
-
                 let (response, painter) =
                     ui.allocate_painter(avail_rect.size(), Sense::click_and_drag());
                 painter.rect_filled(avail_rect, 0.0, pal.canvas_bg);
+
+                if self.session.is_none() {
+                    let center = avail_rect.center();
+                    let title = if let Some(load) = self.pending_load.as_ref() {
+                        format!("도면 불러오는 중: {}", load.target_name)
+                    } else {
+                        "우측 도면 작업 캔버스".to_owned()
+                    };
+                    let subtitle = "좌측 '도면 열기' 또는 이 영역으로 TIFF · PDF · PNG · EXR · results.json 파일을 끌어다 놓으세요";
+                    let title_g = painter.layout_no_wrap(
+                        title,
+                        FontId::proportional(20.0),
+                        pal.text,
+                    );
+                    let sub_g = painter.layout(
+                        subtitle.to_owned(),
+                        FontId::proportional(13.0),
+                        pal.muted,
+                        (avail_rect.width() - 80.0).max(200.0),
+                    );
+                    let title_h = title_g.size().y;
+                    let box_rect = Rect::from_center_size(
+                        center,
+                        Vec2::new(
+                            (avail_rect.width() - 80.0).clamp(300.0, 560.0),
+                            title_h + sub_g.size().y + 52.0,
+                        ),
+                    );
+                    painter.rect_filled(box_rect, CornerRadius::same(12), pal.card_bg);
+                    painter.rect_stroke(
+                        box_rect,
+                        CornerRadius::same(12),
+                        Stroke::new(1.5, pal.border),
+                        StrokeKind::Outside,
+                    );
+                    painter.galley(
+                        Pos2::new(center.x - title_g.size().x * 0.5, box_rect.min.y + 18.0),
+                        title_g,
+                        pal.text,
+                    );
+                    painter.galley(
+                        Pos2::new(center.x - sub_g.size().x * 0.5, box_rect.min.y + 26.0 + title_h),
+                        sub_g,
+                        pal.muted,
+                    );
+                    return;
+                }
 
                 let page_idx = self.session.as_ref().map_or(0, |s| s.current_page_idx);
                 let img_dims = {
@@ -2375,8 +2555,8 @@ impl FastOcrApp {
                 };
 
                 if self.fit_next_frame && avail_rect.width() > 20.0 && avail_rect.height() > 20.0 {
-                    let scale_x = (avail_rect.width() - 32.0) / img_dims.0;
-                    let scale_y = (avail_rect.height() - 32.0) / img_dims.1;
+                    let scale_x = (avail_rect.width() - 28.0) / img_dims.0;
+                    let scale_y = (avail_rect.height() - 28.0) / img_dims.1;
                     self.zoom = scale_x.min(scale_y).clamp(0.1, 4.0);
                     self.pan = Vec2::ZERO;
                     self.fit_next_frame = false;
@@ -2446,6 +2626,15 @@ impl FastOcrApp {
                     }
                 }
 
+                let now = ui.ctx().input(|i| i.time);
+                let scanning_this_page = self
+                    .pending_marking
+                    .as_ref()
+                    .is_some_and(|job| job.scanning_page == Some(page_idx));
+                if scanning_this_page && self.enable_marking_animation {
+                    paint_scanline_overlay(&painter, img_rect, now, pal.accent);
+                }
+
                 let effective_hovered_id = hovered_canvas_item_id.or(self.hovered_list_item_id);
                 let mut hovered_tooltip: Option<(String, String, Option<f32>)> = None;
 
@@ -2459,9 +2648,11 @@ impl FastOcrApp {
                         )
                     };
 
+                    let anim_opt = self.page_reveals.get(&page_idx);
                     if self.spotlight_selected
                         && self.show_overlay
                         && let Some(sel_item) = session.selected_item()
+                        && anim_opt.is_none_or(|a| a.item_progress(sel_item.id, now).is_some())
                         && let Some((bx0, by0, bx1, by1)) = finite_bbox(&sel_item.polygon)
                     {
                         let focus_screen =
@@ -2494,20 +2685,26 @@ impl FastOcrApp {
                     }
 
                     let mut placed_badges = Vec::new();
-                    let mut selected_item_ref: Option<&AnnotationItem> = None;
-                    let mut hovered_item_ref: Option<&AnnotationItem> = None;
+                    let mut selected_item_ref: Option<(&AnnotationItem, f32)> = None;
+                    let mut hovered_item_ref: Option<(&AnnotationItem, f32)> = None;
 
-                    // Draw filtered-out items first (faint outline only), then visible items, then hovered & selected on top.
                     for pass_dimmed in [true, false] {
                         for item in &page.items {
+                            let Some(reveal) = (match anim_opt {
+                                Some(anim) => anim.item_progress(item.id, now),
+                                None => Some(1.0),
+                            }) else {
+                                continue;
+                            };
+
                             let is_selected = session.selected_item_id == Some(item.id);
                             let is_hovered = effective_hovered_id == Some(item.id);
                             if is_selected {
-                                selected_item_ref = Some(item);
+                                selected_item_ref = Some((item, reveal));
                                 continue;
                             }
                             if is_hovered {
-                                hovered_item_ref = Some(item);
+                                hovered_item_ref = Some((item, reveal));
                                 continue;
                             }
                             let is_dimmed = !visible_ids.contains(&item.id);
@@ -2519,6 +2716,7 @@ impl FastOcrApp {
                                     false,
                                     is_dimmed,
                                     self.show_text_with_gauge,
+                                    reveal,
                                     self.zoom,
                                     pal,
                                     avail_rect,
@@ -2529,7 +2727,7 @@ impl FastOcrApp {
                         }
                     }
 
-                    if let Some(hitem) = hovered_item_ref
+                    if let Some((hitem, hrev)) = hovered_item_ref
                         && (self.show_overlay || effective_hovered_id == Some(hitem.id))
                     {
                         paint_item_overlay(
@@ -2539,6 +2737,7 @@ impl FastOcrApp {
                             true,
                             false,
                             self.show_text_with_gauge,
+                            hrev,
                             self.zoom,
                             pal,
                             avail_rect,
@@ -2547,7 +2746,7 @@ impl FastOcrApp {
                         );
                     }
 
-                    if let Some(sitem) = selected_item_ref {
+                    if let Some((sitem, srev)) = selected_item_ref {
                         paint_item_overlay(
                             &painter,
                             sitem,
@@ -2555,6 +2754,7 @@ impl FastOcrApp {
                             effective_hovered_id == Some(sitem.id),
                             false,
                             self.show_text_with_gauge,
+                            srev,
                             self.zoom,
                             pal,
                             avail_rect,
@@ -2563,6 +2763,70 @@ impl FastOcrApp {
                         );
                     }
                 }
+
+                // Non-intrusive translucent top-left live activity pill on canvas when busy/animating
+                let live_banner = if let Some(job) = self.pending_marking.as_ref() {
+                    Some((format!("● {}", job.stage_text), pal.accent))
+                } else {
+                    self.page_reveals.get(&page_idx).map(|anim| {
+                        (
+                            format!(
+                                "● 실시간 계측기 마킹 표시 ({}/{})",
+                                anim.revealed_count(now),
+                                anim.total_count()
+                            ),
+                            pal.confirmed,
+                        )
+                    })
+                };
+                if let Some((pill_text, dot_color)) = live_banner {
+                    let g = painter.layout_no_wrap(
+                        pill_text,
+                        FontId::proportional(12.5),
+                        Color32::WHITE,
+                    );
+                    let pill_rect = Rect::from_min_size(
+                        Pos2::new(avail_rect.min.x + 12.0, avail_rect.min.y + 12.0),
+                        g.size() + Vec2::new(16.0, 10.0),
+                    );
+                    painter.rect_filled(
+                        pill_rect,
+                        CornerRadius::same(14),
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 215),
+                    );
+                    painter.rect_stroke(
+                        pill_rect,
+                        CornerRadius::same(14),
+                        Stroke::new(1.0, dot_color),
+                        StrokeKind::Outside,
+                    );
+                    painter.galley(pill_rect.min + Vec2::new(8.0, 5.0), g, Color32::WHITE);
+                }
+
+                // Non-intrusive bottom-right zoom & pixel coordinate HUD
+                let hud_text = match self.hover_canvas_coords {
+                    Some((cx, cy)) => format!("{:.0}% · {cx}, {cy} px", self.zoom * 100.0),
+                    None => format!("{:.0}%", self.zoom * 100.0),
+                };
+                let hud_galley = painter.layout_no_wrap(
+                    hud_text,
+                    FontId::monospace(11.5),
+                    Color32::from_rgba_unmultiplied(240, 244, 248, 240),
+                );
+                let hud_size = hud_galley.size() + Vec2::new(14.0, 6.0);
+                let hud_rect = Rect::from_min_size(
+                    Pos2::new(
+                        (avail_rect.max.x - hud_size.x - 10.0).max(avail_rect.min.x + 4.0),
+                        (avail_rect.max.y - hud_size.y - 10.0).max(avail_rect.min.y + 4.0),
+                    ),
+                    hud_size,
+                );
+                painter.rect_filled(
+                    hud_rect,
+                    CornerRadius::same(6),
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 185),
+                );
+                painter.galley(hud_rect.min + Vec2::new(7.0, 3.0), hud_galley, Color32::WHITE);
 
                 if let (Some(pos), Some((raw, gauge, conf))) =
                     (response.hover_pos(), hovered_tooltip)
@@ -2621,35 +2885,6 @@ impl FastOcrApp {
                 });
         }
 
-        if self.pending_ocr.is_some() {
-            egui::Window::new("오프라인 OCR 분석 중")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_min_width(320.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.add_space(6.0);
-                        let msg = if self.ocr_progress_page == 0 {
-                            format!("{} 모델 검증 및 로딩 중...", self.ocr_target_name)
-                        } else {
-                            format!(
-                                "{} — {}쪽 치수 인식 중...",
-                                self.ocr_target_name, self.ocr_progress_page
-                            )
-                        };
-                        ui.label(RichText::new(msg).strong());
-                    });
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("모든 처리는 로컬 CPU/ONNX 런타임에서만 실행됩니다.")
-                            .size(12.0)
-                            .color(pal.muted),
-                    );
-                });
-        }
-
         if self.show_help_modal {
             let mut open = self.show_help_modal;
             egui::Window::new("단축키 및 제품 정보")
@@ -2662,11 +2897,9 @@ impl FastOcrApp {
                         RichText::new(format!("Fast-OCR v{VERSION} · Windows Portable")).strong(),
                     );
                     ui.label(
-                        RichText::new(
-                            "좌측 메뉴 · 우측 도면 실시간 확인 워크벤치 (폐쇄망 오프라인 전용)",
-                        )
-                        .size(12.5)
-                        .color(pal.muted),
+                        RichText::new("좌측 메뉴 · 우측 도면 작업 캔버스 (폐쇄망 오프라인 전용)")
+                            .size(12.5)
+                            .color(pal.muted),
                     );
                     ui.separator();
                     Grid::new("shortcut_grid")
@@ -2811,7 +3044,7 @@ impl FastOcrApp {
                             wrong_password: true,
                         });
                     } else {
-                        self.start_ocr_with_password(ctx, prompt.path, Some(pw));
+                        self.start_open_drawing_with_password(ctx, prompt.path, Some(pw));
                     }
                 }
                 Some(false) => {
@@ -2828,12 +3061,9 @@ impl FastOcrApp {
 
 impl eframe::App for FastOcrApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_pending_ocr();
+        self.poll_background_jobs(ui.ctx());
         self.handle_shortcuts_and_drops(ui.ctx());
         self.render_left_sidebar(ui);
-        self.render_right_topbar(ui);
-        self.render_right_status_bar(ui);
-        self.render_right_loupe_panel(ui);
         self.render_right_canvas(ui);
         self.render_overlays_and_modals(ui.ctx());
     }

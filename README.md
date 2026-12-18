@@ -5,7 +5,7 @@
 [scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.1.0-win64/`)와 ZIP을 생성한다.
 
 - **포함 구성**: `Fast-OCR.exe`(GUI), `fastocr.exe`(CLI), `config/gauge_rules.yaml`, SHA-256 검증된 `assets/`(PP-OCRv6/v5 모델·사전·`onnxruntime.dll`), `사용설명서.txt`, `THIRD_PARTY_LICENSES.md`, `SHA256SUMS.txt`.
-- **주요 GUI 기능**: 좌측 메뉴·검토 사이드바(`검토`/`페이지`/`설정` 탭 · 호버 동기화 목록 · 원클릭 계측기/상태 편집) + 우측 전체 도면 뷰포트(선택 영역 집중 강조 `H` · 겹침 방지 배지 · 원문 병기 `T` · 하단 선택 치수 확대 미리보기), 드래그 앤 드롭(또는 탐색기에서 `Fast-OCR.exe`로 도면 끌어다 놓기), `다음 검토 항목(N)`, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.
+- **주요 GUI 기능**: 좌측 단일 사이드바(모든 메뉴·줌/페이지/표시 제어·`▶ 계측기 마킹 시작`·`검토`/`페이지`/`설정` 탭·확대 미리보기·원클릭 계측기/상태 편집) + 우측 100% 도면 작업 캔버스(스캔선 및 실시간 팝인 마킹 애니메이션·선택 영역 집중 강조 `H`·겹침 방지 배지·원문 병기 `T`), 드래그 앤 드롭(또는 탐색기에서 `Fast-OCR.exe`로 도면 끌어다 놓기), `다음 검토 항목(N)`, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.
 - [상용 GUI 및 포터블 패키징 보고서](docs/portable-gui-report.md)
 
 ## M7 · Windows 릴리스 번들 및 오프라인 업데이트
@@ -15,7 +15,7 @@
 
 ## M6 · 확인/수정 데스크톱 GUI (`fastocr-gui`)
 
-[fastocr-gui](crates/fastocr-gui)는 좌측 사이드바 메뉴(`검토`/`페이지`/`설정`)와 우측 전체 도면 뷰포트를 배치해 목록·도면 호버 연동, 선택 치수 확대 확인 바, 줌/팬/집중 강조, 치수 클릭 선택, YAML 기반 계측기 수정, 검사 상태(`Auto`/`NeedsReview`/`Confirmed`)·메모 편집, YAML 규칙 재적용, 수정된 오버레이 PNG/CSV/JSON 내보내기를 수행한다.
+[fastocr-gui](crates/fastocr-gui)는 모든 메뉴·제어·치수 편집기·확대 미리보기를 좌측 사이드바에 두고 우측 전체를 순수 도면 작업 캔버스로 제공합니다. 도면을 먼저 우측에 표시한 뒤 좌측 `계측기 마킹 시작` 버튼으로 페이지별 실시간 스캔 및 마킹 애니메이션을 실행하고, 호버 연동 선택, YAML 기반 계측기·상태·메모 수정, 규칙 재적용, 오버레이 PNG/CSV/JSON 내보내기를 수행한다.
 [M6 실행 방법과 검증 결과](docs/m6-report.md)
 
 ## M5 · 오버레이 PNG, CSV 및 통합 CLI

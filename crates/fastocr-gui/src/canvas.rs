@@ -221,6 +221,129 @@ pub fn compute_badge_rect(
     Rect::from_min_size(Pos2::new(base_x, y), badge_size)
 }
 
+/// Tracks real-time staggered pop-in reveal animation for one marked page.
+#[derive(Debug, Clone)]
+pub struct PageRevealAnim {
+    ordered_ids: Vec<usize>,
+    started_at: f64,
+    per_item_delay: f64,
+    pop_duration: f64,
+}
+
+impl PageRevealAnim {
+    /// Order page markings top-to-bottom (row-banded) then left-to-right for natural scanning reveal.
+    pub fn from_items(items: &[AnnotationItem], started_at: f64) -> Self {
+        let mut keyed: Vec<((i32, i32), usize)> = items
+            .iter()
+            .map(|item| {
+                let (band_y, band_x) = match finite_bbox(&item.polygon) {
+                    Some((min_x, min_y, _, _)) => {
+                        ((min_y / 32.0).floor() as i32, min_x.round() as i32)
+                    }
+                    None => (i32::MAX, item.id as i32),
+                };
+                ((band_y, band_x), item.id)
+            })
+            .collect();
+        keyed.sort_by_key(|(pos, id)| (*pos, *id));
+
+        let ordered_ids: Vec<usize> = keyed.into_iter().map(|(_, id)| id).collect();
+        let per_item_delay = (1.4 / ordered_ids.len().max(1) as f64).clamp(0.025, 0.085);
+        Self {
+            ordered_ids,
+            started_at,
+            per_item_delay,
+            pop_duration: 0.28,
+        }
+    }
+
+    /// Return `None` before an item begins appearing, or `Some(0.0..=1.0)` once revealed.
+    pub fn item_progress(&self, item_id: usize, now: f64) -> Option<f32> {
+        let Some(pos) = self.ordered_ids.iter().position(|id| *id == item_id) else {
+            return Some(1.0);
+        };
+        let age = now - (self.started_at + (pos as f64) * self.per_item_delay);
+        if age < 0.0 {
+            None
+        } else {
+            Some((age / self.pop_duration).clamp(0.0, 1.0) as f32)
+        }
+    }
+
+    /// Count how many items have started or finished revealing at `now`.
+    pub fn revealed_count(&self, now: f64) -> usize {
+        if self.ordered_ids.is_empty() {
+            return 0;
+        }
+        let elapsed = now - self.started_at;
+        if elapsed < 0.0 {
+            return 0;
+        }
+        let started = (elapsed / self.per_item_delay).floor() as usize + 1;
+        started.min(self.ordered_ids.len())
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.ordered_ids.len()
+    }
+
+    pub fn is_finished(&self, now: f64) -> bool {
+        if self.ordered_ids.is_empty() {
+            return true;
+        }
+        let end = self.started_at
+            + ((self.ordered_ids.len().saturating_sub(1)) as f64) * self.per_item_delay
+            + self.pop_duration;
+        now >= end
+    }
+}
+
+/// Paint a lightweight sweeping CAD scanline across `img_rect` while OCR is running on this page.
+pub fn paint_scanline_overlay(
+    painter: &egui::Painter,
+    img_rect: Rect,
+    time_sec: f64,
+    accent: Color32,
+) {
+    if !img_rect.is_positive() {
+        return;
+    }
+    let phase = ((time_sec % 1.4) / 1.4) as f32;
+    let scan_y = img_rect.min.y + img_rect.height() * phase;
+
+    painter.rect_stroke(
+        img_rect.expand(1.0),
+        CornerRadius::ZERO,
+        Stroke::new(
+            2.0,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150),
+        ),
+        StrokeKind::Outside,
+    );
+
+    let trail_h = 34.0_f32.min(img_rect.height() * 0.25);
+    let band_top = (scan_y - trail_h).max(img_rect.min.y);
+    let band_rect = Rect::from_min_max(
+        Pos2::new(img_rect.min.x, band_top),
+        Pos2::new(img_rect.max.x, scan_y),
+    );
+    if band_rect.is_positive() {
+        painter.rect_filled(
+            band_rect,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+        );
+    }
+
+    painter.line_segment(
+        [
+            Pos2::new(img_rect.min.x, scan_y),
+            Pos2::new(img_rect.max.x, scan_y),
+        ],
+        Stroke::new(2.2, accent),
+    );
+}
+
 /// Draw polygon highlight, selection corner brackets / hover crosshairs, leader line, and pill badge.
 #[expect(clippy::too_many_arguments)]
 pub fn paint_item_overlay(
@@ -230,13 +353,30 @@ pub fn paint_item_overlay(
     hovered: bool,
     dimmed: bool,
     show_text_with_gauge: bool,
+    reveal: f32,
     zoom: f32,
     pal: Palette,
     canvas_rect: Rect,
     placed_badges: &mut Vec<Rect>,
     to_screen: &dyn Fn(f32, f32) -> Pos2,
 ) {
+    let clamped_reveal = reveal.clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - clamped_reveal).powi(3);
+    if ease <= 0.01 {
+        return;
+    }
+
     let base_color = pal.status_fg(item.status);
+    let scale_alpha = |c: Color32, mul: f32| {
+        Color32::from_rgba_unmultiplied(
+            c.r(),
+            c.g(),
+            c.b(),
+            ((f32::from(c.a()) * mul).round().clamp(0.0, 255.0)) as u8,
+        )
+    };
+    let draw_color = scale_alpha(base_color, ease);
+
     let points: Vec<Pos2> = item
         .polygon
         .iter()
@@ -246,8 +386,7 @@ pub fn paint_item_overlay(
 
     if dimmed && !selected && !hovered {
         if points.len() >= 2 {
-            let faint =
-                Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), 68);
+            let faint = scale_alpha(base_color, 0.27 * ease);
             painter.add(egui::Shape::closed_line(points, Stroke::new(1.2, faint)));
         }
         return;
@@ -255,17 +394,17 @@ pub fn paint_item_overlay(
 
     if points.len() >= 3 {
         let fill_alpha = if selected {
-            58
+            58.0
         } else if hovered {
-            46
+            46.0
         } else {
-            24
+            24.0
         };
         let fill_color = Color32::from_rgba_unmultiplied(
             base_color.r(),
             base_color.g(),
             base_color.b(),
-            fill_alpha,
+            ((fill_alpha * ease).round().clamp(0.0, 255.0)) as u8,
         );
         painter.add(egui::Shape::convex_polygon(
             points.clone(),
@@ -284,7 +423,7 @@ pub fn paint_item_overlay(
         };
         painter.add(egui::Shape::closed_line(
             points,
-            Stroke::new(width, base_color),
+            Stroke::new(width, draw_color),
         ));
     }
 
@@ -293,29 +432,48 @@ pub fn paint_item_overlay(
     };
     let screen_box = Rect::from_min_max(to_screen(min_x, min_y), to_screen(max_x, max_y));
 
+    if clamped_reveal < 0.999 {
+        let pulse_alpha = ((215.0 * (1.0 - ease)).round().clamp(0.0, 255.0)) as u8;
+        let pulse_color = Color32::from_rgba_unmultiplied(
+            pal.selected.r(),
+            pal.selected.g(),
+            pal.selected.b(),
+            pulse_alpha,
+        );
+        painter.rect_stroke(
+            screen_box.expand(14.0 * (1.0 - ease)),
+            CornerRadius::same(4),
+            Stroke::new(2.2, pulse_color),
+            StrokeKind::Outside,
+        );
+    }
+
     if selected {
         let ring = screen_box.expand(5.0);
+        let sel_color = scale_alpha(pal.selected, ease);
         painter.rect_stroke(
             ring,
             CornerRadius::same(4),
-            Stroke::new(2.2, pal.selected),
+            Stroke::new(2.2, sel_color),
             StrokeKind::Outside,
         );
-        paint_corner_brackets(painter, ring.expand(3.0), Stroke::new(2.8, pal.selected));
+        paint_corner_brackets(painter, ring.expand(3.0), Stroke::new(2.8, sel_color));
     } else if hovered {
         let ring = screen_box.expand(4.0);
+        let hov_color = scale_alpha(pal.accent, ease);
         painter.rect_stroke(
             ring,
             CornerRadius::same(4),
-            Stroke::new(2.0, pal.accent),
+            Stroke::new(2.0, hov_color),
             StrokeKind::Outside,
         );
-        paint_hover_crosshairs(painter, ring, Stroke::new(1.6, pal.accent));
+        paint_hover_crosshairs(painter, ring, Stroke::new(1.6, hov_color));
     }
 
     let label = format_overlay_label(item, show_text_with_gauge);
     let font_size = (13.0 * zoom.clamp(0.7, 1.3)).clamp(11.0, 17.5);
-    let galley = painter.layout_no_wrap(label, FontId::proportional(font_size), Color32::WHITE);
+    let text_color = scale_alpha(Color32::WHITE, ease);
+    let galley = painter.layout_no_wrap(label, FontId::proportional(font_size), text_color);
     let badge_size = galley.size() + Vec2::new(10.0, 4.0);
     let badge_rect = compute_badge_rect(screen_box, badge_size, canvas_rect, placed_badges);
     placed_badges.push(badge_rect);
@@ -325,26 +483,21 @@ pub fn paint_item_overlay(
         let badge_edge = nearest_point_on_rect(anchor, badge_rect);
         painter.line_segment(
             [badge_edge, anchor],
-            Stroke::new(
-                1.2,
-                Color32::from_rgba_unmultiplied(
-                    base_color.r(),
-                    base_color.g(),
-                    base_color.b(),
-                    180,
-                ),
-            ),
+            Stroke::new(1.2, scale_alpha(base_color, 0.7 * ease)),
         );
     }
 
-    let border_color = if selected {
-        pal.selected
-    } else {
-        Color32::WHITE
-    };
+    let border_color = scale_alpha(
+        if selected {
+            pal.selected
+        } else {
+            Color32::WHITE
+        },
+        ease,
+    );
     painter.rect_filled(badge_rect.expand(1.2), CornerRadius::same(4), border_color);
-    painter.rect_filled(badge_rect, CornerRadius::same(3), base_color);
-    painter.galley(badge_rect.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+    painter.rect_filled(badge_rect, CornerRadius::same(3), draw_color);
+    painter.galley(badge_rect.min + Vec2::new(5.0, 2.0), galley, text_color);
 }
 
 fn paint_corner_brackets(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
@@ -482,5 +635,63 @@ mod tests {
         assert!(!rect_a.intersects(rect_b));
         assert!(canvas.contains_rect(rect_a));
         assert!(canvas.contains_rect(rect_b));
+    }
+
+    #[test]
+    fn page_reveal_anim_orders_top_to_bottom_and_progresses_smoothly() {
+        use fastocr_parse::Kind;
+        use fastocr_render::Point;
+        use fastocr_rules::MatchedBy;
+
+        let make_item = |id: usize, x: f32, y: f32| AnnotationItem {
+            id,
+            page: 1,
+            polygon: vec![
+                Point { x, y },
+                Point { x: x + 30.0, y },
+                Point {
+                    x: x + 30.0,
+                    y: y + 12.0,
+                },
+                Point { x, y: y + 12.0 },
+            ],
+            raw_text: Some("10".to_owned()),
+            kind: Kind::Length,
+            nominal: Some(10.0),
+            tolerance: None,
+            thread_pitch: None,
+            chamfer_angle_deg: None,
+            detection_confidence: Some(0.95),
+            recognition_confidence: Some(0.95),
+            auto_gauge: Some("V.C".to_owned()),
+            gauge: Some("V.C".to_owned()),
+            matched_by: MatchedBy::ToleranceRule,
+            applied_tolerance_plus_minus: None,
+            status: InspectionStatus::Auto,
+            review_reasons: vec![],
+            manual_override: false,
+            inspector_note: None,
+        };
+
+        let empty = PageRevealAnim::from_items(&[], 10.0);
+        assert_eq!(empty.total_count(), 0);
+        assert!(empty.is_finished(10.0));
+
+        // ID 1 is below ID 2, ID 3 is right of ID 2 -> reveal order must be [2, 3, 1].
+        let items = [
+            make_item(1, 20.0, 200.0),
+            make_item(2, 10.0, 12.0),
+            make_item(3, 120.0, 18.0),
+        ];
+        let anim = PageRevealAnim::from_items(&items, 10.0);
+        assert_eq!(anim.total_count(), 3);
+        assert_eq!(anim.revealed_count(10.0), 1);
+        assert!(anim.item_progress(2, 10.0).is_some());
+        assert!(anim.item_progress(1, 10.0).is_none());
+        assert!(!anim.is_finished(10.0));
+
+        assert_eq!(anim.revealed_count(15.0), 3);
+        assert_eq!(anim.item_progress(1, 15.0), Some(1.0));
+        assert!(anim.is_finished(15.0));
     }
 }
