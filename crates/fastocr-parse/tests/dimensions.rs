@@ -341,7 +341,10 @@ fn dimension_related_filter_keeps_dimensions_and_excludes_non_dimension_text() {
         "작성 홍길동 2026",
         "A",
         "R",
+        "0",
         "NaN",
+        "투영C-C",
+        "단면 L-L",
         "주기 2. 다.1) 항 적용",
         "( 주기 3. 나 , 다항 적용 제외 )",
     ];

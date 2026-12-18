@@ -1313,6 +1313,13 @@ impl FastOcrApp {
         }
     }
 
+    fn format_gauge_compact(&self, gauge: &str) -> String {
+        match self.gauge_shortcuts.get(gauge) {
+            Some(ch) => format!("{gauge}({ch})"),
+            None => gauge.to_owned(),
+        }
+    }
+
     fn selected_common_gauge_label(&self) -> String {
         let Some(session) = self.session.as_ref() else {
             return "계측기 선택".to_owned();
@@ -2332,10 +2339,23 @@ impl FastOcrApp {
         let mut clicked_row_id = None;
         let mut inline_picked_gauge: Option<Option<String>> = None;
         let mut inline_confirm = false;
+        let mut inline_unconfirm = false;
         let mut inline_delete = false;
         let mut inline_clear = false;
         let inline_gauges = self.configured_gauge_list();
         let inline_common_gauge = self.selected_common_gauge_label();
+        let all_selected_confirmed = self.session.as_ref().is_some_and(|s| {
+            let ids = s.selected_ids_sorted();
+            !ids.is_empty()
+                && s.current_page().is_some_and(|p| {
+                    ids.iter().all(|id| {
+                        p.items
+                            .iter()
+                            .find(|it| it.id == *id)
+                            .is_some_and(|it| it.status == InspectionStatus::Confirmed)
+                    })
+                })
+        });
         let list_h = (ui.available_height() * 0.36).clamp(115.0, 240.0);
 
         ScrollArea::vertical()
@@ -2420,65 +2440,107 @@ impl FastOcrApp {
 
                             if show_inline_menu {
                                 ui.add_space(4.0);
-                                let sel_label = if selected_set.len() > 1 {
-                                    inline_common_gauge.as_str()
+                                let inline_is_confirmed = if selected_set.len() > 1 {
+                                    all_selected_confirmed
                                 } else {
-                                    row.gauge.as_deref().unwrap_or("미할당")
+                                    row.status == InspectionStatus::Confirmed
                                 };
-                                if let Some(picked) = self.render_uniform_gauge_buttons(
-                                    ui,
-                                    &inline_gauges,
-                                    sel_label,
-                                    23.0,
-                                    pal,
-                                ) {
-                                    inline_picked_gauge = Some(picked);
-                                }
-                                ui.add_space(3.0);
-                                ui.horizontal(|ui| {
-                                    let action_w =
-                                        ((ui.available_width() - 6.0) * 0.5).clamp(70.0, 140.0);
-                                    if ui
-                                        .add_sized(
-                                            Vec2::new(action_w, 22.0),
-                                            Button::new(
-                                                RichText::new("확정")
-                                                    .strong()
-                                                    .size(11.0)
-                                                    .color(Color32::WHITE),
+                                if inline_is_confirmed {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_sized(
+                                                Vec2::new(72.0, 19.0),
+                                                Button::new(
+                                                    RichText::new("↩ 되돌리기")
+                                                        .strong()
+                                                        .size(10.5)
+                                                        .color(pal.review),
+                                                )
+                                                .fill(pal.review_bg)
+                                                .stroke(Stroke::new(1.0, pal.review)),
                                             )
-                                            .fill(pal.confirmed),
-                                        )
-                                        .clicked()
-                                    {
-                                        inline_confirm = true;
-                                    }
-                                    if ui
-                                        .add_sized(
-                                            Vec2::new(action_w, 22.0),
-                                            Button::new(
-                                                RichText::new("삭제")
-                                                    .strong()
-                                                    .size(11.0)
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(pal.danger),
-                                        )
-                                        .clicked()
-                                    {
-                                        inline_delete = true;
-                                    }
-                                    if selected_set.len() > 1 {
-                                        ui.label(
-                                            RichText::new(format!("({}건)", selected_set.len()))
+                                            .on_hover_text("확정 상태를 되돌려 다시 편집합니다")
+                                            .clicked()
+                                        {
+                                            inline_unconfirm = true;
+                                        }
+                                        if selected_set.len() > 1 {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "({}건)",
+                                                    selected_set.len()
+                                                ))
                                                 .size(10.5)
                                                 .color(pal.selected),
-                                        );
-                                        if ui.small_button("해제").clicked() {
-                                            inline_clear = true;
+                                            );
+                                            if ui.small_button("해제").clicked() {
+                                                inline_clear = true;
+                                            }
                                         }
+                                    });
+                                } else {
+                                    let sel_label = if selected_set.len() > 1 {
+                                        inline_common_gauge.as_str()
+                                    } else {
+                                        row.gauge.as_deref().unwrap_or("미할당")
+                                    };
+                                    if let Some(picked) = self.render_uniform_gauge_buttons(
+                                        ui,
+                                        &inline_gauges,
+                                        sel_label,
+                                        18.0,
+                                        pal,
+                                    ) {
+                                        inline_picked_gauge = Some(picked);
                                     }
-                                });
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        let action_w = 54.0_f32;
+                                        if ui
+                                            .add_sized(
+                                                Vec2::new(action_w, 19.0),
+                                                Button::new(
+                                                    RichText::new("확정")
+                                                        .strong()
+                                                        .size(10.5)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(pal.confirmed),
+                                            )
+                                            .clicked()
+                                        {
+                                            inline_confirm = true;
+                                        }
+                                        if ui
+                                            .add_sized(
+                                                Vec2::new(action_w, 19.0),
+                                                Button::new(
+                                                    RichText::new("삭제")
+                                                        .strong()
+                                                        .size(10.5)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(pal.danger),
+                                            )
+                                            .clicked()
+                                        {
+                                            inline_delete = true;
+                                        }
+                                        if selected_set.len() > 1 {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "({}건)",
+                                                    selected_set.len()
+                                                ))
+                                                .size(10.5)
+                                                .color(pal.selected),
+                                            );
+                                            if ui.small_button("해제").clicked() {
+                                                inline_clear = true;
+                                            }
+                                        }
+                                    });
+                                }
                             }
                         });
 
@@ -2528,6 +2590,20 @@ impl FastOcrApp {
             } else {
                 format!("항목 #{} 확정 완료", ids[0])
             };
+        } else if inline_unconfirm && let Some(session) = self.session.as_mut() {
+            let ids = session.selected_ids_sorted();
+            let pidx = session.current_page_idx;
+            let mut reverted = 0usize;
+            for id in &ids {
+                if session.unconfirm_item(pidx, *id) {
+                    reverted += 1;
+                }
+            }
+            self.status_message = if ids.len() > 1 {
+                format!("선택 {reverted}건 확정을 되돌렸습니다.")
+            } else {
+                format!("항목 #{} 확정을 되돌렸습니다.", ids[0])
+            };
         }
         if inline_delete {
             self.request_delete_selected();
@@ -2568,10 +2644,24 @@ impl FastOcrApp {
         };
 
         if selected_ids.len() > 1 {
+            let mut request_confirm = false;
+            let mut request_unconfirm = false;
             let mut request_del = false;
             let mut request_clear = false;
             let mut batch_gauge: Option<Option<String>> = None;
             let common_gauge_label = self.selected_common_gauge_label();
+            let all_confirmed = self
+                .session
+                .as_ref()
+                .and_then(|s| s.document.pages.get(page_idx))
+                .is_some_and(|page| {
+                    selected_ids.iter().all(|id| {
+                        page.items
+                            .iter()
+                            .find(|it| it.id == *id)
+                            .is_some_and(|it| it.status == InspectionStatus::Confirmed)
+                    })
+                });
             let preview_labels: Vec<String> = self
                 .session
                 .as_ref()
@@ -2627,38 +2717,95 @@ impl FastOcrApp {
                         }
                     });
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("계측기 일괄 선택")
-                            .size(12.0)
-                            .color(pal.muted),
-                    );
-                    ui.add_space(3.0);
-                    if let Some(picked) = self.render_uniform_gauge_buttons(
-                        ui,
-                        &available_gauges,
-                        &common_gauge_label,
-                        26.0,
-                        pal,
-                    ) {
-                        batch_gauge = Some(picked);
-                    }
-                    ui.add_space(6.0);
-                    let del_btn = Button::new(
-                        RichText::new(format!("선택 마킹 {}건 삭제 (Del)", selected_ids.len()))
-                            .strong()
-                            .size(12.5)
-                            .color(Color32::WHITE),
-                    )
-                    .fill(pal.danger)
-                    .min_size(Vec2::new(ui.available_width(), 28.0));
-                    if ui.add(del_btn).clicked() {
-                        request_del = true;
+                    if all_confirmed {
+                        if ui
+                            .add_sized(
+                                Vec2::new(112.0, 21.0),
+                                Button::new(
+                                    RichText::new(format!("↩ 되돌리기 ({}건)", selected_ids.len()))
+                                        .strong()
+                                        .size(11.0)
+                                        .color(pal.review),
+                                )
+                                .fill(pal.review_bg)
+                                .stroke(Stroke::new(1.0, pal.review)),
+                            )
+                            .on_hover_text("선택된 마킹들의 확정을 되돌려 다시 편집합니다")
+                            .clicked()
+                        {
+                            request_unconfirm = true;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("계측기 일괄 선택")
+                                .size(12.0)
+                                .color(pal.muted),
+                        );
+                        ui.add_space(3.0);
+                        if let Some(picked) = self.render_uniform_gauge_buttons(
+                            ui,
+                            &available_gauges,
+                            &common_gauge_label,
+                            19.0,
+                            pal,
+                        ) {
+                            batch_gauge = Some(picked);
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_sized(
+                                    Vec2::new(88.0, 21.0),
+                                    Button::new(
+                                        RichText::new(format!("확정 ({}건)", selected_ids.len()))
+                                            .strong()
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(pal.confirmed),
+                                )
+                                .clicked()
+                            {
+                                request_confirm = true;
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(88.0, 21.0),
+                                    Button::new(
+                                        RichText::new(format!("삭제 ({}건)", selected_ids.len()))
+                                            .strong()
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(pal.danger),
+                                )
+                                .clicked()
+                            {
+                                request_del = true;
+                            }
+                        });
                     }
                 });
             if let Some(new_gauge) = batch_gauge {
                 self.apply_gauge_to_selected(new_gauge);
             }
-            if request_del {
+            if request_confirm && let Some(session) = self.session.as_mut() {
+                let mut changed = 0usize;
+                for id in &selected_ids {
+                    if session.set_item_status(page_idx, *id, InspectionStatus::Confirmed) {
+                        changed += 1;
+                    }
+                }
+                self.status_message = format!("선택 {changed}건 확정 완료");
+            } else if request_unconfirm && let Some(session) = self.session.as_mut() {
+                let mut reverted = 0usize;
+                for id in &selected_ids {
+                    if session.unconfirm_item(page_idx, *id) {
+                        reverted += 1;
+                    }
+                }
+                self.status_message = format!("선택 {reverted}건 확정을 되돌렸습니다.");
+            } else if request_del {
                 self.request_delete_selected();
             } else if request_clear && let Some(session) = self.session.as_mut() {
                 session.clear_selection();
@@ -2714,8 +2861,10 @@ impl FastOcrApp {
             self.loupe_cache = None;
         }
 
+        let is_confirmed = item.status == InspectionStatus::Confirmed;
         let mut focus_requested = false;
         let mut reset_requested = false;
+        let mut unconfirm_requested = false;
         let mut delete_requested = false;
         let mut clicked_gauge: Option<Option<String>> = None;
         let mut apply_custom_gauge = false;
@@ -2751,17 +2900,19 @@ impl FastOcrApp {
                                     );
                                 });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(Button::new(
-                                        RichText::new("삭제").size(11.5).color(pal.danger),
-                                    ))
-                                    .on_hover_text("선택된 마킹 삭제 (Del / Backspace)")
-                                    .clicked()
-                                {
-                                    delete_requested = true;
-                                }
-                                if ui.small_button("자동 복원").clicked() {
-                                    reset_requested = true;
+                                if !is_confirmed {
+                                    if ui
+                                        .add(Button::new(
+                                            RichText::new("삭제").size(11.5).color(pal.danger),
+                                        ))
+                                        .on_hover_text("선택된 마킹 삭제 (Del / Backspace)")
+                                        .clicked()
+                                    {
+                                        delete_requested = true;
+                                    }
+                                    if ui.small_button("자동 복원").clicked() {
+                                        reset_requested = true;
+                                    }
                                 }
                                 if ui
                                     .small_button("도면 중심 (F)")
@@ -2901,88 +3052,98 @@ impl FastOcrApp {
                         }
 
                         ui.add_space(5.0);
-                        ui.label(RichText::new("계측기 선택").size(12.0).color(pal.muted));
-                        ui.add_space(3.0);
-                        let current_label = item.gauge.as_deref().unwrap_or("미할당");
-                        if let Some(picked) = self.render_uniform_gauge_buttons(
-                            ui,
-                            &available_gauges,
-                            current_label,
-                            26.0,
-                            pal,
-                        ) {
-                            clicked_gauge = Some(picked);
-                        }
-                        ui.add_space(4.0);
-
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [ui.available_width() - 56.0, 24.0],
-                                TextEdit::singleline(&mut self.custom_gauge_draft)
-                                    .hint_text("직접 계측기명 입력..."),
-                            );
-                            if ui.button("적용").clicked() {
-                                apply_custom_gauge = true;
+                        if is_confirmed {
+                            if ui
+                                .add_sized(
+                                    Vec2::new(84.0, 21.0),
+                                    Button::new(
+                                        RichText::new("↩ 되돌리기")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(pal.review),
+                                    )
+                                    .fill(pal.review_bg)
+                                    .stroke(Stroke::new(1.0, pal.review)),
+                                )
+                                .on_hover_text("확정 상태를 되돌려 다시 편집합니다")
+                                .clicked()
+                            {
+                                unconfirm_requested = true;
                             }
-                        });
+                        } else {
+                            ui.label(RichText::new("계측기 선택").size(12.0).color(pal.muted));
+                            ui.add_space(3.0);
+                            let current_label = item.gauge.as_deref().unwrap_or("미할당");
+                            if let Some(picked) = self.render_uniform_gauge_buttons(
+                                ui,
+                                &available_gauges,
+                                current_label,
+                                19.0,
+                                pal,
+                            ) {
+                                clicked_gauge = Some(picked);
+                            }
+                            ui.add_space(3.0);
 
-                        ui.add_space(5.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let conf_active = item.status == InspectionStatus::Confirmed;
-                            let confirm_btn = Button::new(
-                                RichText::new("확정 (Enter)").strong().size(12.0).color(
-                                    if conf_active {
-                                        Color32::WHITE
-                                    } else {
-                                        pal.confirmed
-                                    },
-                                ),
-                            )
-                            .fill(if conf_active {
-                                pal.confirmed
-                            } else {
-                                pal.confirmed_bg
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [ui.available_width() - 56.0, 22.0],
+                                    TextEdit::singleline(&mut self.custom_gauge_draft)
+                                        .hint_text("직접 계측기명 입력..."),
+                                );
+                                if ui.button("적용").clicked() {
+                                    apply_custom_gauge = true;
+                                }
                             });
-                            if ui.add(confirm_btn).clicked() {
-                                next_status = Some(InspectionStatus::Confirmed);
-                            }
 
-                            let rev_active = item.status == InspectionStatus::NeedsReview;
-                            let rev_btn =
-                                Button::new(RichText::new("검토필요").strong().size(12.0).color(
-                                    if rev_active {
-                                        Color32::WHITE
-                                    } else {
-                                        pal.review
-                                    },
-                                ))
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let confirm_btn = Button::new(
+                                    RichText::new("확정 (Enter)")
+                                        .strong()
+                                        .size(11.0)
+                                        .color(pal.confirmed),
+                                )
+                                .fill(pal.confirmed_bg);
+                                if ui.add_sized(Vec2::new(82.0, 20.0), confirm_btn).clicked() {
+                                    next_status = Some(InspectionStatus::Confirmed);
+                                }
+
+                                let rev_active = item.status == InspectionStatus::NeedsReview;
+                                let rev_btn = Button::new(
+                                    RichText::new("검토필요").strong().size(11.0).color(
+                                        if rev_active {
+                                            Color32::WHITE
+                                        } else {
+                                            pal.review
+                                        },
+                                    ),
+                                )
                                 .fill(if rev_active {
                                     pal.review
                                 } else {
                                     pal.review_bg
                                 });
-                            if ui.add(rev_btn).clicked() {
-                                next_status = Some(InspectionStatus::NeedsReview);
-                            }
+                                if ui.add_sized(Vec2::new(66.0, 20.0), rev_btn).clicked() {
+                                    next_status = Some(InspectionStatus::NeedsReview);
+                                }
 
-                            let auto_active = item.status == InspectionStatus::Auto;
-                            let auto_btn =
-                                Button::new(RichText::new("Auto").strong().size(12.0).color(
-                                    if auto_active {
-                                        Color32::WHITE
-                                    } else {
-                                        pal.auto
-                                    },
-                                ))
-                                .fill(if auto_active {
-                                    pal.auto
-                                } else {
-                                    pal.auto_bg
-                                });
-                            if ui.add(auto_btn).clicked() {
-                                next_status = Some(InspectionStatus::Auto);
-                            }
-                        });
+                                let auto_active = item.status == InspectionStatus::Auto;
+                                let auto_btn = Button::new(
+                                    RichText::new("Auto").strong().size(11.0).color(
+                                        if auto_active {
+                                            Color32::WHITE
+                                        } else {
+                                            pal.auto
+                                        },
+                                    ),
+                                )
+                                .fill(if auto_active { pal.auto } else { pal.auto_bg });
+                                if ui.add_sized(Vec2::new(52.0, 20.0), auto_btn).clicked() {
+                                    next_status = Some(InspectionStatus::Auto);
+                                }
+                            });
+                        }
 
                         ui.add_space(4.0);
                         let note_resp = ui.add(
@@ -2997,6 +3158,10 @@ impl FastOcrApp {
             });
 
         if let Some(session) = self.session.as_mut() {
+            if unconfirm_requested {
+                session.unconfirm_item(page_idx, item_id);
+                self.status_message = format!("항목 #{item_id} 확정을 되돌렸습니다.");
+            }
             if reset_requested {
                 session.reset_item_to_auto(page_idx, item_id);
                 self.draft_key = None;
@@ -3023,7 +3188,7 @@ impl FastOcrApp {
         }
     }
 
-    /// Render a 3-column grid of equal-sized, gauge-colored selection buttons (all configured gauges + 미할당).
+    /// Render a compact grid of equal-sized, gauge-colored selection buttons (half previous size).
     fn render_uniform_gauge_buttons(
         &self,
         ui: &mut Ui,
@@ -3033,11 +3198,12 @@ impl FastOcrApp {
         pal: Palette,
     ) -> Option<Option<String>> {
         let mut clicked: Option<Option<String>> = None;
-        let gap = 5.0_f32;
-        let cols = 3usize;
-        let btn_w = ((ui.available_width().max(180.0) - gap * ((cols - 1) as f32)) / cols as f32)
+        let gap = 3.0_f32;
+        let avail = ui.available_width().max(180.0);
+        let cols = if avail >= 310.0 { 6usize } else { 4usize };
+        let btn_w = ((avail - gap * ((cols - 1) as f32)) / cols as f32)
             .floor()
-            .max(54.0);
+            .max(48.0);
         let btn_size = Vec2::new(btn_w, button_height);
 
         let mut entries: Vec<Option<&str>> = gauges.iter().map(|g| Some(g.as_str())).collect();
@@ -3046,6 +3212,7 @@ impl FastOcrApp {
         for chunk in entries.chunks(cols) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
+                ui.spacing_mut().button_padding = Vec2::new(2.0, 1.0);
                 for &entry in chunk {
                     let g_color = pal.gauge_color(entry);
                     let active = match entry {
@@ -3053,8 +3220,12 @@ impl FastOcrApp {
                         None => active_gauge_label == "미할당",
                     };
                     let label = match entry {
-                        Some(g) => self.format_gauge_with_shortcut(g),
+                        Some(g) => self.format_gauge_compact(g),
                         None => "미할당".to_owned(),
+                    };
+                    let tip = match entry {
+                        Some(g) => self.format_gauge_with_shortcut(g),
+                        None => "계측기 미할당".to_owned(),
                     };
                     let text_color = if active { Color32::WHITE } else { g_color };
                     let fill = if active {
@@ -3068,15 +3239,15 @@ impl FastOcrApp {
                         Stroke::new(1.0, g_color)
                     };
                     let btn =
-                        Button::new(RichText::new(label).strong().size(11.5).color(text_color))
+                        Button::new(RichText::new(label).strong().size(10.0).color(text_color))
                             .fill(fill)
                             .stroke(stroke);
-                    if ui.add_sized(btn_size, btn).clicked() {
+                    if ui.add_sized(btn_size, btn).on_hover_text(tip).clicked() {
                         clicked = Some(entry.map(str::to_owned));
                     }
                 }
             });
-            ui.add_space(3.0);
+            ui.add_space(2.0);
         }
 
         clicked

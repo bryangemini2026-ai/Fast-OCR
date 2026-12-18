@@ -4,7 +4,10 @@ mod oar;
 use fastocr_preprocess::{PageError, pages};
 use image::RgbImage;
 use serde::Serialize;
-use std::io::{Read, Seek};
+use std::{
+    collections::VecDeque,
+    io::{Read, Seek},
+};
 use thiserror::Error;
 
 pub use oar::{OarEngine, REQUIRED_ASSET_FILES};
@@ -153,6 +156,304 @@ pub fn recognize_tiff(
         .collect()
 }
 
+/// Detect non-dimension CAD drawing graphics (solid triangular section arrows `↓ ↑ ← →`,
+/// circled part balloons `③`/`⑤`, or severely truncated wide banners misread as 1-2 digits)
+/// when OCR returns a bare 1-2 digit ASCII integer.
+pub fn is_non_dimension_cad_graphic(
+    image: &RgbImage,
+    polygon: &[Point],
+    raw_text: Option<&str>,
+) -> bool {
+    let raw = raw_text.map(str::trim).unwrap_or_default();
+    if raw.is_empty() || raw.len() > 2 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let (img_w, img_h) = image.dimensions();
+    let Some((x0, y0, x1, y1)) = polygon_clamped_bbox(polygon, img_w, img_h) else {
+        return false;
+    };
+    let bw = x1.saturating_sub(x0);
+    let bh = y1.saturating_sub(y0);
+    if bw < 4 || bh < 4 {
+        return false;
+    }
+
+    if (bw as f32) >= (bh as f32) * 2.5 {
+        return true;
+    }
+
+    has_solid_section_arrow(image, x0, y0, x1, y1) || has_circled_balloon(image, x0, y0, x1, y1)
+}
+
+fn polygon_clamped_bbox(polygon: &[Point], img_w: u32, img_h: u32) -> Option<(u32, u32, u32, u32)> {
+    if img_w < 4 || img_h < 4 {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut any = false;
+    for pt in polygon {
+        if pt.x.is_finite() && pt.y.is_finite() {
+            any = true;
+            min_x = min_x.min(pt.x);
+            min_y = min_y.min(pt.y);
+            max_x = max_x.max(pt.x);
+            max_y = max_y.max(pt.y);
+        }
+    }
+    if !any {
+        return None;
+    }
+    let x0 = (min_x.floor() as i64).clamp(0, i64::from(img_w)) as u32;
+    let y0 = (min_y.floor() as i64).clamp(0, i64::from(img_h)) as u32;
+    let x1 = (max_x.ceil() as i64).clamp(0, i64::from(img_w)) as u32;
+    let y1 = (max_y.ceil() as i64).clamp(0, i64::from(img_h)) as u32;
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+fn is_dark_pixel(image: &RgbImage, x: u32, y: u32, threshold: u32) -> bool {
+    let [r, g, b] = image.get_pixel(x, y).0;
+    let luma = (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8;
+    luma < threshold
+}
+
+fn has_solid_section_arrow(image: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+    let (img_w, img_h) = image.dimensions();
+    let pad = 8_u32;
+    let cx0 = x0.saturating_sub(pad);
+    let cy0 = y0.saturating_sub(pad);
+    let cx1 = (x1 + pad).min(img_w);
+    let cy1 = (y1 + pad).min(img_h);
+    let cw = cx1.saturating_sub(cx0) as usize;
+    let ch = cy1.saturating_sub(cy0) as usize;
+    if cw < 16 || ch < 16 || u64::from(cw as u32) * u64::from(ch as u32) > 250_000 {
+        return false;
+    }
+
+    let mut dark = vec![false; cw * ch];
+    for ry in 0..ch {
+        for rx in 0..cw {
+            dark[ry * cw + rx] = is_dark_pixel(image, cx0 + rx as u32, cy0 + ry as u32, 185);
+        }
+    }
+
+    // Check vertical arrow (rows x cols) then horizontal arrow (cols x rows).
+    if detect_taper_along_axis(&dark, ch, cw, true) {
+        return true;
+    }
+    detect_taper_along_axis(&dark, ch, cw, false)
+}
+
+fn detect_taper_along_axis(dark: &[bool], h: usize, w: usize, by_rows: bool) -> bool {
+    let (len, cross) = if by_rows { (h, w) } else { (w, h) };
+    let mut max_runs = Vec::with_capacity(len);
+    let mut centers = Vec::with_capacity(len);
+
+    for i in 0..len {
+        let mut best_len = 0usize;
+        let mut best_center = -1.0_f32;
+        let mut cur = 0usize;
+        let mut start = 0usize;
+        for j in 0..cross {
+            let is_on = if by_rows {
+                dark[i * w + j]
+            } else {
+                dark[j * w + i]
+            };
+            if is_on {
+                if cur == 0 {
+                    start = j;
+                }
+                cur += 1;
+                if cur > best_len {
+                    best_len = cur;
+                    best_center = start as f32 + cur as f32 * 0.5;
+                }
+            } else {
+                cur = 0;
+            }
+        }
+        max_runs.push(best_len);
+        centers.push(best_center);
+    }
+
+    let max_peak = (cross * 7) / 10;
+    for forward in [true, false] {
+        let mut i = 0usize;
+        while i < len {
+            let idx = if forward { i } else { len - 1 - i };
+            let peak = max_runs[idx];
+            if peak >= 13 && peak <= max_peak {
+                let mut j = i;
+                while j + 1 < len {
+                    let prev_idx = if forward { j } else { len - 1 - j };
+                    let next_idx = if forward { j + 1 } else { len - 2 - j };
+                    if max_runs[next_idx] >= 2 && max_runs[next_idx] <= max_runs[prev_idx] + 2 {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let tail_idx = if forward { j } else { len - 1 - j };
+                let tail = max_runs[tail_idx];
+                let span = j - i + 1;
+                if span >= 22 && tail * 100 <= peak * 45 {
+                    let mut min_c = f32::INFINITY;
+                    let mut max_c = f32::NEG_INFINITY;
+                    for k in i..=j {
+                        let k_idx = if forward { k } else { len - 1 - k };
+                        let c = centers[k_idx];
+                        if c >= 0.0 {
+                            min_c = min_c.min(c);
+                            max_c = max_c.max(c);
+                        }
+                    }
+                    if min_c.is_finite() && (max_c - min_c) <= 7.0 {
+                        return true;
+                    }
+                }
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+fn has_circled_balloon(image: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+    let bw = x1.saturating_sub(x0);
+    let bh = y1.saturating_sub(y0);
+    if bw < 20 || bh < 20 {
+        return false;
+    }
+    let aspect = bw as f32 / bh as f32;
+    if !(0.55..=1.55).contains(&aspect) {
+        return false;
+    }
+
+    let (img_w, img_h) = image.dimensions();
+    let pad = 24_u32.max(((bw.max(bh) as f32) * 0.38).round() as u32);
+    let cx0 = x0.saturating_sub(pad);
+    let cy0 = y0.saturating_sub(pad);
+    let cx1 = (x1 + pad).min(img_w);
+    let cy1 = (y1 + pad).min(img_h);
+    let cw = cx1.saturating_sub(cx0) as usize;
+    let ch = cy1.saturating_sub(cy0) as usize;
+    if cw < 12 || ch < 12 || u64::from(cw as u32) * u64::from(ch as u32) > 250_000 {
+        return false;
+    }
+
+    let mut raw = vec![false; cw * ch];
+    for ry in 0..ch {
+        for rx in 0..cw {
+            raw[ry * cw + rx] = is_dark_pixel(image, cx0 + rx as u32, cy0 + ry as u32, 195);
+        }
+    }
+    // 1px 4-neighbor dilation closes tiny scan breaks along circular balloon outlines.
+    let mut dilated = raw.clone();
+    for y in 0..ch {
+        for x in 0..cw {
+            if !raw[y * cw + x] {
+                continue;
+            }
+            if y > 0 {
+                dilated[(y - 1) * cw + x] = true;
+            }
+            if y + 1 < ch {
+                dilated[(y + 1) * cw + x] = true;
+            }
+            if x > 0 {
+                dilated[y * cw + (x - 1)] = true;
+            }
+            if x + 1 < cw {
+                dilated[y * cw + (x + 1)] = true;
+            }
+        }
+    }
+
+    let mut visited = vec![false; cw * ch];
+    let mut queue = VecDeque::new();
+    for x in 0..cw {
+        for y in [0, ch - 1] {
+            let idx = y * cw + x;
+            if !dilated[idx] && !visited[idx] {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    for y in 0..ch {
+        for x in [0, cw - 1] {
+            let idx = y * cw + x;
+            if !dilated[idx] && !visited[idx] {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    while let Some((x, y)) = queue.pop_front() {
+        let neighbors = [
+            x.checked_sub(1).map(|nx| (nx, y)),
+            (x + 1 < cw).then_some((x + 1, y)),
+            y.checked_sub(1).map(|ny| (x, ny)),
+            (y + 1 < ch).then_some((x, y + 1)),
+        ];
+        for (nx, ny) in neighbors.into_iter().flatten() {
+            let idx = ny * cw + nx;
+            if !dilated[idx] && !visited[idx] {
+                visited[idx] = true;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+
+    let ix0 = (x0 - cx0) as usize;
+    let iy0 = (y0 - cy0) as usize;
+    let ix1 = (x1 - cx0) as usize;
+    let iy1 = (y1 - cy0) as usize;
+    let mut inner_enclosed = 0usize;
+    let mut inner_total = 0usize;
+    let mut enc_min_x = cw;
+    let mut enc_min_y = ch;
+    let mut enc_max_x = 0usize;
+    let mut enc_max_y = 0usize;
+
+    for y in 0..ch {
+        for x in 0..cw {
+            let idx = y * cw + x;
+            let enclosed = !dilated[idx] && !visited[idx];
+            if y >= iy0 && y < iy1 && x >= ix0 && x < ix1 {
+                inner_total += 1;
+                if enclosed {
+                    inner_enclosed += 1;
+                }
+            }
+            if enclosed {
+                enc_min_x = enc_min_x.min(x);
+                enc_min_y = enc_min_y.min(y);
+                enc_max_x = enc_max_x.max(x);
+                enc_max_y = enc_max_y.max(y);
+            }
+        }
+    }
+    if inner_total == 0 || inner_enclosed == 0 {
+        return false;
+    }
+    let enc_ratio = inner_enclosed as f32 / inner_total as f32;
+    let ew = (enc_max_x - enc_min_x + 1) as f32;
+    let eh = (enc_max_y - enc_min_y + 1) as f32;
+    let bmin = bw.min(bh) as f32;
+    let bmax = bw.max(bh) as f32;
+    let enc_aspect = ew / eh.max(1.0);
+    enc_ratio >= 0.40
+        && ew.min(eh) >= 0.75 * bmin
+        && ew.max(eh) <= 1.85 * bmax
+        && (0.70..=1.40).contains(&enc_aspect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +501,99 @@ mod tests {
             recognition_confidence: None,
         }]);
         assert_eq!(empty_engine.recognize_crop(&img).unwrap(), None);
+    }
+
+    fn rect_points(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Point> {
+        vec![
+            Point { x: x0, y: y0 },
+            Point { x: x1, y: y0 },
+            Point { x: x1, y: y1 },
+            Point { x: x0, y: y1 },
+        ]
+    }
+
+    fn draw_dark(img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) {
+        let dark = image::Rgb([15, 15, 15]);
+        for y in y0..y1.min(img.height()) {
+            for x in x0..x1.min(img.width()) {
+                img.put_pixel(x, y, dark);
+            }
+        }
+    }
+
+    #[test]
+    fn cad_graphic_filter_rejects_arrows_balloons_and_banners_but_keeps_plain_dims() {
+        // 1. Vertical downward section arrow (60x130, misread "1")
+        let mut img_v = RgbImage::from_pixel(120, 180, image::Rgb([255, 255, 255]));
+        draw_dark(&mut img_v, 54, 20, 66, 85); // stem
+        for dy in 0..50 {
+            let half = (dy * 18) / 50;
+            draw_dark(
+                &mut img_v,
+                60 - half,
+                85 + (50 - dy),
+                60 + half + 1,
+                86 + (50 - dy),
+            );
+        }
+        assert!(is_non_dimension_cad_graphic(
+            &img_v,
+            &rect_points(30.0, 18.0, 90.0, 148.0),
+            Some("1")
+        ));
+        // Decimal dimension in same box must never be flagged
+        assert!(!is_non_dimension_cad_graphic(
+            &img_v,
+            &rect_points(30.0, 18.0, 90.0, 148.0),
+            Some("23.0")
+        ));
+
+        // 2. Horizontal leftward arrow (220x100, misread "13")
+        let mut img_h = RgbImage::from_pixel(260, 140, image::Rgb([255, 255, 255]));
+        draw_dark(&mut img_h, 90, 65, 230, 75);
+        for dx in 0..50 {
+            let half = (dx * 18) / 50;
+            draw_dark(&mut img_h, 40 + dx, 70 - half, 41 + dx, 70 + half + 1);
+        }
+        assert!(is_non_dimension_cad_graphic(
+            &img_h,
+            &rect_points(20.0, 20.0, 240.0, 120.0),
+            Some("13")
+        ));
+
+        // 3. Circled part balloon (90x100 around "5")
+        let mut img_b = RgbImage::from_pixel(200, 200, image::Rgb([255, 255, 255]));
+        let (cx, cy, r) = (100.0_f32, 100.0_f32, 46.0_f32);
+        for y in 0..200 {
+            for x in 0..200 {
+                let d = ((x as f32 - cx).hypot(y as f32 - cy) - r).abs();
+                if d <= 2.5 {
+                    img_b.put_pixel(x, y, image::Rgb([10, 10, 10]));
+                }
+            }
+        }
+        assert!(is_non_dimension_cad_graphic(
+            &img_b,
+            &rect_points(55.0, 50.0, 145.0, 150.0),
+            Some("5")
+        ));
+
+        // 4. Wide banner truncated to 2 digits (350x100, "77")
+        let img_w = RgbImage::from_pixel(400, 140, image::Rgb([255, 255, 255]));
+        assert!(is_non_dimension_cad_graphic(
+            &img_w,
+            &rect_points(20.0, 20.0, 370.0, 120.0),
+            Some("77")
+        ));
+
+        // 5. Plain open bare integer (84x66, "68" with open strokes)
+        let mut img_plain = RgbImage::from_pixel(200, 140, image::Rgb([255, 255, 255]));
+        draw_dark(&mut img_plain, 70, 50, 76, 86);
+        draw_dark(&mut img_plain, 100, 50, 106, 86);
+        assert!(!is_non_dimension_cad_graphic(
+            &img_plain,
+            &rect_points(58.0, 35.0, 142.0, 101.0),
+            Some("68")
+        ));
     }
 }

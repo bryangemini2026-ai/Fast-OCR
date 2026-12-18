@@ -291,7 +291,7 @@ const DIAMETER_CHARS: [char; 7] = ['Ø', 'ø', '⌀', '∅', 'Φ', 'φ', 'ϕ'];
 const DIM_SYMBOLS: [char; 13] = [
     'Ø', 'ø', '⌀', '∅', 'Φ', 'φ', 'ϕ', '±', '°', '□', '⌴', '⌵', '↧',
 ];
-const KOREAN_NON_DIM_KEYWORDS: [&str; 46] = [
+const KOREAN_NON_DIM_KEYWORDS: [&str; 47] = [
     "도면",
     "도번",
     "품명",
@@ -320,6 +320,7 @@ const KOREAN_NON_DIM_KEYWORDS: [&str; 46] = [
     "도장",
     "각법",
     "단면",
+    "투영",
     "상세",
     "비고",
     "주석",
@@ -843,7 +844,7 @@ pub fn is_border_position_label(
 
 pub fn is_dimension_related(parsed: &ParsedDimension<'_>) -> bool {
     let raw = parsed.raw_text.map(str::trim).unwrap_or_default();
-    if raw.is_empty() {
+    if raw.is_empty() || raw == "0" {
         return false;
     }
     if parsed.kind == Kind::GdtFrame || raw.chars().any(|c| GDT_SYMBOLS.contains(&c)) {

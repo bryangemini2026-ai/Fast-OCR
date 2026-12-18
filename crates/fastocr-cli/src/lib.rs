@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use fastocr_ocr::OcrEngine;
+use fastocr_ocr::{OcrEngine, is_non_dimension_cad_graphic};
 use fastocr_parse::{
     ParsedDimension, TextRegionBox, detect_notes_zones, is_border_position_label,
     is_dimension_related, parse_dimension, promote_adjacent_gdt_frames,
@@ -527,6 +527,11 @@ fn process_single_document(
                 .iter()
                 .any(|zone| zone.contains_center(cx as f32, cy as f32))
                 || !is_dimension_related(parsed)
+                || is_non_dimension_cad_graphic(
+                    &page.image,
+                    &region.polygon,
+                    region.text.as_deref(),
+                )
                 || is_border_position_label(
                     region.text.as_deref(),
                     cx,

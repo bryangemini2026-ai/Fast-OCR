@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use fastocr_ocr::{OcrEngine, OcrProgress, Region};
+use fastocr_ocr::{OcrEngine, OcrProgress, Region, is_non_dimension_cad_graphic};
 use fastocr_parse::{
     ExclusionZone, Kind, ParsedDimension, ReviewReason, TextRegionBox, Tolerance,
     detect_notes_zones, is_border_position_label, is_dimension_related, parse_dimension,
@@ -271,10 +271,9 @@ impl ReviewSession {
                     let mut new_items = Vec::new();
                     for (region, parsed) in regions.iter().zip(chunk_parsed.iter()) {
                         if !should_keep_region(
+                            &page.raw_image,
                             region,
                             parsed,
-                            pw,
-                            ph,
                             filter_non_dimensions,
                             &live_notes_zones,
                         ) {
@@ -336,7 +335,13 @@ impl ReviewSession {
         for ((region, parsed), decision) in
             regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
         {
-            if !should_keep_region(region, parsed, pw, ph, filter_non_dimensions, &notes_zones) {
+            if !should_keep_region(
+                &page.raw_image,
+                region,
+                parsed,
+                filter_non_dimensions,
+                &notes_zones,
+            ) {
                 filtered_out += 1;
                 continue;
             }
@@ -657,6 +662,24 @@ impl ReviewSession {
             self.dirty = true;
         }
         changed
+    }
+
+    /// Revert a `Confirmed` item back to editable state (`Auto` if no review reasons and gauge set,
+    /// otherwise `NeedsReview`), keeping any chosen gauge and manual override flag.
+    pub fn unconfirm_item(&mut self, page_idx: usize, item_id: usize) -> bool {
+        let Some(item) = self.find_item_mut(page_idx, item_id) else {
+            return false;
+        };
+        if item.status != InspectionStatus::Confirmed {
+            return false;
+        }
+        item.status = if item.review_reasons.is_empty() && item.gauge.is_some() {
+            InspectionStatus::Auto
+        } else {
+            InspectionStatus::NeedsReview
+        };
+        self.dirty = true;
+        true
     }
 
     /// Promote `Auto` items on the current page to `Confirmed`. `NeedsReview` is never auto-confirmed.
@@ -1381,16 +1404,16 @@ fn region_bbox_tuple(polygon: &[fastocr_ocr::Point]) -> (f32, f32, f32, f32) {
 }
 
 fn should_keep_region(
+    raw_image: &RgbImage,
     region: &Region,
     parsed: &ParsedDimension<'_>,
-    img_w: u32,
-    img_h: u32,
     filter_non_dimensions: bool,
     notes_zones: &[ExclusionZone],
 ) -> bool {
     if !filter_non_dimensions {
         return true;
     }
+    let (img_w, img_h) = raw_image.dimensions();
     let n = region.polygon.len().max(1) as f64;
     let cx = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
     let cy = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
@@ -1401,6 +1424,7 @@ fn should_keep_region(
         return false;
     }
     is_dimension_related(parsed)
+        && !is_non_dimension_cad_graphic(raw_image, &region.polygon, region.text.as_deref())
         && !is_border_position_label(
             region.text.as_deref(),
             cx,

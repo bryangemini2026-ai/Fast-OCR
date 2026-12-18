@@ -1126,3 +1126,36 @@ fn streaming_page_assigns_cmm_to_gdt_and_excludes_notes_zone_numbers() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn unconfirm_item_reverts_confirmed_status_while_preserving_gauge() {
+    let dir = fresh_temp_dir("unconfirm");
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let tiff_path = dir.join("unconfirm.tif");
+    write_two_page_tiff(&tiff_path);
+
+    let mut session =
+        ReviewSession::from_tiff(&tiff_path, rules_path, &rules, &MockEngine::new()).unwrap();
+
+    // Item #1 ("R12", Auto, gauge=R.G) -> change gauge to 3차원, Confirm -> Unconfirm
+    assert!(session.set_item_gauge(0, 1, Some("3차원".to_owned())));
+    assert!(session.set_item_status(0, 1, InspectionStatus::Confirmed));
+    assert!(!session.unconfirm_item(0, 999));
+    assert!(session.unconfirm_item(0, 1));
+    assert!(!session.unconfirm_item(0, 1)); // already reverted
+    let it1 = &session.document.pages[0].items[0];
+    assert_eq!(it1.status, InspectionStatus::Auto);
+    assert_eq!(it1.gauge.as_deref(), Some("3차원"));
+    assert!(it1.manual_override);
+
+    // Item #2 has review_reasons -> Confirm -> Unconfirm reverts to NeedsReview
+    assert!(session.set_item_status(0, 2, InspectionStatus::Confirmed));
+    assert!(session.unconfirm_item(0, 2));
+    assert_eq!(
+        session.document.pages[0].items[1].status,
+        InspectionStatus::NeedsReview
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

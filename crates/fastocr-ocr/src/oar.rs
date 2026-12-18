@@ -941,29 +941,75 @@ impl OarEngine {
             }
         }
 
-        // Phase 3: aspect-aware Korean fallback + pixel space restoration.
-        let mut ko_indices = Vec::new();
+        // Phase 3: aspect-aware dual-orientation (0° & 180°) Korean fallback + pixel space restoration.
+        let mut ko_meta: Vec<(usize, Arc<RgbImage>, bool)> = Vec::new();
         let mut ko_crops = Vec::new();
         for idx in 0..count {
             let (cw, ch) = best_crop[idx].dimensions();
             if needs_korean_fallback(&best_text[idx], best_conf[idx], cw, ch) {
-                ko_indices.push(idx);
-                ko_crops.push(best_crop[idx].clone());
+                let inner_w = cw.saturating_sub(2 * CROP_BORDER_PX).max(1) as f32;
+                let inner_h = ch.saturating_sub(2 * CROP_BORDER_PX).max(1) as f32;
+                let aspect = inner_w / inner_h;
+                let truncated_wide =
+                    aspect >= 2.2 && (best_text[idx].trim().chars().count() as f32) < 1.35 * aspect;
+                let c0 = best_crop[idx].clone();
+                let c180 = Arc::new(imageops::rotate180(c0.as_ref()));
+                ko_meta.push((idx, c0.clone(), truncated_wide));
+                ko_crops.push(c0);
+                ko_meta.push((idx, c180.clone(), truncated_wide));
+                ko_crops.push(c180);
             }
         }
         if !ko_crops.is_empty() {
+            #[derive(Clone)]
+            struct KoCandidate {
+                text: String,
+                score: f32,
+                crop: Arc<RgbImage>,
+                truncated_wide: bool,
+            }
+
             let ko_results = recognize_batch(&self.korean_recognizer, &ko_crops)?;
-            for ((ko_text, ko_score), idx) in ko_results.into_iter().zip(ko_indices) {
-                let ko_nonempty = !ko_text.trim().is_empty();
-                let prefer_ko = ko_nonempty
-                    && ((contains_hangul(&ko_text) && ko_score >= 0.70)
-                        || best_text[idx].trim().is_empty()
-                        || (is_non_cad_script_in(&best_text[idx])
-                            && !is_non_cad_script_in(&ko_text)
-                            && ko_score >= 0.70));
+            let mut ko_best: Vec<Option<KoCandidate>> = vec![None; count];
+            for ((ko_text, ko_score), (idx, crop, truncated_wide)) in
+                ko_results.into_iter().zip(ko_meta)
+            {
+                let trimmed = ko_text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let has_hangul = contains_hangul(trimmed);
+                let replace = match &ko_best[idx] {
+                    None => true,
+                    Some(prev) => {
+                        let prev_hangul = contains_hangul(&prev.text);
+                        (has_hangul && !prev_hangul && ko_score >= 0.55)
+                            || (has_hangul == prev_hangul && ko_score > prev.score)
+                    }
+                };
+                if replace {
+                    ko_best[idx] = Some(KoCandidate {
+                        text: ko_text,
+                        score: ko_score,
+                        crop,
+                        truncated_wide,
+                    });
+                }
+            }
+            for (idx, best_opt) in ko_best.into_iter().enumerate() {
+                let Some(cand) = best_opt else {
+                    continue;
+                };
+                let hangul_thresh = if cand.truncated_wide { 0.55 } else { 0.70 };
+                let prefer_ko = (contains_hangul(&cand.text) && cand.score >= hangul_thresh)
+                    || best_text[idx].trim().is_empty()
+                    || (is_non_cad_script_in(&best_text[idx])
+                        && !is_non_cad_script_in(&cand.text)
+                        && cand.score >= 0.70);
                 if prefer_ko {
-                    best_text[idx] = restore_hangul_spaces_from_pixels(&ko_text, &best_crop[idx]);
-                    best_conf[idx] = ko_score;
+                    best_text[idx] = restore_hangul_spaces_from_pixels(&cand.text, &cand.crop);
+                    best_conf[idx] = cand.score;
+                    best_crop[idx] = cand.crop;
                 }
             }
         }
