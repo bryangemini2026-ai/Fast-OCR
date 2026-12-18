@@ -1,5 +1,13 @@
 # Fast-OCR
 
+## Windows 포터블 데스크톱 앱 (`Fast-OCR.exe`)
+
+[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.1.0-win64/`)와 ZIP을 생성한다.
+
+- **포함 구성**: `Fast-OCR.exe`(GUI), `fastocr.exe`(CLI), `config/gauge_rules.yaml`, SHA-256 검증된 `assets/`(PP-OCRv6/v5 모델·사전·`onnxruntime.dll`), `사용설명서.txt`, `THIRD_PARTY_LICENSES.md`, `SHA256SUMS.txt`.
+- **주요 GUI 기능**: 시작 대시보드(오프라인 모델 7/7·YAML·`malgun.ttf` 준비 상태), 드래그 앤 드롭(또는 탐색기에서 `Fast-OCR.exe`로 도면 끌어다 놓기), 좌측 페이지 썸네일 필름스트립, 줌/팬/클릭/호버 툴팁, 검색·필터·`다음 검토 항목(N)`, YAML 기반 원클릭 계측기 칩·메모, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.
+- [상용 GUI 및 포터블 패키징 보고서](docs/portable-gui-report.md)
+
 ## M7 · Windows 릴리스 번들 및 오프라인 업데이트
 
 [scripts/build-dist.ps1](scripts/build-dist.ps1)는 `fastocr.exe`, `fastocr-gui.exe`, [계측기 규칙 초안](config/gauge_rules.yaml), [자산 SHA-256](crates/fastocr-ocr/assets.sha256), [CHANGELOG](CHANGELOG.md), [서드파티 라이선스](THIRD_PARTY_LICENSES.md)를 묶어 `dist/fastocr-v<버전>-windows-x64.zip`과 `SHA256SUMS.txt`를 생성한다 (`v*.*.*` 태그 푸시 시 [릴리스 워크플로](.github/workflows/release.yml) 자동 실행).

@@ -1,0 +1,162 @@
+//! Commercial CAD workbench color palette, light/dark themes, and spacing defaults.
+use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
+use fastocr_render::InspectionStatus;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub canvas_bg: Color32,
+    pub panel_bg: Color32,
+    pub card_bg: Color32,
+    pub card_hover: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub accent_bg: Color32,
+    pub accent_text: Color32,
+    pub auto: Color32,
+    pub auto_bg: Color32,
+    pub review: Color32,
+    pub review_bg: Color32,
+    pub confirmed: Color32,
+    pub confirmed_bg: Color32,
+    pub selected: Color32,
+    pub danger: Color32,
+    pub danger_bg: Color32,
+}
+
+impl Palette {
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => Self {
+                canvas_bg: Color32::from_rgb(231, 236, 242),
+                panel_bg: Color32::from_rgb(246, 248, 251),
+                card_bg: Color32::from_rgb(255, 255, 255),
+                card_hover: Color32::from_rgb(238, 244, 251),
+                border: Color32::from_rgb(211, 219, 230),
+                text: Color32::from_rgb(22, 32, 46),
+                muted: Color32::from_rgb(91, 103, 122),
+                accent: Color32::from_rgb(15, 76, 129),
+                accent_bg: Color32::from_rgb(227, 239, 250),
+                accent_text: Color32::WHITE,
+                auto: Color32::from_rgb(0, 114, 178),
+                auto_bg: Color32::from_rgb(227, 242, 250),
+                review: Color32::from_rgb(213, 94, 0),
+                review_bg: Color32::from_rgb(253, 240, 230),
+                confirmed: Color32::from_rgb(0, 158, 115),
+                confirmed_bg: Color32::from_rgb(227, 247, 241),
+                selected: Color32::from_rgb(245, 158, 11),
+                danger: Color32::from_rgb(200, 30, 30),
+                danger_bg: Color32::from_rgb(253, 236, 236),
+            },
+            ThemeMode::Dark => Self {
+                canvas_bg: Color32::from_rgb(17, 22, 29),
+                panel_bg: Color32::from_rgb(24, 32, 43),
+                card_bg: Color32::from_rgb(32, 42, 55),
+                card_hover: Color32::from_rgb(41, 54, 71),
+                border: Color32::from_rgb(52, 67, 87),
+                text: Color32::from_rgb(236, 242, 248),
+                muted: Color32::from_rgb(154, 168, 188),
+                accent: Color32::from_rgb(56, 189, 248),
+                accent_bg: Color32::from_rgb(22, 50, 74),
+                accent_text: Color32::from_rgb(11, 18, 27),
+                auto: Color32::from_rgb(56, 163, 224),
+                auto_bg: Color32::from_rgb(22, 50, 70),
+                review: Color32::from_rgb(240, 138, 56),
+                review_bg: Color32::from_rgb(64, 38, 20),
+                confirmed: Color32::from_rgb(46, 196, 154),
+                confirmed_bg: Color32::from_rgb(18, 56, 46),
+                selected: Color32::from_rgb(251, 191, 36),
+                danger: Color32::from_rgb(248, 113, 113),
+                danger_bg: Color32::from_rgb(63, 27, 27),
+            },
+        }
+    }
+
+    pub fn status_fg(&self, status: InspectionStatus) -> Color32 {
+        match status {
+            InspectionStatus::Auto => self.auto,
+            InspectionStatus::NeedsReview => self.review,
+            InspectionStatus::Confirmed => self.confirmed,
+        }
+    }
+
+    pub fn status_bg(&self, status: InspectionStatus) -> Color32 {
+        match status {
+            InspectionStatus::Auto => self.auto_bg,
+            InspectionStatus::NeedsReview => self.review_bg,
+            InspectionStatus::Confirmed => self.confirmed_bg,
+        }
+    }
+}
+
+pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
+    let pal = Palette::for_mode(mode);
+    let mut visuals = match mode {
+        ThemeMode::Light => Visuals::light(),
+        ThemeMode::Dark => Visuals::dark(),
+    };
+
+    visuals.panel_fill = pal.panel_bg;
+    visuals.window_fill = pal.card_bg;
+    visuals.extreme_bg_color = pal.card_bg;
+    visuals.faint_bg_color = pal.card_hover;
+    visuals.override_text_color = Some(pal.text);
+    visuals.selection.bg_fill = pal.accent_bg;
+    visuals.selection.stroke = Stroke::new(1.2, pal.accent);
+
+    visuals.widgets.noninteractive.bg_fill = pal.card_bg;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.bg_fill = pal.card_bg;
+    visuals.widgets.inactive.weak_bg_fill = pal.card_bg;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.bg_fill = pal.card_hover;
+    visuals.widgets.hovered.weak_bg_fill = pal.card_hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, pal.accent);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.bg_fill = pal.accent_bg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.4, pal.accent);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.window_stroke = Stroke::new(1.0, pal.border);
+
+    let egui_theme = match mode {
+        ThemeMode::Light => egui::Theme::Light,
+        ThemeMode::Dark => egui::Theme::Dark,
+    };
+    let mut style = (*ctx.style_of(egui_theme)).clone();
+    style.visuals = visuals;
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.window_margin = egui::Margin::same(14);
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(17.5, FontFamily::Proportional),
+    );
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::new(13.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new(11.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(13.0, FontFamily::Monospace),
+    );
+
+    ctx.set_theme(egui_theme);
+    ctx.set_style_of(egui_theme, style);
+}
