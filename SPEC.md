@@ -15,6 +15,7 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - `crates/fastocr-rules`는 `config/gauge_rules.yaml`을 로드해 해석된 치수에 계측기 후보와 검토 상태를 산정하는 라이브러리다. M4부터 기본 검사 대상에 포함된다.
 - `crates/fastocr-render`는 OCR/TIFF 의존성 없이 주석 결과 JSON 모델(`DocumentAnnotation`), 시스템 폰트(`malgun.ttf`) 런타임 로딩, 오버레이 PNG 렌더링, UTF-8 BOM CSV 내보내기를 제공하는 라이브러리다. M5부터 기본 검사 대상에 포함된다.
 - `crates/fastocr-cli`는 멀티페이지 TIFF를 페이지별로 스트리밍 OCR→파싱→YAML 규칙 평가→오버레이 PNG·CSV·JSON으로 출력하는 `fastocr` 실행 바이너리다. M5부터 기본 검사 대상에 포함된다.
+- `crates/fastocr-gui`는 `eframe`/`egui` 기반 데스크톱 확인·수정 UI(`fastocr-gui`)와 GUI 비의존 세션 로직(`ReviewSession`)을 제공한다. M6부터 기본 검사 대상에 포함된다.
 
 ## 가정
 - C.G = Chamfer Gauge. 공차 구간은 예시값
@@ -37,6 +38,10 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - M5의 오버레이 PNG(`page-0001.png` 등)는 원본 픽셀 해상도(`width_px × height_px`)를 그대로 유지하며, 시스템 `malgun.ttf`를 런타임에 읽기 전용(32 MiB 상한)으로 로드한다. 폰트 바이너리는 저장소에 커밋하거나 바이너리에 내장하지 않는다.
 - M5 CSV(`results.csv`)는 한국어 Excel 호환을 위해 UTF-8 BOM을 포함하며 `페이지,좌표,원문,유형,공칭값,공차,계측기,신뢰도,검토상태` 9열을 출력한다. 신뢰도 열은 `min(detection_confidence, recognition_confidence)`를 소수 4자리로 기록하며, 둘 중 하나라도 누락·범위 밖이면 빈 칸으로 남긴다.
 - CLI(`fastocr run`)는 `--force`가 없으면 비어 있지 않은 출력 디렉터리를 거부하며, 다중 입력 시 파일 스템 기반 하위 디렉터리(`_2`, `_3` 접미로 중복 회피)로 분리 저장한다. 처리 중 페이지 오류가 발생하면 해당 실행에서 새로 생성한 출력 파일을 정리하고 종료한다.
+- M6 GUI(`fastocr-gui`)는 `.tif/.tiff` 직접 열기(백그라운드 오프라인 OCR)와 기존 `results.json` 재열기를 모두 지원하며, JSON 열기 시 `source_file` TIFF가 유효하면 깨끗한 원본 페이지 이미지를 우선 사용한다(TIFF 부재 시 기존 오버레이 PNG 폴백 및 경고 배너 표시).
+- GUI에서 `규칙 YAML 선택` 또는 `규칙 재적용`을 실행하면 이미 `Confirmed`이거나 수동 수정된(`manual_override: true`) 항목의 계측기·상태·메모는 보존하고 미확정·비수동 항목만 새 규칙으로 재평가한다.
+- GUI 일괄 확정(`현재 쪽 Auto 확정` / `전체 Auto 확정`)은 `Auto` 상태 항목만 `Confirmed`로 올리며 `NeedsReview` 항목은 자동 확정하지 않는다. 상단 배너는 `"자동 판정은 참고용이며 최종 확정은 검사 담당자 승인이 필요합니다."`를 항상 표시한다.
+- GUI 기본 빌드는 `eframe`의 `glow`·`default_fonts`·`accesskit`·`clipboard`와 `rfd` 기본 기능만 활성화하고 `links`/`wgpu`/HTTP/TLS/웹브라우저 의존성을 포함하지 않으며, 시스템 `malgun.ttf`를 런타임에 읽어 UI 폰트와 내보내기 폰트에 사용한다.
 
 ## 릴리스
 - 태그 vX.Y.Z → CI가 Windows 빌드와 Release 생성(dist)

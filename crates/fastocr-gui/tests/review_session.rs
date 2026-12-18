@@ -1,0 +1,298 @@
+use std::{
+    env,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use fastocr_gui::{
+    args::parse_gui_args,
+    session::{ReviewSession, StatusFilter},
+};
+use fastocr_ocr::{OcrEngine, OcrError, Point, Region};
+use fastocr_render::{FontFace, InspectionStatus, RenderError};
+use fastocr_rules::RuleEngine;
+use image::RgbImage;
+use tiff::encoder::{TiffEncoder, colortype};
+
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn fresh_temp_dir(label: &str) -> PathBuf {
+    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("fastocr-gui-{label}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn repo_rules_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("config/gauge_rules.yaml")
+}
+
+fn load_test_font() -> FontFace {
+    match FontFace::load_system_malgun() {
+        Ok(font) => font,
+        Err(RenderError::FontNotFound(_)) => {
+            let windir = env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            for candidate in ["arial.ttf", "segoeui.ttf", "tahoma.ttf"] {
+                let path = windir.join("Fonts").join(candidate);
+                if let Ok(font) = FontFace::from_file(&path) {
+                    return font;
+                }
+            }
+            panic!("no Windows system font found for GUI tests");
+        }
+        Err(err) => panic!("failed to load font: {err}"),
+    }
+}
+
+fn write_two_page_tiff(path: &Path) {
+    let file = File::create(path).unwrap();
+    let mut encoder = TiffEncoder::new(file).unwrap();
+    let page1 = vec![255u8; 800 * 600 * 3];
+    encoder
+        .write_image::<colortype::RGB8>(800, 600, &page1)
+        .unwrap();
+    let page2 = vec![250u8; 800 * 600 * 3];
+    encoder
+        .write_image::<colortype::RGB8>(800, 600, &page2)
+        .unwrap();
+}
+
+fn box_poly(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Point> {
+    vec![
+        Point { x: x0, y: y0 },
+        Point { x: x1, y: y0 },
+        Point { x: x1, y: y1 },
+        Point { x: x0, y: y1 },
+    ]
+}
+
+struct MockEngine {
+    calls: AtomicUsize,
+}
+
+impl MockEngine {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl OcrEngine for MockEngine {
+    fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+        let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if call == 1 {
+            Ok(vec![
+                Region {
+                    text: Some("R12".to_owned()),
+                    polygon: box_poly(100.0, 100.0, 220.0, 140.0),
+                    detection_confidence: Some(0.95),
+                    recognition_confidence: Some(0.98),
+                },
+                Region {
+                    text: Some("M10×1.5".to_owned()),
+                    polygon: box_poly(300.0, 100.0, 460.0, 150.0),
+                    detection_confidence: Some(0.74),
+                    recognition_confidence: Some(0.91),
+                },
+                Region {
+                    text: Some("100.0".to_owned()),
+                    polygon: box_poly(100.0, 100.0, 160.0, 125.0),
+                    detection_confidence: Some(0.96),
+                    recognition_confidence: Some(0.97),
+                },
+            ])
+        } else {
+            Ok(vec![Region {
+                text: Some("45°".to_owned()),
+                polygon: box_poly(200.0, 240.0, 280.0, 280.0),
+                detection_confidence: Some(0.94),
+                recognition_confidence: Some(0.95),
+            }])
+        }
+    }
+}
+
+#[test]
+fn parses_gui_args_and_rejects_unknown_flags() {
+    let defaults = parse_gui_args(["fastocr-gui"]).unwrap();
+    assert_eq!(defaults.open_path, None);
+    assert_eq!(
+        defaults.rules_path,
+        PathBuf::from("config/gauge_rules.yaml")
+    );
+    assert_eq!(defaults.assets_dir, PathBuf::from("local-assets"));
+    assert!(!defaults.show_help);
+
+    let custom = parse_gui_args([
+        "fastocr-gui",
+        "--open",
+        "out/results.json",
+        "--rules",
+        "my.yaml",
+        "--assets",
+        "assets",
+        "--font",
+        "malgun.ttf",
+        "--help",
+    ])
+    .unwrap();
+    assert_eq!(custom.open_path, Some(PathBuf::from("out/results.json")));
+    assert_eq!(custom.rules_path, PathBuf::from("my.yaml"));
+    assert_eq!(custom.assets_dir, PathBuf::from("assets"));
+    assert_eq!(custom.font_path, Some(PathBuf::from("malgun.ttf")));
+    assert!(custom.show_help);
+
+    assert!(parse_gui_args(["fastocr-gui", "--bogus"]).is_err());
+    assert!(parse_gui_args(["fastocr-gui", "--open"]).is_err());
+}
+
+#[test]
+fn session_editing_hit_test_batch_confirm_yaml_reload_and_export_roundtrip() {
+    let dir = fresh_temp_dir("roundtrip");
+    let tiff_path = dir.join("sample.tif");
+    write_two_page_tiff(&tiff_path);
+
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let mut session =
+        ReviewSession::from_tiff(&tiff_path, rules_path.clone(), &rules, &MockEngine::new())
+            .unwrap();
+
+    assert!(session.has_clean_base_images);
+    assert_eq!(
+        session.available_gauges,
+        vec!["R.G", "C.G", "3차원", "V.C", "줄자", "M.M"]
+    );
+    let counts = session.summary_counts();
+    assert_eq!(counts.total, 4);
+    assert_eq!(counts.auto, 3);
+    assert_eq!(counts.needs_review, 1);
+    assert_eq!(counts.confirmed, 0);
+
+    // Overlap hit test prefers smaller box (#3 inside #1).
+    assert_eq!(session.hit_test_item(0, 120.0, 115.0), Some(3));
+    // Margin hit test within 6px hits #2.
+    assert_eq!(session.hit_test_item(0, 296.0, 125.0), Some(2));
+    assert_eq!(session.hit_test_item(0, 750.0, 550.0), None);
+
+    // Filter checks
+    session.filter = StatusFilter::NeedsReview;
+    assert_eq!(session.visible_items(0).len(), 1);
+    assert_eq!(session.visible_items(0)[0].id, 2);
+    session.filter = StatusFilter::All;
+
+    // Manual override + Confirm + Note on item #1 (R12 -> CUSTOM-R), confirm #2 (NeedsReview -> Confirmed).
+    assert!(session.set_item_gauge(0, 1, Some("  CUSTOM-R ".to_owned())));
+    assert!(session.set_item_status(0, 1, InspectionStatus::Confirmed));
+    assert!(session.set_item_note(0, 1, Some("특수 노즐 R 게이지".to_owned())));
+    assert!(session.dirty);
+
+    // Reset item #3 temporarily test
+    assert!(session.set_item_gauge(0, 3, Some("M.M".to_owned())));
+    assert!(session.reset_item_to_auto(0, 3));
+    assert_eq!(
+        session.document.pages[0].items[2].gauge.as_deref(),
+        Some("V.C")
+    );
+    assert!(!session.document.pages[0].items[2].manual_override);
+
+    // Batch confirm current page Auto promotes ONLY Auto items (#3), leaves NeedsReview (#2) untouched.
+    assert_eq!(session.confirm_current_page_auto(), 1);
+    assert_eq!(
+        session.document.pages[0].items[1].status,
+        InspectionStatus::NeedsReview
+    );
+    assert_eq!(
+        session.document.pages[0].items[2].status,
+        InspectionStatus::Confirmed
+    );
+
+    // Reload modified YAML: unconfirmed page-2 Angle changes to 3D-CUSTOM; page-1 Confirmed/override stay preserved!
+    let custom_yaml = fs::read_to_string(&rules_path)
+        .unwrap()
+        .replace("gauge: 3차원", "gauge: 3D-CUSTOM");
+    let custom_yaml_path = dir.join("custom_rules.yaml");
+    fs::write(&custom_yaml_path, custom_yaml).unwrap();
+    let custom_rules =
+        RuleEngine::from_yaml_str(&fs::read_to_string(&custom_yaml_path).unwrap()).unwrap();
+    let reeval = session.reload_rules(custom_yaml_path.clone(), &custom_rules);
+    assert_eq!(reeval.preserved_items, 2); // page 1 items #1 and #3 (both Confirmed)
+    assert_eq!(reeval.updated_items, 2); // page 1 #2 and page 2 #1
+    assert_eq!(
+        session.document.pages[0].items[0].gauge.as_deref(),
+        Some("CUSTOM-R")
+    );
+    assert_eq!(
+        session.document.pages[1].items[0].gauge.as_deref(),
+        Some("3D-CUSTOM")
+    );
+    assert!(session.available_gauges.contains(&"3D-CUSTOM".to_owned()));
+
+    // Confirm remaining Auto item on page 2 (leaves page-1 NeedsReview #2 unconfirmed).
+    assert_eq!(session.confirm_all_auto(), 1);
+    assert_eq!(
+        session.document.pages[1].items[0].status,
+        InspectionStatus::Confirmed
+    );
+    assert_eq!(
+        session.document.pages[0].items[1].status,
+        InspectionStatus::NeedsReview
+    );
+
+    // Export updated PNG + CSV + JSON
+    let out_dir = dir.join("exported");
+    let font = load_test_font();
+    let summary = session.export_to_dir(&out_dir, &font, false).unwrap();
+    assert_eq!(summary.pages, 2);
+    assert_eq!(summary.total_items, 4);
+    assert_eq!(summary.confirmed_items, 3);
+    assert!(!session.dirty);
+
+    // Overwrite protection refuses non-empty out_dir without force
+    assert!(session.export_to_dir(&out_dir, &font, false).is_err());
+
+    // Rendered page 1 must have green Confirmed pixels [0, 158, 115]
+    let p1_img = image::open(out_dir.join("page-0001.png"))
+        .unwrap()
+        .into_rgb8();
+    let confirmed_px = p1_img.pixels().filter(|p| p.0 == [0, 158, 115]).count();
+    assert!(
+        confirmed_px > 200,
+        "expected green Confirmed pixels, got {confirmed_px}"
+    );
+
+    let csv_text = fs::read_to_string(out_dir.join("results.csv")).unwrap();
+    assert!(csv_text.contains("CUSTOM-R"));
+    assert!(csv_text.contains("3D-CUSTOM"));
+    assert!(csv_text.contains("Confirmed"));
+
+    // Reload from results.json restores clean TIFF base and preserves inspector edits
+    let reloaded = ReviewSession::from_results_json(
+        &out_dir.join("results.json"),
+        custom_yaml_path,
+        &custom_rules,
+    )
+    .unwrap();
+    assert!(reloaded.has_clean_base_images);
+    assert_eq!(
+        reloaded.document.pages[0].items[0]
+            .inspector_note
+            .as_deref(),
+        Some("특수 노즐 R 게이지")
+    );
+    assert_eq!(
+        reloaded.document.pages[0].items[0].gauge.as_deref(),
+        Some("CUSTOM-R")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
