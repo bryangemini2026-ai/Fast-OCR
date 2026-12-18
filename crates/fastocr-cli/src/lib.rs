@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use fastocr_ocr::{OcrEngine, is_non_dimension_cad_graphic};
+use fastocr_ocr::{OcrEngine, is_boxed_critical_dimension, is_non_dimension_cad_graphic};
 use fastocr_parse::{
     ParsedDimension, TextRegionBox, detect_notes_zones, is_border_position_label,
     is_dimension_related, parse_dimension, promote_adjacent_gdt_frames,
@@ -509,7 +509,11 @@ fn process_single_document(
             })
             .collect();
         promote_adjacent_gdt_frames(&all_boxes, &mut parsed_dims);
-        let decisions = rules.evaluate_page(&parsed_dims);
+        let boxed_flags: Vec<bool> = regions
+            .iter()
+            .map(|r| is_boxed_critical_dimension(&page.image, &r.polygon, r.text.as_deref()))
+            .collect();
+        let decisions = rules.evaluate_page_with_options(&parsed_dims, None, Some(&boxed_flags));
         let notes_zones = detect_notes_zones(
             &all_boxes,
             page.image.width() as f32,

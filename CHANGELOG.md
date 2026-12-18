@@ -2,6 +2,16 @@
 
 모든 주요 변경 사항은 마일스톤 단위로 기록한다. 자동 계측기 추천은 참고용이며 최종 확정은 검사 담당자 승인을 필요로 한다.
 
+## [0.2.13] - 2026-12-19
+
+### 변경 및 개선 (Changed & Fixed)
+- **`줄자` ±2.0 전용 적용 (`config/gauge_rules.yaml`, `fastocr-rules`)**:
+  - `tolerance_rules`에 `exclusive: true` 옵션과 `general_tolerance.large_nominal_mm`/`large_nominal_gauge` 선택(null 허용) 지원을 추가하고, 기본 규칙에서 `large_nominal_mm: 300.0` 자동 줄자 배정을 해제했다.
+  - 기본 설정에서 일반공차 `±0.03` 이하는 `M.M`, `±2.0` 미만(`±0.3`, `±0.5`, `±1.0` 등)은 `V.C`, **`±2.0` 이상**일 때만 `줄자`가 적용된다.
+- **사각 박스 중요치수 `줄자` 제외 (`fastocr-ocr`, `fastocr-rules`, `fastocr-gui`, `fastocr-cli`)**:
+  - 4면 닫힌 사각 테두리로 감싸진 중요치수(`[310.0]`, `[302.0]`, `[268.0]`, `[216.0]`, `[50.0]`, `[49.0]`, `[30.0]`, `[23.0]` 등) 및 `[...]` 표기를 판별하는 `is_boxed_critical_dimension` / `is_bracketed_critical_text`와 YAML `boxed_tolerance_rules`를 추가했다.
+  - 초기 OCR 스트리밍, GUI `공통공차 ±2.0` 실시간 재평가, `Alt + 드래그` 수동 마킹, CLI 일괄 처리 모두에서 사각 박스 중요치수는 `줄자`로 바뀌지 않고 `V.C`(또는 정밀 공차 시 `M.M`)로 유지된다.
+
 ## [0.2.12] - 2026-12-19
 
 ### 개선 및 수정 (Changed & Fixed)

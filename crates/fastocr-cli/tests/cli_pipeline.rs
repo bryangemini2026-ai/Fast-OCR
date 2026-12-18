@@ -239,7 +239,7 @@ fn pipeline_exports_overlays_csv_json_and_respects_yaml_and_force() {
     assert_eq!(lines[0], CSV_HEADERS.join(","));
     assert!(lines[1].contains(",R12,Radius,12,,R.G,0.9500,Auto"));
     assert!(lines[2].contains(",50±0.03,Length,50,±0.03,M.M,0.9400,Auto"));
-    assert!(lines[3].contains(",400.0,Length,400,,줄자,0.9300,Auto"));
+    assert!(lines[3].contains(",400.0,Length,400,±0.5 (일반공차),V.C,0.9300,Auto"));
     assert!(lines[4].contains(",M10×1.5,Thread,10,,V.C,0.7200,NeedsReview"));
 
     let reloaded = DocumentAnnotation::from_json_file(out_dir.join("results.json")).unwrap();

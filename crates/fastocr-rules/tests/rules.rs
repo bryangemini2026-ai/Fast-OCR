@@ -25,7 +25,7 @@ fn loads_repo_draft_yaml() {
     assert_eq!(d.status, ReviewStatus::Auto);
     assert_eq!(
         engine.configured_gauges(),
-        vec!["R.G", "C.G", "3차원", "V.C", "줄자", "M.M"]
+        vec!["R.G", "C.G", "3차원", "V.C", "M.M", "줄자"]
     );
 }
 
@@ -97,26 +97,61 @@ fn tolerance_width_buckets_and_ieee754_boundaries() {
 }
 
 #[test]
-fn general_tolerance_and_large_nominal_rules() {
+fn general_tolerance_only_assigns_tape_measure_at_2mm() {
     let engine = draft_engine();
     let ctx = RuleContext::default();
 
+    // Default ±0.5 never selects 줄자, even for >= 300mm dimensions.
     for (raw, expected_gauge, expected_match) in [
         ("60.0", "V.C", MatchedBy::DefaultGeneralToleranceRule),
         ("299.9", "V.C", MatchedBy::DefaultGeneralToleranceRule),
-        ("300.0", "줄자", MatchedBy::LargeGeneralTolerance),
-        ("Ø400", "줄자", MatchedBy::LargeGeneralTolerance),
+        ("300.0", "V.C", MatchedBy::DefaultGeneralToleranceRule),
+        ("Ø400", "V.C", MatchedBy::DefaultGeneralToleranceRule),
     ] {
         let d = engine.evaluate(&parse_ok(raw), &ctx);
         assert_eq!(d.gauge.as_deref(), Some(expected_gauge), "for {raw}");
         assert_eq!(d.matched_by, expected_match, "for {raw}");
         assert_eq!(d.status, ReviewStatus::Auto, "for {raw}");
     }
+
+    // Sub-2.0 general tolerances (0.3, 0.5, 1.0, 1.99) select V.C; >= 2.0 selects 줄자.
+    for (hw, expected_gauge) in [
+        (0.03, "M.M"),
+        (0.3, "V.C"),
+        (0.5, "V.C"),
+        (1.0, "V.C"),
+        (1.99, "V.C"),
+        (2.0, "줄자"),
+        (3.0, "줄자"),
+    ] {
+        let d = engine.evaluate_page_with_general_tolerance(&[parse_ok("60.0")], Some(hw));
+        assert_eq!(d[0].gauge.as_deref(), Some(expected_gauge), "for ±{hw}");
+    }
 }
 
 #[test]
-fn large_nominal_beats_page_general_tolerance_and_tight_explicit_tolerance_beats_large_nominal() {
-    let engine = draft_engine();
+fn custom_large_nominal_and_explicit_tight_tolerance_priority() {
+    let yaml = r#"
+version: 1
+general_tolerance:
+  default_plus_minus: 0.2
+  large_nominal_mm: 300.0
+  large_nominal_gauge: 줄자
+tolerance_rules:
+  - max_plus_minus: 0.03
+    gauge: M.M
+  - max_plus_minus: 2.0
+    exclusive: true
+    gauge: V.C
+  - max_plus_minus: null
+    gauge: 줄자
+explicit_tolerance_rules:
+  - max_plus_minus: 0.03
+    gauge: M.M
+  - max_plus_minus: null
+    gauge: V.C
+"#;
+    let engine = RuleEngine::from_yaml_str(yaml).unwrap();
     let dims = vec![
         parse_ok("일반공차 ±0.02"),
         parse_ok("60.0"),
@@ -141,6 +176,15 @@ fn large_nominal_beats_page_general_tolerance_and_tight_explicit_tolerance_beats
     assert_eq!(decisions[3].gauge.as_deref(), Some("M.M"));
     assert_eq!(decisions[3].matched_by, MatchedBy::ToleranceRule);
     assert_eq!(decisions[3].status, ReviewStatus::Auto);
+
+    // Boxed critical dimension skips large_nominal_mm override too.
+    let boxed_decisions =
+        engine.evaluate_page_with_options(&dims, None, Some(&[false, false, true, false]));
+    assert_eq!(boxed_decisions[2].gauge.as_deref(), Some("M.M"));
+    assert_eq!(
+        boxed_decisions[2].matched_by,
+        MatchedBy::PageGeneralToleranceRule
+    );
 }
 
 #[test]
@@ -304,6 +348,19 @@ fn rejects_invalid_yaml_schemas() {
         )),
         Err(RuleError::InvalidToleranceOrder)
     ));
+    // Half-specified large_nominal_mm / large_nominal_gauge
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!(
+            "version: 1\ngeneral_tolerance:\n  default_plus_minus: 0.2\n  large_nominal_mm: 300.0\n{base_tol}"
+        )),
+        Err(RuleError::EmptyGauge)
+    ));
+    assert!(matches!(
+        RuleEngine::from_yaml_str(&format!(
+            "version: 1\ngeneral_tolerance:\n  default_plus_minus: 0.2\n  large_nominal_gauge: 줄자\n{base_tol}"
+        )),
+        Err(RuleError::InvalidThreshold(_))
+    ));
     // Missing trailing null tolerance bucket
     assert!(matches!(
         RuleEngine::from_yaml_str(&format!(
@@ -321,19 +378,24 @@ fn rejects_invalid_yaml_schemas() {
 }
 
 #[test]
-fn explicit_tolerance_never_uses_tape_but_general_can() {
+fn explicit_tolerance_never_uses_tape_while_2mm_general_tolerance_does() {
     let engine = draft_engine();
     let dims = [
+        parse_ok("일반공차 ±2.0"),
         parse_ok("50±5"),
         parse_ok("50 +9/-1"),
         parse_ok("50"),
         parse_ok("400"),
     ];
     let d = engine.evaluate_page(&dims);
-    assert_eq!(d[0].gauge.as_deref(), Some("V.C"));
     assert_eq!(d[1].gauge.as_deref(), Some("V.C"));
     assert_eq!(d[2].gauge.as_deref(), Some("V.C"));
     assert_eq!(d[3].gauge.as_deref(), Some("줄자"));
+    assert_eq!(d[4].gauge.as_deref(), Some("줄자"));
+
+    // Explicit tolerance >= 2.0 still maps to V.C even under ±2.0 page general tolerance.
+    let d_exp = engine.evaluate_page_with_general_tolerance(&[parse_ok("50±2.0")], Some(2.0));
+    assert_eq!(d_exp[0].gauge.as_deref(), Some("V.C"));
 }
 
 #[test]
@@ -341,14 +403,40 @@ fn user_general_tolerance_override_applies_only_to_untoleranced() {
     let engine = draft_engine();
     assert!((engine.default_general_tolerance_plus_minus() - 0.5).abs() < 1e-12);
     let dims = [parse_ok("50"), parse_ok("50±0.02"), parse_ok("50±0.1")];
-    let d = engine.evaluate_page_with_general_tolerance(&dims, Some(1.0));
-    assert_eq!(d[0].gauge.as_deref(), Some("줄자"));
-    assert_eq!(d[0].applied_tolerance_plus_minus, Some(1.0));
-    assert_eq!(d[0].matched_by, MatchedBy::PageGeneralToleranceRule);
-    assert_eq!(d[1].gauge.as_deref(), Some("M.M"));
+
+    // ±1.0 stays V.C (줄자 only triggers at ±2.0).
+    let d1 = engine.evaluate_page_with_general_tolerance(&dims, Some(1.0));
+    assert_eq!(d1[0].gauge.as_deref(), Some("V.C"));
+    assert_eq!(d1[0].applied_tolerance_plus_minus, Some(1.0));
+    assert_eq!(d1[0].matched_by, MatchedBy::PageGeneralToleranceRule);
+
+    // ±2.0 assigns 줄자 to untoleranced dims while explicit tolerances ignore the override.
+    let d2 = engine.evaluate_page_with_general_tolerance(&dims, Some(2.0));
+    assert_eq!(d2[0].gauge.as_deref(), Some("줄자"));
+    assert_eq!(d2[0].applied_tolerance_plus_minus, Some(2.0));
+    assert_eq!(d2[0].matched_by, MatchedBy::PageGeneralToleranceRule);
+    assert_eq!(d2[1].gauge.as_deref(), Some("M.M"));
+    assert_eq!(d2[2].gauge.as_deref(), Some("V.C"));
+
+    let d_nan = engine.evaluate_page_with_general_tolerance(&dims, Some(f64::NAN));
+    assert_eq!(d_nan[0].matched_by, MatchedBy::DefaultGeneralToleranceRule);
+}
+
+#[test]
+fn boxed_critical_dimension_never_selects_tape_measure_at_2mm_general_tolerance() {
+    let engine = draft_engine();
+    let dims = [parse_ok("310.0"), parse_ok("967.0"), parse_ok("23.0")];
+    let boxed = [true, false, true];
+
+    let d = engine.evaluate_page_with_options(&dims, Some(2.0), Some(&boxed));
+    assert_eq!(d[0].gauge.as_deref(), Some("V.C"));
+    assert_eq!(d[1].gauge.as_deref(), Some("줄자"));
     assert_eq!(d[2].gauge.as_deref(), Some("V.C"));
-    let d = engine.evaluate_page_with_general_tolerance(&dims, Some(f64::NAN));
-    assert_eq!(d[0].matched_by, MatchedBy::DefaultGeneralToleranceRule);
+
+    let d_tight = engine.evaluate_page_with_options(&dims, Some(0.03), Some(&boxed));
+    assert_eq!(d_tight[0].gauge.as_deref(), Some("M.M"));
+    assert_eq!(d_tight[1].gauge.as_deref(), Some("M.M"));
+    assert_eq!(d_tight[2].gauge.as_deref(), Some("M.M"));
 }
 
 #[test]

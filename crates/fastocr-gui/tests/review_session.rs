@@ -175,7 +175,7 @@ fn session_editing_hit_test_batch_confirm_yaml_reload_and_export_roundtrip() {
     assert!(session.has_clean_base_images);
     assert_eq!(
         session.available_gauges,
-        vec!["R.G", "C.G", "3차원", "V.C", "줄자", "M.M"]
+        vec!["R.G", "C.G", "3차원", "V.C", "M.M", "줄자"]
     );
     let counts = session.summary_counts();
     assert_eq!(counts.total, 4);
@@ -848,20 +848,33 @@ fn recognize_page_streaming_emits_live_batches_matching_final_ids_and_respects_t
         ReviewSession::open_unmarked_with_password(&tiff_path, rules_path, &rules, None).unwrap();
 
     let mut updates = Vec::new();
-    let (final_ann, filtered_out) = ReviewSession::recognize_page_streaming(
+    let (final_1mm, _) = ReviewSession::recognize_page_streaming(
         &session.raw_pages[0],
         session.document.pages[0].dpi,
         &rules,
         &StreamingMock,
         true,
         Some(1.0),
+        |_| {},
+    )
+    .unwrap();
+    // ±1.0 stays V.C (줄자 only triggers at ±2.0).
+    assert_eq!(final_1mm.items[0].gauge.as_deref(), Some("V.C"));
+
+    let (final_ann, filtered_out) = ReviewSession::recognize_page_streaming(
+        &session.raw_pages[0],
+        session.document.pages[0].dpi,
+        &rules,
+        &StreamingMock,
+        true,
+        Some(2.0),
         |u| updates.push(u),
     )
     .unwrap();
 
     assert_eq!(filtered_out, 1);
     assert_eq!(final_ann.items.len(), 2);
-    // "50" has no individual tolerance -> user override ±1.0 maps to 줄자; "50±5" has explicit tol -> not 줄자 (V.C).
+    // "50" has no individual tolerance -> user override ±2.0 maps to 줄자; "50±5" has explicit tol -> not 줄자 (V.C).
     assert_eq!(final_ann.items[0].gauge.as_deref(), Some("줄자"));
     assert_eq!(final_ann.items[1].gauge.as_deref(), Some("V.C"));
 
@@ -1018,13 +1031,13 @@ fn add_manual_item_from_bbox_handles_manual_ocr_override_and_id_allocation() {
         InspectionStatus::Auto
     );
 
-    // 4. Plain dimension "50" respects general_tolerance_override (±1.0 -> 줄자), and after deleting #1 ID allocates max+1 = 3.
+    // 4. Plain dimension "50" respects general_tolerance_override (±1.0 -> V.C, ±2.0 -> 줄자), and after deleting #1 ID allocates max+1 = 3.
     assert_eq!(session.delete_items(0, &[1]), 1);
     let tol_mock = SingleCropMock {
         text: "50",
         conf: 0.95,
     };
-    let tape_item = session
+    let vc_item = session
         .add_manual_item_from_bbox(
             0,
             (300.0, 100.0, 360.0, 130.0),
@@ -1033,7 +1046,19 @@ fn add_manual_item_from_bbox_handles_manual_ocr_override_and_id_allocation() {
             Some(1.0),
         )
         .unwrap();
-    assert_eq!(tape_item.item_id, 3);
+    assert_eq!(vc_item.item_id, 3);
+    assert_eq!(vc_item.assigned_gauge.as_deref(), Some("V.C"));
+
+    let tape_item = session
+        .add_manual_item_from_bbox(
+            0,
+            (400.0, 100.0, 460.0, 130.0),
+            Some(&rules),
+            Some(&tol_mock),
+            Some(2.0),
+        )
+        .unwrap();
+    assert_eq!(tape_item.item_id, 4);
     assert_eq!(tape_item.assigned_gauge.as_deref(), Some("줄자"));
 
     let _ = fs::remove_dir_all(&dir);
@@ -1156,6 +1181,124 @@ fn unconfirm_item_reverts_confirmed_status_while_preserving_gauge() {
         session.document.pages[0].items[1].status,
         InspectionStatus::NeedsReview
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boxed_critical_dimension_stays_vc_on_2mm_initial_and_live_reload() {
+    struct BoxedVsPlainMock;
+
+    impl OcrEngine for BoxedVsPlainMock {
+        fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+            Ok(vec![
+                Region {
+                    text: Some("310.0".to_owned()),
+                    polygon: box_poly(92.0, 92.0, 248.0, 163.0),
+                    detection_confidence: Some(0.96),
+                    recognition_confidence: Some(0.98),
+                },
+                Region {
+                    text: Some("967.0".to_owned()),
+                    polygon: box_poly(320.0, 95.0, 460.0, 155.0),
+                    detection_confidence: Some(0.95),
+                    recognition_confidence: Some(0.97),
+                },
+            ])
+        }
+    }
+
+    let dir = fresh_temp_dir("boxed-2mm");
+    let tiff_path = dir.join("boxed.tif");
+    let w = 640u32;
+    let h = 320u32;
+    let mut rgb = vec![255u8; (w * h * 3) as usize];
+    let mut paint_dark = |x0: u32, y0: u32, x1: u32, y1: u32| {
+        for y in y0..y1.min(h) {
+            for x in x0..x1.min(w) {
+                let idx = ((y * w + x) * 3) as usize;
+                rgb[idx] = 15;
+                rgb[idx + 1] = 15;
+                rgb[idx + 2] = 15;
+            }
+        }
+    };
+    // Crisp closed rectangular frame around (100, 100)-(240, 155)
+    paint_dark(100, 100, 240, 103);
+    paint_dark(100, 152, 240, 155);
+    paint_dark(100, 100, 103, 155);
+    paint_dark(237, 100, 240, 155);
+    // Single bottom dimension line only under plain "967.0"
+    paint_dark(320, 152, 460, 155);
+
+    {
+        let file = File::create(&tiff_path).unwrap();
+        let mut encoder = TiffEncoder::new(file).unwrap();
+        encoder.write_image::<colortype::RGB8>(w, h, &rgb).unwrap();
+    }
+
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+
+    // 1. Default ±0.5: both items get V.C (0 줄자).
+    let mut session =
+        ReviewSession::from_tiff(&tiff_path, rules_path.clone(), &rules, &BoxedVsPlainMock)
+            .unwrap();
+    assert_eq!(
+        session.document.pages[0].items[0].gauge.as_deref(),
+        Some("V.C")
+    );
+    assert_eq!(
+        session.document.pages[0].items[1].gauge.as_deref(),
+        Some("V.C")
+    );
+
+    // 2. Live 공통공차 ±2.0 toggle: boxed 310.0 stays V.C while unboxed 967.0 becomes 줄자.
+    session.reload_rules_with_general_tolerance(rules_path.clone(), &rules, Some(2.0));
+    assert_eq!(
+        session.document.pages[0].items[0].gauge.as_deref(),
+        Some("V.C")
+    );
+    assert_eq!(
+        session.document.pages[0].items[1].gauge.as_deref(),
+        Some("줄자")
+    );
+
+    // 3. Switching back to ±0.5 returns 967.0 to V.C.
+    session.reload_rules_with_general_tolerance(rules_path.clone(), &rules, Some(0.5));
+    assert_eq!(
+        session.document.pages[0].items[0].gauge.as_deref(),
+        Some("V.C")
+    );
+    assert_eq!(
+        session.document.pages[0].items[1].gauge.as_deref(),
+        Some("V.C")
+    );
+
+    // 4. Initial streaming pass with ±2.0 assigns V.C to boxed 310.0 and 줄자 to unboxed 967.0.
+    let mut streamed_gauges = Vec::new();
+    let (stream_ann, _) = ReviewSession::recognize_page_streaming(
+        &session.raw_pages[0],
+        session.document.pages[0].dpi,
+        &rules,
+        &BoxedVsPlainMock,
+        true,
+        Some(2.0),
+        |upd| {
+            if let PageStreamUpdate::LiveBatch { new_items, .. } = upd {
+                for it in new_items {
+                    streamed_gauges.push(it.gauge);
+                }
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        streamed_gauges,
+        vec![Some("V.C".to_owned()), Some("줄자".to_owned())]
+    );
+    assert_eq!(stream_ann.items[0].gauge.as_deref(), Some("V.C"));
+    assert_eq!(stream_ann.items[1].gauge.as_deref(), Some("줄자"));
 
     let _ = fs::remove_dir_all(&dir);
 }

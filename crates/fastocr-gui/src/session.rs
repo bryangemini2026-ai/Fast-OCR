@@ -7,7 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use fastocr_ocr::{OcrEngine, OcrProgress, Region, is_non_dimension_cad_graphic};
+use fastocr_ocr::{
+    OcrEngine, OcrProgress, Point as OcrPoint, Region, is_boxed_critical_dimension,
+    is_bracketed_critical_text, is_non_dimension_cad_graphic,
+};
 use fastocr_parse::{
     ExclusionZone, Kind, ParsedDimension, ReviewReason, TextRegionBox, Tolerance,
     detect_notes_zones, is_border_position_label, is_dimension_related, parse_dimension,
@@ -192,6 +195,7 @@ impl ReviewSession {
                     upper: hw,
                 }),
                 conflicting_general_tolerance: false,
+                is_boxed_critical: false,
             },
             None => RuleContext::default(),
         };
@@ -279,7 +283,13 @@ impl ReviewSession {
                         ) {
                             continue;
                         }
-                        let decision = rules.evaluate(parsed, &live_ctx);
+                        let mut item_ctx = live_ctx;
+                        item_ctx.is_boxed_critical = is_boxed_critical_dimension(
+                            &page.raw_image,
+                            &region.polygon,
+                            region.text.as_deref(),
+                        );
+                        let decision = rules.evaluate(parsed, &item_ctx);
                         let polygon = region
                             .polygon
                             .iter()
@@ -322,8 +332,15 @@ impl ReviewSession {
             })
             .collect();
         promote_adjacent_gdt_frames(&all_boxes, &mut parsed_dims);
-        let decisions =
-            rules.evaluate_page_with_general_tolerance(&parsed_dims, general_tolerance_override);
+        let boxed_flags: Vec<bool> = regions
+            .iter()
+            .map(|r| is_boxed_critical_dimension(&page.raw_image, &r.polygon, r.text.as_deref()))
+            .collect();
+        let decisions = rules.evaluate_page_with_options(
+            &parsed_dims,
+            general_tolerance_override,
+            Some(&boxed_flags),
+        );
         let notes_zones = if filter_non_dimensions {
             detect_notes_zones(&all_boxes, pw as f32, ph as f32)
         } else {
@@ -543,7 +560,7 @@ impl ReviewSession {
 
         let mut summary = ReevalSummary::default();
 
-        for page in &mut self.document.pages {
+        for (page_idx, page) in self.document.pages.iter_mut().enumerate() {
             let parsed_dims: Vec<ParsedDimension<'_>> = page
                 .items
                 .iter()
@@ -555,8 +572,36 @@ impl ReviewSession {
                     )
                 })
                 .collect();
-            let decisions = rules
-                .evaluate_page_with_general_tolerance(&parsed_dims, general_tolerance_override);
+            let raw_page = if self.has_clean_base_images {
+                self.raw_pages.get(page_idx)
+            } else {
+                None
+            };
+            let boxed_flags: Vec<bool> = page
+                .items
+                .iter()
+                .map(|item| {
+                    if let Some(rp) = raw_page {
+                        let ocr_poly: Vec<OcrPoint> = item
+                            .polygon
+                            .iter()
+                            .map(|pt| OcrPoint { x: pt.x, y: pt.y })
+                            .collect();
+                        is_boxed_critical_dimension(
+                            &rp.raw_image,
+                            &ocr_poly,
+                            item.raw_text.as_deref(),
+                        )
+                    } else {
+                        is_bracketed_critical_text(item.raw_text.as_deref())
+                    }
+                })
+                .collect();
+            let decisions = rules.evaluate_page_with_options(
+                &parsed_dims,
+                general_tolerance_override,
+                Some(&boxed_flags),
+            );
 
             for (item, decision) in page.items.iter_mut().zip(decisions.iter()) {
                 let preserve = item.status == InspectionStatus::Confirmed || item.manual_override;
@@ -881,6 +926,12 @@ impl ReviewSession {
 
         let item = if let (Some((text, conf)), Some(rule_engine)) = (ocr_result.as_ref(), rules) {
             let parsed = parse_dimension(Some(text.as_str()), Some(1.0), Some(*conf));
+            let ocr_poly: Vec<OcrPoint> = polygon
+                .iter()
+                .map(|pt| OcrPoint { x: pt.x, y: pt.y })
+                .collect();
+            let is_boxed_critical =
+                is_boxed_critical_dimension(&raw_img, &ocr_poly, Some(text.as_str()));
             let ctx = match general_tolerance_override.filter(|v| v.is_finite() && *v > 0.0) {
                 Some(hw) => RuleContext {
                     general_tolerance: Some(Tolerance {
@@ -888,9 +939,13 @@ impl ReviewSession {
                         upper: hw,
                     }),
                     conflicting_general_tolerance: false,
+                    is_boxed_critical,
                 },
                 None => {
-                    let mut ctx = RuleContext::default();
+                    let mut ctx = RuleContext {
+                        is_boxed_critical,
+                        ..RuleContext::default()
+                    };
                     for existing in &self.document.pages[page_idx].items {
                         if existing.kind == Kind::GeneralTolerance
                             && let Some(tol) = existing.tolerance

@@ -185,6 +185,222 @@ pub fn is_non_dimension_cad_graphic(
     has_solid_section_arrow(image, x0, y0, x1, y1) || has_circled_balloon(image, x0, y0, x1, y1)
 }
 
+/// Returns `true` when OCR text is explicitly wrapped in critical-dimension brackets (`[310.0]`
+/// or fullwidth `［310.0］`) containing at least one ASCII digit.
+pub fn is_bracketed_critical_text(raw_text: Option<&str>) -> bool {
+    let trimmed = raw_text.map(str::trim).unwrap_or_default();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('［')
+                .and_then(|s| s.strip_suffix('］'))
+        });
+    inner.is_some_and(|s| s.chars().any(|ch| ch.is_ascii_digit()))
+}
+
+/// Detects CAD basic/critical dimensions enclosed in a closed 4-sided rectangular border
+/// (or explicitly bracketed `[...]`) so coarse tape-measure rules do not override V.C/M.M.
+pub fn is_boxed_critical_dimension(
+    image: &RgbImage,
+    polygon: &[Point],
+    raw_text: Option<&str>,
+) -> bool {
+    if is_bracketed_critical_text(raw_text) {
+        return true;
+    }
+
+    let (img_w, img_h) = image.dimensions();
+    let Some((x0, y0, x1, y1)) = polygon_clamped_bbox(polygon, img_w, img_h) else {
+        return false;
+    };
+    let bw = x1.saturating_sub(x0);
+    let bh = y1.saturating_sub(y0);
+    if bw < 12 || bh < 12 {
+        return false;
+    }
+
+    let pad = 4_u32.max(((bw.min(bh) as f32) * 0.50).round() as u32);
+    let cx0 = x0.saturating_sub(pad);
+    let cy0 = y0.saturating_sub(pad);
+    let cx1 = (x1 + pad).min(img_w);
+    let cy1 = (y1 + pad).min(img_h);
+    let cw = cx1.saturating_sub(cx0) as usize;
+    let ch = cy1.saturating_sub(cy0) as usize;
+    if cw < 16 || ch < 16 || u64::from(cw as u32) * u64::from(ch as u32) > 500_000 {
+        return false;
+    }
+
+    let mut dark = vec![false; cw * ch];
+    for ry in 0..ch {
+        for rx in 0..cw {
+            dark[ry * cw + rx] = is_dark_pixel(image, cx0 + rx as u32, cy0 + ry as u32, 180);
+        }
+    }
+
+    let row_stride = cw + 1;
+    let col_stride = ch + 1;
+    let mut h_prefix = vec![0_u32; ch * row_stride];
+    let mut dark_row_prefix = vec![0_u32; ch * row_stride];
+    for y in 0..ch {
+        let mut h_acc = 0_u32;
+        let mut d_acc = 0_u32;
+        for x in 0..cw {
+            let y_lo = y.saturating_sub(1);
+            let y_hi = (y + 1).min(ch - 1);
+            let h_on = (y_lo..=y_hi).any(|yy| dark[yy * cw + x]);
+            if h_on {
+                h_acc += 1;
+            }
+            if dark[y * cw + x] {
+                d_acc += 1;
+            }
+            h_prefix[y * row_stride + x + 1] = h_acc;
+            dark_row_prefix[y * row_stride + x + 1] = d_acc;
+        }
+    }
+
+    let mut v_prefix = vec![0_u32; cw * col_stride];
+    for x in 0..cw {
+        let mut v_acc = 0_u32;
+        for y in 0..ch {
+            let x_lo = x.saturating_sub(1);
+            let x_hi = (x + 1).min(cw - 1);
+            let v_on = (x_lo..=x_hi).any(|xx| dark[y * cw + xx]);
+            if v_on {
+                v_acc += 1;
+            }
+            v_prefix[x * col_stride + y + 1] = v_acc;
+        }
+    }
+
+    let h_cov = |y: usize, xs: usize, xe: usize| -> f32 {
+        if xe < xs {
+            return 0.0;
+        }
+        let base = y * row_stride;
+        let hits = h_prefix[base + xe + 1] - h_prefix[base + xs];
+        hits as f32 / (xe - xs + 1) as f32
+    };
+    let v_cov = |x: usize, ys: usize, ye: usize| -> f32 {
+        if ye < ys {
+            return 0.0;
+        }
+        let base = x * col_stride;
+        let hits = v_prefix[base + ye + 1] - v_prefix[base + ys];
+        hits as f32 / (ye - ys + 1) as f32
+    };
+
+    let lx0 = (x0 - cx0) as usize;
+    let ly0 = (y0 - cy0) as usize;
+    let lx1 = (x1 - cx0).saturating_sub(1) as usize;
+    let ly1 = (y1 - cy0).saturating_sub(1) as usize;
+    let cx = (lx0 + lx1) / 2;
+    let cy = (ly0 + ly1) / 2;
+
+    let bw_us = bw as usize;
+    let mid_x0 = (lx0 + (bw_us * 12) / 100).min(cw - 1);
+    let mid_x1 = lx1.saturating_sub((bw_us * 12) / 100).min(cw - 1);
+    if mid_x1 <= mid_x0 {
+        return false;
+    }
+
+    let min_half_h = ((bh as f32 * 0.18).round() as usize).max(4);
+    let min_half_w = ((bw as f32 * 0.15).round() as usize).max(4);
+    let top_end = cy.saturating_sub(min_half_h);
+    let bot_start = (cy + min_half_h).min(ch - 1);
+
+    let top_ys: Vec<usize> = (0..=top_end)
+        .filter(|&y| h_cov(y, mid_x0, mid_x1) >= 0.84)
+        .collect();
+    let bot_ys: Vec<usize> = (bot_start..ch)
+        .filter(|&y| h_cov(y, mid_x0, mid_x1) >= 0.84)
+        .collect();
+    if top_ys.is_empty() || bot_ys.is_empty() {
+        return false;
+    }
+
+    let min_fh = ((bh as f32 * 0.45).round() as usize).max(10);
+    let max_fh = ((bh as f32 * 1.65).round() as usize).max(min_fh);
+    let min_fw = ((bw as f32 * 0.50).round() as usize).max(10);
+    let max_fw = ((bw as f32 * 1.65).round() as usize).max(min_fw);
+    let left_end = cx.saturating_sub(min_half_w);
+    let right_start = (cx + min_half_w).min(cw - 1);
+
+    for &ty in &top_ys {
+        for &by in &bot_ys {
+            if by <= ty {
+                continue;
+            }
+            let fh = by - ty;
+            if fh < min_fh || fh > max_fh {
+                continue;
+            }
+
+            let mut best_lx = None;
+            let mut best_lc = 0.0_f32;
+            for x in 0..=left_end {
+                let c = v_cov(x, ty, by);
+                if c > best_lc {
+                    best_lc = c;
+                    best_lx = Some(x);
+                }
+            }
+            if best_lc < 0.88 {
+                continue;
+            }
+
+            let mut best_rx = None;
+            let mut best_rc = 0.0_f32;
+            for x in right_start..cw {
+                let c = v_cov(x, ty, by);
+                if c > best_rc {
+                    best_rc = c;
+                    best_rx = Some(x);
+                }
+            }
+            if best_rc < 0.88 {
+                continue;
+            }
+
+            let (Some(lx), Some(rx)) = (best_lx, best_rx) else {
+                continue;
+            };
+            if rx <= lx {
+                continue;
+            }
+            let fw = rx - lx;
+            if fw < min_fw || fw > max_fw {
+                continue;
+            }
+            if h_cov(ty, lx, rx) < 0.88 || h_cov(by, lx, rx) < 0.88 {
+                continue;
+            }
+
+            let iy0 = ty + 3;
+            let iy1 = by.saturating_sub(3);
+            let ix0 = lx + 3;
+            let ix1 = rx.saturating_sub(3);
+            if iy1 > iy0 && ix1 > ix0 {
+                let mut dark_cnt = 0_u32;
+                for y in iy0..=iy1 {
+                    let base = y * row_stride;
+                    dark_cnt += dark_row_prefix[base + ix1 + 1] - dark_row_prefix[base + ix0];
+                }
+                let area = ((iy1 - iy0 + 1) * (ix1 - ix0 + 1)) as f32;
+                if (dark_cnt as f32 / area) >= 0.92 {
+                    continue;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    false
+}
+
 fn polygon_clamped_bbox(polygon: &[Point], img_w: u32, img_h: u32) -> Option<(u32, u32, u32, u32)> {
     if img_w < 4 || img_h < 4 {
         return None;
@@ -594,6 +810,73 @@ mod tests {
             &img_plain,
             &rect_points(58.0, 35.0, 142.0, 101.0),
             Some("68")
+        ));
+    }
+
+    #[test]
+    fn boxed_critical_detector_distinguishes_closed_frames_and_brackets_from_open_dims() {
+        let white = image::Rgb([255, 255, 255]);
+
+        // 1. Crisp 4-sided rectangular frame around text "310.0"
+        let mut img_box = RgbImage::from_pixel(240, 140, white);
+        draw_dark(&mut img_box, 40, 32, 190, 35); // top
+        draw_dark(&mut img_box, 40, 92, 190, 95); // bottom
+        draw_dark(&mut img_box, 40, 32, 43, 95); // left
+        draw_dark(&mut img_box, 187, 32, 190, 95); // right
+        // Put sample glyph strokes inside
+        draw_dark(&mut img_box, 80, 48, 92, 80);
+        draw_dark(&mut img_box, 110, 48, 130, 80);
+        assert!(is_boxed_critical_dimension(
+            &img_box,
+            &rect_points(34.0, 26.0, 196.0, 102.0),
+            Some("310.0"),
+        ));
+
+        // 2. Hatched interior inside a 4-sided critical box (vertical stripes ~65% fill)
+        let mut img_hatch = RgbImage::from_pixel(240, 140, white);
+        draw_dark(&mut img_hatch, 45, 34, 175, 37);
+        draw_dark(&mut img_hatch, 45, 90, 175, 93);
+        draw_dark(&mut img_hatch, 45, 34, 48, 93);
+        draw_dark(&mut img_hatch, 172, 34, 175, 93);
+        for x in (50..170).step_by(4) {
+            draw_dark(&mut img_hatch, x, 38, x + 2, 89);
+        }
+        assert!(is_boxed_critical_dimension(
+            &img_hatch,
+            &rect_points(38.0, 28.0, 182.0, 100.0),
+            Some("49.0"),
+        ));
+
+        // 3. Single dimension line underneath (unboxed 967.0) -> false
+        let mut img_line = RgbImage::from_pixel(240, 140, white);
+        draw_dark(&mut img_line, 20, 95, 220, 98);
+        draw_dark(&mut img_line, 80, 50, 95, 82);
+        assert!(!is_boxed_critical_dimension(
+            &img_line,
+            &rect_points(40.0, 34.0, 195.0, 104.0),
+            Some("967.0"),
+        ));
+
+        // 4. Solid black filled rectangle -> false
+        let mut img_solid = RgbImage::from_pixel(240, 140, white);
+        draw_dark(&mut img_solid, 40, 32, 190, 95);
+        assert!(!is_boxed_critical_dimension(
+            &img_solid,
+            &rect_points(34.0, 26.0, 196.0, 102.0),
+            Some("310.0"),
+        ));
+
+        // 5. Explicit brackets on blank image -> true; non-digit brackets -> false
+        let blank = RgbImage::from_pixel(240, 140, white);
+        assert!(is_boxed_critical_dimension(
+            &blank,
+            &rect_points(34.0, 26.0, 196.0, 102.0),
+            Some("[310.0]"),
+        ));
+        assert!(!is_boxed_critical_dimension(
+            &blank,
+            &rect_points(34.0, 26.0, 196.0, 102.0),
+            Some("[NOTE]"),
         ));
     }
 }

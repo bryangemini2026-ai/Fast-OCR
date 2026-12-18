@@ -44,6 +44,9 @@ struct RawRuleConfig {
     /// Rules for dimensions with explicit individual tolerances; defaults to `tolerance_rules`.
     #[serde(default)]
     explicit_tolerance_rules: Option<Vec<RawToleranceRule>>,
+    /// Rules for boxed basic/critical dimensions; defaults to `explicit_tolerance_rules`.
+    #[serde(default)]
+    boxed_tolerance_rules: Option<Vec<RawToleranceRule>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,14 +64,18 @@ struct RawKindRule {
 #[serde(deny_unknown_fields)]
 struct RawGeneralToleranceConfig {
     default_plus_minus: f64,
-    large_nominal_mm: f64,
-    large_nominal_gauge: String,
+    #[serde(default)]
+    large_nominal_mm: Option<f64>,
+    #[serde(default)]
+    large_nominal_gauge: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawToleranceRule {
     max_plus_minus: Option<f64>,
+    #[serde(default)]
+    exclusive: bool,
     gauge: String,
     #[serde(default)]
     requires_review: bool,
@@ -86,13 +93,13 @@ struct KindRule {
 #[derive(Debug, Clone)]
 struct GeneralToleranceConfig {
     default_plus_minus: f64,
-    large_nominal_mm: f64,
-    large_nominal_gauge: String,
+    large_nominal: Option<(f64, String)>,
 }
 
 #[derive(Debug, Clone)]
 struct ToleranceRule {
     max_plus_minus: Option<f64>,
+    exclusive: bool,
     gauge: String,
     requires_review: bool,
 }
@@ -102,6 +109,7 @@ struct ToleranceRule {
 pub struct RuleContext {
     pub general_tolerance: Option<Tolerance>,
     pub conflicting_general_tolerance: bool,
+    pub is_boxed_critical: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +157,7 @@ pub struct RuleEngine {
     general_tolerance: GeneralToleranceConfig,
     tolerance_rules: Vec<ToleranceRule>,
     explicit_tolerance_rules: Vec<ToleranceRule>,
+    boxed_tolerance_rules: Vec<ToleranceRule>,
 }
 
 impl RuleEngine {
@@ -220,14 +229,13 @@ impl RuleEngine {
                         DecisionReason::ConflictingGeneralTolerance,
                     );
                 }
-                if dim.nominal.is_some_and(|n| {
-                    n + TOLERANCE_EPSILON >= self.general_tolerance.large_nominal_mm
-                }) {
-                    (
-                        Some(self.general_tolerance.large_nominal_gauge.clone()),
-                        MatchedBy::LargeGeneralTolerance,
-                        None,
-                    )
+                if !ctx.is_boxed_critical
+                    && let Some((limit_mm, gauge)) = &self.general_tolerance.large_nominal
+                    && dim
+                        .nominal
+                        .is_some_and(|n| n + TOLERANCE_EPSILON >= *limit_mm)
+                {
+                    (Some(gauge.clone()), MatchedBy::LargeGeneralTolerance, None)
                 } else {
                     let (half_width, matched_by) = if let Some(tol) = ctx.general_tolerance {
                         (
@@ -240,7 +248,12 @@ impl RuleEngine {
                             MatchedBy::DefaultGeneralToleranceRule,
                         )
                     };
-                    let rule = match_rule_in(&self.tolerance_rules, half_width);
+                    let rules_table = if ctx.is_boxed_critical {
+                        &self.boxed_tolerance_rules
+                    } else {
+                        &self.tolerance_rules
+                    };
+                    let rule = match_rule_in(rules_table, half_width);
                     if rule.requires_review {
                         push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
                     }
@@ -265,7 +278,7 @@ impl RuleEngine {
 
     /// Derive page general-tolerance context once and evaluate every region on the page.
     pub fn evaluate_page(&self, dims: &[ParsedDimension<'_>]) -> Vec<Decision> {
-        self.evaluate_page_with_general_tolerance(dims, None)
+        self.evaluate_page_with_options(dims, None, None)
     }
 
     /// Default general tolerance half-width (± mm) from the YAML config.
@@ -280,41 +293,64 @@ impl RuleEngine {
         dims: &[ParsedDimension<'_>],
         override_plus_minus: Option<f64>,
     ) -> Vec<Decision> {
-        if let Some(hw) = override_plus_minus.filter(|v| v.is_finite() && *v > 0.0) {
-            let ctx = RuleContext {
+        self.evaluate_page_with_options(dims, override_plus_minus, None)
+    }
+
+    /// Evaluate a page with optional user general-tolerance override and per-region
+    /// boxed critical-dimension flags (`boxed_flags`).
+    pub fn evaluate_page_with_options(
+        &self,
+        dims: &[ParsedDimension<'_>],
+        override_plus_minus: Option<f64>,
+        boxed_flags: Option<&[bool]>,
+    ) -> Vec<Decision> {
+        let base_ctx = if let Some(hw) = override_plus_minus.filter(|v| v.is_finite() && *v > 0.0) {
+            RuleContext {
                 general_tolerance: Some(Tolerance {
                     lower: -hw,
                     upper: hw,
                 }),
                 conflicting_general_tolerance: false,
-            };
-            return dims.iter().map(|d| self.evaluate(d, &ctx)).collect();
-        }
-        let mut page_tols = dims
-            .iter()
-            .filter(|d| d.kind == Kind::GeneralTolerance)
-            .filter_map(|d| d.tolerance);
-        let ctx = match page_tols.next() {
-            None => RuleContext::default(),
-            Some(first) => {
-                let conflict = page_tols.any(|other| {
-                    (other.lower - first.lower).abs() > TOLERANCE_EPSILON
-                        || (other.upper - first.upper).abs() > TOLERANCE_EPSILON
-                });
-                if conflict {
-                    RuleContext {
-                        general_tolerance: None,
-                        conflicting_general_tolerance: true,
-                    }
-                } else {
-                    RuleContext {
-                        general_tolerance: Some(first),
-                        conflicting_general_tolerance: false,
+                is_boxed_critical: false,
+            }
+        } else {
+            let mut page_tols = dims
+                .iter()
+                .filter(|d| d.kind == Kind::GeneralTolerance)
+                .filter_map(|d| d.tolerance);
+            match page_tols.next() {
+                None => RuleContext::default(),
+                Some(first) => {
+                    let conflict = page_tols.any(|other| {
+                        (other.lower - first.lower).abs() > TOLERANCE_EPSILON
+                            || (other.upper - first.upper).abs() > TOLERANCE_EPSILON
+                    });
+                    if conflict {
+                        RuleContext {
+                            general_tolerance: None,
+                            conflicting_general_tolerance: true,
+                            is_boxed_critical: false,
+                        }
+                    } else {
+                        RuleContext {
+                            general_tolerance: Some(first),
+                            conflicting_general_tolerance: false,
+                            is_boxed_critical: false,
+                        }
                     }
                 }
             }
         };
-        dims.iter().map(|d| self.evaluate(d, &ctx)).collect()
+        dims.iter()
+            .enumerate()
+            .map(|(idx, d)| {
+                let mut ctx = base_ctx;
+                ctx.is_boxed_critical = boxed_flags
+                    .and_then(|flags| flags.get(idx).copied())
+                    .unwrap_or(false);
+                self.evaluate(d, &ctx)
+            })
+            .collect()
     }
 
     /// Unique gauge names configured in the loaded YAML, preserving config order.
@@ -328,11 +364,14 @@ impl RuleEngine {
         for kr in &self.kind_rules {
             push_unique(&kr.gauge);
         }
-        push_unique(&self.general_tolerance.large_nominal_gauge);
+        if let Some((_, large_gauge)) = &self.general_tolerance.large_nominal {
+            push_unique(large_gauge);
+        }
         for tr in self
             .tolerance_rules
             .iter()
             .chain(&self.explicit_tolerance_rules)
+            .chain(&self.boxed_tolerance_rules)
         {
             push_unique(&tr.gauge);
         }
@@ -344,8 +383,13 @@ fn match_rule_in(rules: &[ToleranceRule], half_width: f64) -> &ToleranceRule {
     rules
         .iter()
         .find(|r| {
-            r.max_plus_minus
-                .is_none_or(|limit| half_width <= limit + TOLERANCE_EPSILON)
+            r.max_plus_minus.is_none_or(|limit| {
+                if r.exclusive {
+                    half_width < limit - TOLERANCE_EPSILON
+                } else {
+                    half_width <= limit + TOLERANCE_EPSILON
+                }
+            })
         })
         // Validated schemas always end with an unbounded `max_plus_minus: null` bucket.
         .unwrap_or(&rules[rules.len() - 1])
@@ -394,16 +438,30 @@ fn validate_config(raw: RawRuleConfig) -> Result<RuleEngine, RuleError> {
         });
     }
 
+    let large_nominal = match (
+        raw.general_tolerance.large_nominal_mm,
+        raw.general_tolerance.large_nominal_gauge,
+    ) {
+        (None, None) => None,
+        (Some(mm), Some(g)) => Some((
+            positive_finite(mm, "general_tolerance.large_nominal_mm")?,
+            clean_gauge(g)?,
+        )),
+        (Some(_), None) => return Err(RuleError::EmptyGauge),
+        (None, Some(g)) => {
+            let _ = clean_gauge(g)?;
+            return Err(RuleError::InvalidThreshold(
+                "general_tolerance.large_nominal_mm",
+            ));
+        }
+    };
+
     let general_tolerance = GeneralToleranceConfig {
         default_plus_minus: positive_finite(
             raw.general_tolerance.default_plus_minus,
             "general_tolerance.default_plus_minus",
         )?,
-        large_nominal_mm: positive_finite(
-            raw.general_tolerance.large_nominal_mm,
-            "general_tolerance.large_nominal_mm",
-        )?,
-        large_nominal_gauge: clean_gauge(raw.general_tolerance.large_nominal_gauge)?,
+        large_nominal,
     };
 
     let tolerance_rules = validate_tolerance_rules(raw.tolerance_rules)?;
@@ -411,12 +469,17 @@ fn validate_config(raw: RawRuleConfig) -> Result<RuleEngine, RuleError> {
         Some(rules) => validate_tolerance_rules(rules)?,
         None => tolerance_rules.clone(),
     };
+    let boxed_tolerance_rules = match raw.boxed_tolerance_rules {
+        Some(rules) => validate_tolerance_rules(rules)?,
+        None => explicit_tolerance_rules.clone(),
+    };
 
     Ok(RuleEngine {
         kind_rules,
         general_tolerance,
         tolerance_rules,
         explicit_tolerance_rules,
+        boxed_tolerance_rules,
     })
 }
 
@@ -441,6 +504,7 @@ fn validate_tolerance_rules(raw: Vec<RawToleranceRule>) -> Result<Vec<ToleranceR
                 prev_limit = Some(limit);
                 tolerance_rules.push(ToleranceRule {
                     max_plus_minus: Some(limit),
+                    exclusive: tr.exclusive,
                     gauge,
                     requires_review: tr.requires_review,
                 });
@@ -448,6 +512,7 @@ fn validate_tolerance_rules(raw: Vec<RawToleranceRule>) -> Result<Vec<ToleranceR
             (true, None) => {
                 tolerance_rules.push(ToleranceRule {
                     max_plus_minus: None,
+                    exclusive: false,
                     gauge,
                     requires_review: tr.requires_review,
                 });
