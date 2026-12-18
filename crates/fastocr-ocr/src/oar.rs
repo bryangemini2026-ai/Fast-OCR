@@ -816,11 +816,16 @@ fn polygon_scan_key(points: &[OarPoint]) -> (i32, i32) {
     ((min_y / 48.0).floor() as i32, min_x.round() as i32)
 }
 
+struct RecognizedCrop {
+    text: Option<String>,
+    confidence: Option<f32>,
+}
+
 impl OarEngine {
-    fn recognize_chunk(
+    fn recognize_crops(
         &self,
-        items: &[(&Detection, Arc<RgbImage>, OrientationKind)],
-    ) -> Result<Vec<Region>, OcrError> {
+        items: &[(Arc<RgbImage>, OrientationKind)],
+    ) -> Result<Vec<RecognizedCrop>, OcrError> {
         let count = items.len();
         if count == 0 {
             return Ok(Vec::new());
@@ -829,7 +834,7 @@ impl OarEngine {
         // Phase 0: run line orientation classifier on Wide and Tall base crops first.
         let mut wt_indices = Vec::new();
         let mut wt_crops = Vec::new();
-        for (idx, (_, crop, kind)) in items.iter().enumerate() {
+        for (idx, (crop, kind)) in items.iter().enumerate() {
             if matches!(kind, OrientationKind::Wide | OrientationKind::Tall) {
                 wt_indices.push(idx);
                 wt_crops.push(crop.clone());
@@ -838,11 +843,11 @@ impl OarEngine {
         let wt_p180 = batch_p180(&self.line_ori, &wt_crops)?;
         let mut initial_p180 = vec![0.0_f32; count];
         let mut oriented_base: Vec<Arc<RgbImage>> =
-            items.iter().map(|(_, crop, _)| crop.clone()).collect();
+            items.iter().map(|(crop, _)| crop.clone()).collect();
         for (idx, p180) in wt_indices.into_iter().zip(wt_p180) {
             initial_p180[idx] = p180;
             if p180 >= 0.85 {
-                oriented_base[idx] = Arc::new(imageops::rotate180(items[idx].1.as_ref()));
+                oriented_base[idx] = Arc::new(imageops::rotate180(items[idx].0.as_ref()));
                 initial_p180[idx] = 1.0 - p180;
             }
         }
@@ -852,7 +857,7 @@ impl OarEngine {
         let mut p1_meta = Vec::new();
         let mut sq_indices = Vec::new();
         let mut sq_crops = Vec::new();
-        for (idx, (_, crop, kind)) in items.iter().enumerate() {
+        for (idx, (crop, kind)) in items.iter().enumerate() {
             match kind {
                 OrientationKind::Wide | OrientationKind::Tall => {
                     p1_crops.push(oriented_base[idx].clone());
@@ -903,7 +908,7 @@ impl OarEngine {
         // Phase 2: check opposite 180 deg only when Wide or Tall orientation/recognition is uncertain.
         let mut retry_indices = Vec::new();
         let mut retry_crops = Vec::new();
-        for (idx, (_, _, kind)) in items.iter().enumerate() {
+        for (idx, (_, kind)) in items.iter().enumerate() {
             let empty = best_text[idx].trim().is_empty();
             let retry = match kind {
                 OrientationKind::Wide | OrientationKind::Tall => {
@@ -968,23 +973,41 @@ impl OarEngine {
             best_text[idx] = verify_slashed_diameter_glyphs(&best_text[idx], &best_crop[idx]);
         }
 
-        Ok(items
-            .iter()
-            .enumerate()
-            .map(|(idx, (det, _, _))| {
+        Ok((0..count)
+            .map(|idx| {
                 let text = best_text[idx].trim().to_owned();
                 let has_text = !text.is_empty();
-                Region {
+                let confidence = (best_conf[idx] >= 0.0).then_some(best_conf[idx]);
+                RecognizedCrop {
                     text: has_text.then_some(text),
-                    polygon: det
-                        .bbox
-                        .points
-                        .iter()
-                        .map(|p| Point { x: p.x, y: p.y })
-                        .collect(),
-                    detection_confidence: Some(det.score),
-                    recognition_confidence: (best_conf[idx] >= 0.0).then_some(best_conf[idx]),
+                    confidence,
                 }
+            })
+            .collect())
+    }
+
+    fn recognize_chunk(
+        &self,
+        items: &[(&Detection, Arc<RgbImage>, OrientationKind)],
+    ) -> Result<Vec<Region>, OcrError> {
+        let crop_items: Vec<(Arc<RgbImage>, OrientationKind)> = items
+            .iter()
+            .map(|(_, crop, kind)| (crop.clone(), *kind))
+            .collect();
+        let outputs = self.recognize_crops(&crop_items)?;
+        Ok(items
+            .iter()
+            .zip(outputs)
+            .map(|((det, _, _), rec)| Region {
+                text: rec.text,
+                polygon: det
+                    .bbox
+                    .points
+                    .iter()
+                    .map(|p| Point { x: p.x, y: p.y })
+                    .collect(),
+                detection_confidence: Some(det.score),
+                recognition_confidence: rec.confidence,
             })
             .collect())
     }
@@ -993,6 +1016,24 @@ impl OarEngine {
 impl OcrEngine for OarEngine {
     fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
         self.recognize_streaming(image, &mut |_| {})
+    }
+
+    fn recognize_crop(&self, crop: &RgbImage) -> Result<Option<(String, f32)>, OcrError> {
+        let (w, h) = crop.dimensions();
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
+        let padded = Arc::new(pad_border(crop, CROP_BORDER_PX));
+        // For tall or square manual crops, test all 4 rotations so vertical CAD text is read cleanly.
+        let kind = if (h as f32) >= 0.75 * (w as f32) {
+            OrientationKind::Square
+        } else {
+            OrientationKind::Wide
+        };
+        let mut results = self.recognize_crops(&[(padded, kind)])?;
+        Ok(results
+            .pop()
+            .and_then(|rec| rec.text.map(|t| (t, rec.confidence.unwrap_or(0.0)))))
     }
 
     fn recognize_streaming(

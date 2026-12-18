@@ -934,3 +934,104 @@ fn multi_selection_toggle_marquee_set_and_delete_items() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn add_manual_item_from_bbox_handles_manual_ocr_override_and_id_allocation() {
+    struct SingleCropMock {
+        text: &'static str,
+        conf: f32,
+    }
+
+    impl OcrEngine for SingleCropMock {
+        fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+            Ok(vec![Region {
+                text: Some(self.text.to_owned()),
+                polygon: box_poly(0.0, 0.0, 40.0, 20.0),
+                detection_confidence: Some(1.0),
+                recognition_confidence: Some(self.conf),
+            }])
+        }
+    }
+
+    let dir = fresh_temp_dir("manual-add");
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let tiff_path = dir.join("manual.tif");
+    write_two_page_tiff(&tiff_path);
+
+    let mut session =
+        ReviewSession::open_unmarked_with_password(&tiff_path, rules_path, &rules, None).unwrap();
+    assert!(!session.is_marked);
+    assert!(!session.dirty);
+
+    // 1. Degenerate / out-of-bounds boxes return None without mutating session.
+    assert!(
+        session
+            .add_manual_item_from_bbox(0, (10.0, 10.0, 12.0, 12.0), Some(&rules), None, None)
+            .is_none()
+    );
+    assert!(
+        session
+            .add_manual_item_from_bbox(0, (900.0, 10.0, 980.0, 40.0), Some(&rules), None, None)
+            .is_none()
+    );
+    assert!(!session.is_marked);
+
+    // 2. Manual bbox without OCR engine -> unassigned NeedsReview with manual_override=true, selected.
+    let manual = session
+        .add_manual_item_from_bbox(0, (20.0, 30.0, 120.0, 70.0), Some(&rules), None, None)
+        .unwrap();
+    assert_eq!(manual.item_id, 1);
+    assert_eq!(manual.recognized_text, None);
+    assert_eq!(manual.assigned_gauge, None);
+    assert!(session.is_marked);
+    assert!(session.dirty);
+    assert_eq!(session.selected_item_id, Some(1));
+    assert!(session.selected_item().unwrap().manual_override);
+    assert_eq!(
+        session.selected_item().unwrap().status,
+        InspectionStatus::NeedsReview
+    );
+
+    // 3. With OCR engine returning "Ø12.5 ±0.02" -> Auto M.M.
+    let mic_mock = SingleCropMock {
+        text: "Ø12.5 ±0.02",
+        conf: 0.97,
+    };
+    let auto_item = session
+        .add_manual_item_from_bbox(
+            0,
+            (150.0, 80.0, 260.0, 120.0),
+            Some(&rules),
+            Some(&mic_mock),
+            None,
+        )
+        .unwrap();
+    assert_eq!(auto_item.item_id, 2);
+    assert_eq!(auto_item.recognized_text.as_deref(), Some("Ø12.5 ±0.02"));
+    assert_eq!(auto_item.assigned_gauge.as_deref(), Some("M.M"));
+    assert_eq!(
+        session.selected_item().unwrap().status,
+        InspectionStatus::Auto
+    );
+
+    // 4. Plain dimension "50" respects general_tolerance_override (±1.0 -> 줄자), and after deleting #1 ID allocates max+1 = 3.
+    assert_eq!(session.delete_items(0, &[1]), 1);
+    let tol_mock = SingleCropMock {
+        text: "50",
+        conf: 0.95,
+    };
+    let tape_item = session
+        .add_manual_item_from_bbox(
+            0,
+            (300.0, 100.0, 360.0, 130.0),
+            Some(&rules),
+            Some(&tol_mock),
+            Some(1.0),
+        )
+        .unwrap();
+    assert_eq!(tape_item.item_id, 3);
+    assert_eq!(tape_item.assigned_gauge.as_deref(), Some("줄자"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

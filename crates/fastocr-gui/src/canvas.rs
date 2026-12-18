@@ -1106,6 +1106,69 @@ pub fn paint_marquee_box(painter: &egui::Painter, marquee: Rect, hit_count: usiz
     painter.galley(pill.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
 }
 
+/// Map a screen-space drag rectangle into clamped image-space `(x0, y0, x1, y1)` pixels.
+/// Returns `None` if the drag is too tiny (< 6px on screen and < 4px in image) or outside the image.
+pub fn screen_rect_to_image_bbox(
+    screen_rect: Rect,
+    img_rect: Rect,
+    zoom: f32,
+    img_w: u32,
+    img_h: u32,
+) -> Option<(f32, f32, f32, f32)> {
+    if !zoom.is_finite() || zoom <= 0.0 || img_w < 4 || img_h < 4 {
+        return None;
+    }
+    if screen_rect.width() < 6.0 && screen_rect.height() < 6.0 {
+        return None;
+    }
+    let max_x = img_w as f32;
+    let max_y = img_h as f32;
+    let x0 = ((screen_rect.min.x - img_rect.min.x) / zoom).clamp(0.0, max_x);
+    let y0 = ((screen_rect.min.y - img_rect.min.y) / zoom).clamp(0.0, max_y);
+    let x1 = ((screen_rect.max.x - img_rect.min.x) / zoom).clamp(0.0, max_x);
+    let y1 = ((screen_rect.max.y - img_rect.min.y) / zoom).clamp(0.0, max_y);
+    if (x1 - x0) < 4.0 || (y1 - y0) < 4.0 {
+        return None;
+    }
+    Some((x0, y0, x1, y1))
+}
+
+/// Paint an emerald preview box while `Alt + Drag`ging to add a new marking on the canvas.
+pub fn paint_add_marking_box(
+    painter: &egui::Painter,
+    rect: Rect,
+    img_box: Option<(f32, f32, f32, f32)>,
+    pal: Palette,
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let color = if img_box.is_some() {
+        pal.confirmed
+    } else {
+        pal.muted
+    };
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 42);
+    painter.rect_filled(rect, CornerRadius::same(2), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(2.0, color),
+        StrokeKind::Outside,
+    );
+    paint_corner_brackets(painter, rect.expand(3.0), Stroke::new(2.2, color));
+
+    let label = match img_box {
+        Some((x0, y0, x1, y1)) => format!("+ 마킹 추가 ({:.0}×{:.0} px)", x1 - x0, y1 - y0),
+        None => "도면 안으로 드래그".to_owned(),
+    };
+    let galley = painter.layout_no_wrap(label, FontId::proportional(11.5), Color32::WHITE);
+    let size = galley.size() + Vec2::new(10.0, 4.0);
+    let pill = Rect::from_min_size(Pos2::new(rect.max.x + 4.0, rect.max.y + 4.0), size);
+    painter.rect_filled(pill, CornerRadius::same(4), color);
+    painter.galley(pill.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+}
+
 /// Anchor a badge's dropdown menu directly below `badge_rect`, flipping above near the bottom edge.
 pub fn compute_badge_dropdown_pos(badge_rect: Rect, menu_size: Vec2, avail_rect: Rect) -> Pos2 {
     let min_x = avail_rect.min.x + 6.0;
@@ -1346,5 +1409,39 @@ mod tests {
         let pos_low = compute_badge_dropdown_pos(low, menu, avail);
         assert_eq!(pos_low.x, 1034.0);
         assert_eq!(pos_low.y, 416.0);
+    }
+
+    #[test]
+    fn screen_rect_to_image_bbox_maps_clamps_and_rejects_degenerate() {
+        let img_rect = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(400.0, 300.0));
+        let zoom = 2.0; // underlying image 200x150
+
+        // Normal interior drag
+        let s1 = Rect::from_min_max(Pos2::new(120.0, 70.0), Pos2::new(200.0, 110.0));
+        assert_eq!(
+            screen_rect_to_image_bbox(s1, img_rect, zoom, 200, 150),
+            Some((10.0, 10.0, 50.0, 30.0))
+        );
+
+        // Edge clamping
+        let s2 = Rect::from_min_max(Pos2::new(60.0, 40.0), Pos2::new(550.0, 400.0));
+        assert_eq!(
+            screen_rect_to_image_bbox(s2, img_rect, zoom, 200, 150),
+            Some((0.0, 0.0, 200.0, 150.0))
+        );
+
+        // Too small on screen
+        let tiny = Rect::from_min_max(Pos2::new(120.0, 70.0), Pos2::new(123.0, 73.0));
+        assert_eq!(
+            screen_rect_to_image_bbox(tiny, img_rect, zoom, 200, 150),
+            None
+        );
+
+        // Completely outside image
+        let outside = Rect::from_min_max(Pos2::new(520.0, 70.0), Pos2::new(600.0, 130.0));
+        assert_eq!(
+            screen_rect_to_image_bbox(outside, img_rect, zoom, 200, 150),
+            None
+        );
     }
 }

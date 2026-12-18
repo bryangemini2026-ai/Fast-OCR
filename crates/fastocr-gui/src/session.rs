@@ -17,8 +17,8 @@ use fastocr_render::{
     AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus, PageAnnotation, Point,
     RenderOptions, render_page_overlay, write_csv_file,
 };
-use fastocr_rules::{DecisionReason, RuleContext, RuleEngine};
-use image::{ImageFormat, RgbImage};
+use fastocr_rules::{DecisionReason, MatchedBy, RuleContext, RuleEngine};
+use image::{ImageFormat, RgbImage, imageops};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusFilter {
@@ -69,6 +69,14 @@ pub struct ExportSummary {
     pub pages: usize,
     pub total_items: usize,
     pub confirmed_items: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualAddOutcome {
+    pub item_id: usize,
+    pub recognized_text: Option<String>,
+    pub assigned_gauge: Option<String>,
+    pub ocr_error: Option<String>,
 }
 
 pub struct ReviewSession {
@@ -751,6 +759,153 @@ impl ReviewSession {
             }
         }
         removed
+    }
+
+    /// Manually add an annotation item from an image-space bounding box `(x0, y0, x1, y1)`.
+    /// When `engine` and `rules` are supplied, runs single-crop OCR on the region and applies
+    /// YAML gauge rules (respecting `general_tolerance_override`); otherwise creates an editable
+    /// manual item in `NeedsReview`.
+    pub fn add_manual_item_from_bbox(
+        &mut self,
+        page_idx: usize,
+        bbox: (f32, f32, f32, f32),
+        rules: Option<&RuleEngine>,
+        engine: Option<&dyn OcrEngine>,
+        general_tolerance_override: Option<f64>,
+    ) -> Option<ManualAddOutcome> {
+        if !bbox.0.is_finite() || !bbox.1.is_finite() || !bbox.2.is_finite() || !bbox.3.is_finite()
+        {
+            return None;
+        }
+        let page_num = self.document.pages.get(page_idx)?.page;
+        let raw_img = Arc::clone(&self.raw_pages.get(page_idx)?.raw_image);
+        let (raw_w, raw_h) = raw_img.dimensions();
+        if raw_w < 4 || raw_h < 4 {
+            return None;
+        }
+
+        let x0 = bbox.0.min(bbox.2).clamp(0.0, raw_w as f32);
+        let x1 = bbox.0.max(bbox.2).clamp(0.0, raw_w as f32);
+        let y0 = bbox.1.min(bbox.3).clamp(0.0, raw_h as f32);
+        let y1 = bbox.1.max(bbox.3).clamp(0.0, raw_h as f32);
+        if (x1 - x0) < 4.0 || (y1 - y0) < 4.0 {
+            return None;
+        }
+
+        let polygon = vec![
+            Point { x: x0, y: y0 },
+            Point { x: x1, y: y0 },
+            Point { x: x1, y: y1 },
+            Point { x: x0, y: y1 },
+        ];
+        let next_id = self.document.pages[page_idx]
+            .items
+            .iter()
+            .map(|it| it.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+
+        let mut ocr_result: Option<(String, f32)> = None;
+        let mut ocr_error: Option<String> = None;
+        if let Some(ocr) = engine {
+            let cx0 = (x0.floor() as i64 - 2).clamp(0, i64::from(raw_w.saturating_sub(1))) as u32;
+            let cy0 = (y0.floor() as i64 - 2).clamp(0, i64::from(raw_h.saturating_sub(1))) as u32;
+            let cx1 = (x1.ceil() as i64 + 2).clamp(i64::from(cx0 + 1), i64::from(raw_w)) as u32;
+            let cy1 = (y1.ceil() as i64 + 2).clamp(i64::from(cy0 + 1), i64::from(raw_h)) as u32;
+            let cw = cx1.saturating_sub(cx0);
+            let ch = cy1.saturating_sub(cy0);
+            if cw > 0 && ch > 0 {
+                let crop = imageops::crop_imm(raw_img.as_ref(), cx0, cy0, cw, ch).to_image();
+                match ocr.recognize_crop(&crop) {
+                    Ok(res) => ocr_result = res,
+                    Err(err) => ocr_error = Some(err.to_string()),
+                }
+            }
+        }
+
+        let item = if let (Some((text, conf)), Some(rule_engine)) = (ocr_result.as_ref(), rules) {
+            let parsed = parse_dimension(Some(text.as_str()), Some(1.0), Some(*conf));
+            let ctx = match general_tolerance_override.filter(|v| v.is_finite() && *v > 0.0) {
+                Some(hw) => RuleContext {
+                    general_tolerance: Some(Tolerance {
+                        lower: -hw,
+                        upper: hw,
+                    }),
+                    conflicting_general_tolerance: false,
+                },
+                None => {
+                    let mut ctx = RuleContext::default();
+                    for existing in &self.document.pages[page_idx].items {
+                        if existing.kind == Kind::GeneralTolerance
+                            && let Some(tol) = existing.tolerance
+                        {
+                            if let Some(first) = ctx.general_tolerance {
+                                if (tol.lower - first.lower).abs() > 1e-9
+                                    || (tol.upper - first.upper).abs() > 1e-9
+                                {
+                                    ctx.general_tolerance = None;
+                                    ctx.conflicting_general_tolerance = true;
+                                    break;
+                                }
+                            } else {
+                                ctx.general_tolerance = Some(tol);
+                            }
+                        }
+                    }
+                    ctx
+                }
+            };
+            let decision = rule_engine.evaluate(&parsed, &ctx);
+            AnnotationItem::from_evaluated(
+                next_id,
+                page_num,
+                polygon,
+                Some(text.clone()),
+                Some(1.0),
+                Some(*conf),
+                &parsed,
+                &decision,
+            )
+        } else {
+            AnnotationItem {
+                id: next_id,
+                page: page_num,
+                polygon,
+                raw_text: ocr_result.as_ref().map(|(t, _)| t.clone()),
+                kind: Kind::Unknown,
+                nominal: None,
+                tolerance: None,
+                thread_pitch: None,
+                chamfer_angle_deg: None,
+                detection_confidence: None,
+                recognition_confidence: ocr_result.as_ref().map(|(_, c)| *c),
+                auto_gauge: None,
+                gauge: None,
+                matched_by: MatchedBy::Unmatched,
+                applied_tolerance_plus_minus: None,
+                status: InspectionStatus::NeedsReview,
+                review_reasons: vec![DecisionReason::UnmatchedDimension],
+                manual_override: true,
+                inspector_note: None,
+            }
+        };
+
+        let recognized_text = item.raw_text.clone();
+        let assigned_gauge = item.gauge.clone();
+        self.document.pages[page_idx].items.push(item);
+        self.is_marked = true;
+        self.dirty = true;
+        if page_idx == self.current_page_idx {
+            self.select_single_item(Some(next_id));
+        }
+
+        Some(ManualAddOutcome {
+            item_id: next_id,
+            recognized_text,
+            assigned_gauge,
+            ocr_error,
+        })
     }
 
     pub fn selected_item(&self) -> Option<&AnnotationItem> {

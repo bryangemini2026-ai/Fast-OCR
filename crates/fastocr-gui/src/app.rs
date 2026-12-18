@@ -16,13 +16,13 @@ use std::{
 use eframe::{
     CreationContext,
     egui::{
-        self, Align, Align2, Area, Button, Color32, ComboBox, CornerRadius, FontData,
+        self, Align, Align2, Area, Button, Color32, ComboBox, CornerRadius, DragValue, FontData,
         FontDefinitions, FontFamily, FontId, Frame, Grid, Id, Key, Layout, Margin, Modifiers,
-        Order, Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
-        TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
+        Order, Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense, Slider, Stroke, StrokeKind,
+        TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
     },
 };
-use fastocr_ocr::{OarEngine, REQUIRED_ASSET_FILES};
+use fastocr_ocr::{OarEngine, OcrEngine, REQUIRED_ASSET_FILES};
 use fastocr_parse::{Kind, Tolerance};
 use fastocr_render::{
     ADVISORY_NOTICE, AnnotationItem, FontFace, InspectionStatus, PageAnnotation,
@@ -37,8 +37,8 @@ use crate::{
         LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PlacedBadge, ScanHudState, build_loupe_crop,
         compute_badge_dropdown_pos, compute_badge_layout, format_overlay_label,
         hit_test_screen_markings, make_display_texture_image, make_thumbnail, markings_in_marquee,
-        paint_cyber_scan_overlay, paint_item_badge, paint_item_leader, paint_item_polygon,
-        paint_marquee_box, paint_spotlight_dim,
+        paint_add_marking_box, paint_cyber_scan_overlay, paint_item_badge, paint_item_leader,
+        paint_item_polygon, paint_marquee_box, paint_spotlight_dim, screen_rect_to_image_bbox,
     },
     logger,
     session::{PageStreamUpdate, ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
@@ -46,6 +46,8 @@ use crate::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_WHEEL_ZOOM_STEP_PCT: f32 = 1.0;
+const WHEEL_ZOOM_PRESETS: [f32; 5] = [1.0, 2.0, 5.0, 10.0, 20.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
@@ -173,7 +175,9 @@ pub struct FastOcrApp {
     general_tolerance_override: Option<f64>,
     default_general_tol: f64,
     wheel_point_accum_y: f32,
+    wheel_zoom_step_pct: f32,
     marquee_drag: Option<(Pos2, Pos2, bool)>,
+    add_marking_drag: Option<(Pos2, Pos2)>,
     confirm_delete_modal: Option<DeleteConfirmPrompt>,
     gauge_shortcuts: BTreeMap<String, char>,
     recording_shortcut_gauge: Option<String>,
@@ -265,7 +269,9 @@ impl FastOcrApp {
             general_tolerance_override: None,
             default_general_tol: 0.5,
             wheel_point_accum_y: 0.0,
+            wheel_zoom_step_pct: DEFAULT_WHEEL_ZOOM_STEP_PCT,
             marquee_drag: None,
+            add_marking_drag: None,
             confirm_delete_modal: None,
             gauge_shortcuts: initial_shortcuts,
             recording_shortcut_gauge: None,
@@ -546,6 +552,7 @@ impl FastOcrApp {
         self.scan_hud = Some((0, ScanHudState::new(now)));
         self.item_arrivals.clear();
         self.marquee_drag = None;
+        self.add_marking_drag = None;
         self.confirm_delete_modal = None;
         self.canvas_badge_menu = None;
         self.show_overlay = true;
@@ -977,6 +984,7 @@ impl FastOcrApp {
         self.scan_hud = None;
         self.item_arrivals.clear();
         self.marquee_drag = None;
+        self.add_marking_drag = None;
         self.confirm_delete_modal = None;
         self.canvas_badge_menu = None;
         self.hovered_list_item_id = None;
@@ -1237,6 +1245,7 @@ impl FastOcrApp {
             self.scaled_texture_logged_page = None;
             self.loupe_cache = None;
             self.marquee_drag = None;
+            self.add_marking_drag = None;
             self.confirm_delete_modal = None;
             self.canvas_badge_menu = None;
             self.fit_next_frame = true;
@@ -1564,7 +1573,10 @@ impl FastOcrApp {
                 }
             } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.canvas_badge_menu = None;
-                if self.marquee_drag.is_some() {
+                if self.add_marking_drag.is_some() {
+                    self.add_marking_drag = None;
+                    self.status_message = "수동 마킹 추가를 취소했습니다.".to_owned();
+                } else if self.marquee_drag.is_some() {
                     self.marquee_drag = None;
                 } else if let Some(session) = self.session.as_mut()
                     && session.selected_count() > 0
@@ -2005,6 +2017,37 @@ impl FastOcrApp {
                     ui.checkbox(&mut self.spotlight_selected, "집중(H)");
                     ui.checkbox(&mut self.show_text_with_gauge, "원문(T)");
                     ui.checkbox(&mut self.enable_marking_animation, "애니메이션");
+                });
+
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("휠 감도:").size(11.5).color(pal.muted))
+                        .on_hover_text("마우스 휠 한 칸당 확대/축소 비율 (1~25%)");
+                    for preset in WHEEL_ZOOM_PRESETS {
+                        let active = (self.wheel_zoom_step_pct - preset).abs() < 0.05;
+                        let btn = Button::new(
+                            RichText::new(format!("{preset:.0}%"))
+                                .size(11.0)
+                                .color(if active { pal.accent_text } else { pal.text }),
+                        )
+                        .fill(if active {
+                            pal.accent
+                        } else {
+                            pal.surface_subtle
+                        })
+                        .min_size(Vec2::new(28.0, 19.0));
+                        if ui.add(btn).clicked() {
+                            self.wheel_zoom_step_pct = preset;
+                        }
+                    }
+                    ui.add(
+                        DragValue::new(&mut self.wheel_zoom_step_pct)
+                            .range(1.0..=25.0)
+                            .speed(0.5)
+                            .fixed_decimals(0)
+                            .suffix("%"),
+                    );
+                    self.wheel_zoom_step_pct = self.wheel_zoom_step_pct.clamp(1.0, 25.0);
                 });
 
                 if !has_clean {
@@ -3411,6 +3454,36 @@ impl FastOcrApp {
                             &mut self.allow_overwrite,
                             "내보내기 시 기존 파일 덮어쓰기 허용",
                         );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("마우스 휠 줌 감도 (1~25% / 칸)")
+                                .size(12.0)
+                                .color(pal.muted),
+                        );
+                        ui.add(
+                            Slider::new(&mut self.wheel_zoom_step_pct, 1.0..=25.0)
+                                .step_by(1.0)
+                                .suffix("%"),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for preset in WHEEL_ZOOM_PRESETS {
+                                let active = (self.wheel_zoom_step_pct - preset).abs() < 0.05;
+                                let btn = Button::new(
+                                    RichText::new(format!("{preset:.0}%"))
+                                        .size(11.5)
+                                        .color(if active { pal.accent_text } else { pal.text }),
+                                )
+                                .fill(if active {
+                                    pal.accent
+                                } else {
+                                    pal.surface_subtle
+                                });
+                                if ui.add(btn).clicked() {
+                                    self.wheel_zoom_step_pct = preset;
+                                }
+                            }
+                        });
+                        self.wheel_zoom_step_pct = self.wheel_zoom_step_pct.clamp(1.0, 25.0);
                     });
 
                 ui.add_space(8.0);
@@ -3661,15 +3734,24 @@ impl FastOcrApp {
 
                 let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
                 let shift_down = ui.input(|i| i.modifiers.shift);
+                let alt_down = ui.input(|i| i.modifiers.alt);
                 let marquee_starting = ctrl_down
+                    && !alt_down
                     && !self.is_busy()
                     && response.drag_started_by(egui::PointerButton::Primary);
+                let add_marking_starting = alt_down
+                    && !ctrl_down
+                    && !self.is_busy()
+                    && self.session.is_some()
+                    && response.drag_started_by(egui::PointerButton::Primary);
 
-                if response.double_clicked() && !ctrl_down {
+                if response.double_clicked() && !ctrl_down && !alt_down {
                     self.fit_next_frame = true;
                     self.canvas_badge_menu = None;
                 } else if !marquee_starting
+                    && !add_marking_starting
                     && self.marquee_drag.is_none()
+                    && self.add_marking_drag.is_none()
                     && response.dragged()
                 {
                     self.pan += response.drag_delta();
@@ -3688,7 +3770,11 @@ impl FastOcrApp {
                 if wheel_steps != 0 {
                     self.canvas_badge_menu = None;
                     let old_zoom = self.zoom;
-                    self.zoom = step_zoom_pct(self.zoom, wheel_steps, 1.0);
+                    self.zoom = step_zoom_pct(
+                        self.zoom,
+                        wheel_steps,
+                        f64::from(self.wheel_zoom_step_pct.clamp(1.0, 25.0)),
+                    );
                     if let Some(pointer) = response.hover_pos() {
                         let center = avail_rect.center() + self.pan;
                         let rel = (pointer - center) / old_zoom;
@@ -3863,9 +3949,23 @@ impl FastOcrApp {
                     }
                 }
 
-                // Handle Ctrl+Drag marquee start / update / commit and click / right-click badge dropdown.
-                if marquee_starting {
+                // Handle Alt+Drag manual marking, Ctrl+Drag marquee, and click / right-click badge dropdown.
+                if add_marking_starting {
                     self.canvas_badge_menu = None;
+                    self.marquee_drag = None;
+                    let origin = ui
+                        .input(|i| i.pointer.press_origin())
+                        .or_else(|| response.interact_pointer_pos())
+                        .or_else(|| response.hover_pos())
+                        .unwrap_or(avail_rect.center());
+                    let cur = response
+                        .interact_pointer_pos()
+                        .or_else(|| response.hover_pos())
+                        .unwrap_or(origin);
+                    self.add_marking_drag = Some((origin, cur));
+                } else if marquee_starting {
+                    self.canvas_badge_menu = None;
+                    self.add_marking_drag = None;
                     let origin = ui
                         .input(|i| i.pointer.press_origin())
                         .or_else(|| response.interact_pointer_pos())
@@ -3878,7 +3978,98 @@ impl FastOcrApp {
                     self.marquee_drag = Some((origin, cur, shift_down));
                 }
 
-                if let Some((start, prev_cur, additive)) = self.marquee_drag {
+                let mut just_added_item_id: Option<usize> = None;
+                if let Some((start, prev_cur)) = self.add_marking_drag {
+                    let cur = response
+                        .interact_pointer_pos()
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(prev_cur);
+                    if ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.add_marking_drag = None;
+                        self.status_message = "수동 마킹 추가를 취소했습니다.".to_owned();
+                    } else if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                        self.add_marking_drag = None;
+                        let srect = Rect::from_two_pos(start, cur);
+                        let raw_w = img_dims.0.round().max(0.0) as u32;
+                        let raw_h = img_dims.1.round().max(0.0) as u32;
+                        if let Some(img_bbox) =
+                            screen_rect_to_image_bbox(srect, img_rect, self.zoom, raw_w, raw_h)
+                        {
+                            let rules = RuleEngine::from_yaml_file(&self.rules_path).ok();
+                            let engine_ref: Option<&dyn OcrEngine> = self
+                                .cached_engine
+                                .as_ref()
+                                .filter(|(dir, _)| dir == &self.assets_dir)
+                                .map(|(_, engine)| engine.as_ref() as &dyn OcrEngine);
+                            let gen_override = self.general_tolerance_override;
+                            if let Some(session) = self.session.as_mut()
+                                && let Some(outcome) = session.add_manual_item_from_bbox(
+                                    page_idx,
+                                    img_bbox,
+                                    rules.as_ref(),
+                                    engine_ref,
+                                    gen_override,
+                                )
+                            {
+                                self.show_overlay = true;
+                                if self.pending_marking.is_none() {
+                                    self.scan_hud = None;
+                                }
+                                self.draft_key = None;
+                                self.loupe_cache = None;
+                                self.scroll_list_to_selected = true;
+                                self.sidebar_tab = SidebarTab::Review;
+                                self.canvas_badge_menu = Some((page_idx, outcome.item_id));
+                                just_added_item_id = Some(outcome.item_id);
+                                ui.ctx().request_repaint();
+                                if let Some(err) = &outcome.ocr_error {
+                                    logger::log_warn(&format!(
+                                        "수동 마킹 단건 OCR 경고: page={} id={} | {err}",
+                                        page_idx + 1,
+                                        outcome.item_id
+                                    ));
+                                }
+                                logger::log_info(&format!(
+                                    "Alt+드래그 수동 마킹 추가: page={} id={} bbox=({:.0},{:.0},{:.0},{:.0}) text={:?} gauge={:?}",
+                                    page_idx + 1,
+                                    outcome.item_id,
+                                    img_bbox.0,
+                                    img_bbox.1,
+                                    img_bbox.2,
+                                    img_bbox.3,
+                                    outcome.recognized_text,
+                                    outcome.assigned_gauge
+                                ));
+                                self.status_message = match (
+                                    outcome.recognized_text.as_deref(),
+                                    outcome.assigned_gauge.as_deref(),
+                                ) {
+                                    (Some(text), Some(gauge)) => format!(
+                                        "Alt+드래그 마킹 #{} 추가: '{text}' → {gauge} (자동 판독)",
+                                        outcome.item_id
+                                    ),
+                                    (Some(text), None) => format!(
+                                        "Alt+드래그 마킹 #{} 추가: '{text}' → 미할당 (계측기를 선택하세요)",
+                                        outcome.item_id
+                                    ),
+                                    (None, _) if engine_ref.is_some() => format!(
+                                        "Alt+드래그 마킹 #{} 추가 (텍스트 미인식 · 계측기를 선택하세요)",
+                                        outcome.item_id
+                                    ),
+                                    (None, _) => format!(
+                                        "Alt+드래그 마킹 #{} 추가 (계측기를 선택하거나 단축키를 누르세요)",
+                                        outcome.item_id
+                                    ),
+                                };
+                            }
+                        } else {
+                            self.status_message =
+                                "도면 영역 안에서 충분히 드래그해 마킹을 추가하세요.".to_owned();
+                        }
+                    } else {
+                        self.add_marking_drag = Some((start, cur));
+                    }
+                } else if let Some((start, prev_cur, additive)) = self.marquee_drag {
                     let cur = response
                         .interact_pointer_pos()
                         .or_else(|| ui.input(|i| i.pointer.latest_pos()))
@@ -3982,9 +4173,10 @@ impl FastOcrApp {
                     }
                 }
 
-                let hovered_canvas_item_id = if self.marquee_drag.is_some() {
-                    None
-                } else {
+                let hovered_canvas_item_id =
+                    if self.marquee_drag.is_some() || self.add_marking_drag.is_some() {
+                        None
+                    } else {
                     response.hover_pos().and_then(|pos| {
                         hit_test_screen_markings(pos, &hit_entries).or_else(|| {
                             let ix = (pos.x - img_rect.min.x) / self.zoom;
@@ -4022,6 +4214,7 @@ impl FastOcrApp {
                     if self.spotlight_selected
                         && self.show_overlay
                         && self.marquee_drag.is_none()
+                        && self.add_marking_drag.is_none()
                         && selected_ids_now.len() == 1
                         && let Some(sel_item) = session.selected_item()
                         && live_reveal_progress(&self.item_arrivals, page_idx, sel_item.id, now)
@@ -4154,6 +4347,17 @@ impl FastOcrApp {
                     if let Some(mrect) = marquee_preview_rect {
                         paint_marquee_box(&painter, mrect, marquee_preview_hits.len(), pal);
                     }
+                    if let Some((start, cur)) = self.add_marking_drag {
+                        let srect = Rect::from_two_pos(start, cur);
+                        let img_box = screen_rect_to_image_bbox(
+                            srect,
+                            img_rect,
+                            self.zoom,
+                            img_dims.0.round().max(0.0) as u32,
+                            img_dims.1.round().max(0.0) as u32,
+                        );
+                        paint_add_marking_box(&painter, srect, img_box, pal);
+                    }
                 }
 
                 let cyber_hud_active = if self.enable_marking_animation
@@ -4272,7 +4476,7 @@ impl FastOcrApp {
                         || self.is_busy()
                         || self.scan_hud.is_some()
                         || selected_count == 0
-                        || anchor_badge.is_none()
+                        || (anchor_badge.is_none() && just_added_item_id != Some(anchor_id))
                     {
                         self.canvas_badge_menu = None;
                     } else if let Some(badge_rect) = anchor_badge {
@@ -4511,12 +4715,16 @@ impl FastOcrApp {
                                 ("클릭 / Ctrl+클릭", "우측 도면 마킹 선택 / 다중 토글"),
                                 ("Ctrl + 드래그", "우측 도면 영역 다중 선택 (+Shift 추가)"),
                                 (
+                                    "Alt + 드래그",
+                                    "우측 도면 영역 지정해 수동 마킹 추가 (단건 OCR)",
+                                ),
+                                (
                                     "Delete / Backspace",
                                     "선택된 마킹 삭제 (확인 팝업 · Enter 삭제)",
                                 ),
                                 (
                                     "마우스 휠 / 드래그 / 더블클릭",
-                                    "줌(1%) / 팬 / 화면 맞춤(0)",
+                                    "줌(휠 감도 1~25% 조절) / 팬 / 화면 맞춤(0)",
                                 ),
                             ] {
                                 ui.label(RichText::new(key).strong().monospace().color(pal.accent));
@@ -4977,6 +5185,11 @@ fn step_zoom_10pct(zoom: f32, steps: i32) -> f32 {
 
 /// Move zoom by whole `grid`-percent steps (10%..800%); off-grid zooms snap to the next grid line.
 fn step_zoom_pct(zoom: f32, steps: i32, grid: f64) -> f32 {
+    let grid = if grid.is_finite() && grid > 0.0 {
+        grid.clamp(0.5, 50.0)
+    } else {
+        1.0
+    };
     let mut pct = f64::from(zoom) * 100.0;
     for _ in 0..steps.unsigned_abs() {
         pct = if steps > 0 {
@@ -5347,9 +5560,15 @@ mod tests {
     }
 
     #[test]
-    fn wheel_zoom_grid_is_one_percent() {
+    fn wheel_zoom_grid_supports_configurable_steps_and_invalid_fallback() {
         assert_eq!(step_zoom_pct(1.0, 1, 1.0), 1.01);
         assert_eq!(step_zoom_pct(1.0, -2, 1.0), 0.98);
+        assert_eq!(step_zoom_pct(1.0, 1, 2.0), 1.02);
+        assert_eq!(step_zoom_pct(1.0, 1, 5.0), 1.05);
+        assert_eq!(step_zoom_pct(1.0, 1, 10.0), 1.1);
+        assert_eq!(step_zoom_pct(1.0, 1, 20.0), 1.2);
+        assert_eq!(step_zoom_pct(1.0, 1, 0.0), 1.01);
+        assert_eq!(step_zoom_pct(1.0, 1, f64::NAN), 1.01);
     }
 
     #[test]

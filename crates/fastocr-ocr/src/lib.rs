@@ -94,6 +94,25 @@ pub trait OcrEngine {
         }
         Ok(regions)
     }
+
+    /// Recognize a single pre-cropped text region directly, bypassing full-page detection
+    /// when supported by the engine.
+    fn recognize_crop(&self, crop: &RgbImage) -> Result<Option<(String, f32)>, OcrError> {
+        let regions = self.recognize(crop)?;
+        let best = regions
+            .into_iter()
+            .filter_map(|r| {
+                let text = r.text?;
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let score = r.recognition_confidence.unwrap_or(0.0);
+                Some((trimmed.to_owned(), score))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        Ok(best)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -132,4 +151,54 @@ pub fn recognize_tiff(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockCropEngine(Vec<Region>);
+
+    impl OcrEngine for MockCropEngine {
+        fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn default_recognize_crop_trims_ignores_empty_and_picks_highest_confidence() {
+        let img = RgbImage::new(32, 16);
+        let engine = MockCropEngine(vec![
+            Region {
+                text: Some("   ".to_owned()),
+                polygon: Vec::new(),
+                detection_confidence: Some(0.99),
+                recognition_confidence: Some(0.99),
+            },
+            Region {
+                text: Some(" 25.0 ".to_owned()),
+                polygon: Vec::new(),
+                detection_confidence: Some(0.9),
+                recognition_confidence: Some(0.82),
+            },
+            Region {
+                text: Some(" Ø25.0 ".to_owned()),
+                polygon: Vec::new(),
+                detection_confidence: Some(0.9),
+                recognition_confidence: Some(0.96),
+            },
+        ]);
+        assert_eq!(
+            engine.recognize_crop(&img).unwrap(),
+            Some(("Ø25.0".to_owned(), 0.96))
+        );
+
+        let empty_engine = MockCropEngine(vec![Region {
+            text: Some("  ".to_owned()),
+            polygon: Vec::new(),
+            detection_confidence: None,
+            recognition_confidence: None,
+        }]);
+        assert_eq!(empty_engine.recognize_crop(&img).unwrap(), None);
+    }
 }
