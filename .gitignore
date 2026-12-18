@@ -1,0 +1,14 @@
+/target/
+/local-samples/
+/local-assets/
+/local-results/
+*.onnx
+*.onnx.data
+*.tif
+*.tiff
+*.ttf
+*.dll
+.env
+.env.*
+*.pem
+*.key

@@ -1,1 +1,60 @@
 # Fast-OCR
+
+## M1 · 멀티페이지 TIFF 전처리
+
+루트의 `m0-spike`와 [fastocr-preprocess](crates/fastocr-preprocess)를 하나의 Cargo workspace에서 검사한다.
+전처리는 단독으로 사용할 수 있으며 모델과 ONNX Runtime이 필요 없다.
+[M1 작업 기록과 재현 절차](docs/m1-report.md) · [Windows CI](.github/workflows/ci.yml) · [진행 상황](PLANS.md)
+
+## M0 · 단일 도면 OCR 실험
+
+Windows x64에서 Rust와 oar-ocr로 단일 이미지의 글자 영역을 검출하고 인식한다.
+[실측 결과와 라이선스, ONNX Runtime 의존 방식](docs/m0-report.md)을 참고한다.
+
+### 실행 전 확인
+
+- Rust stable MSVC 1.95 이상, Visual Studio C++ 빌드 도구와 Windows SDK, PowerShell 7, 시스템 `malgun.ttf`가 필요하다. Clippy나 rustfmt가 없으면 stable에 해당 구성요소를 추가한다.
+- 이 PC에서 Cargo와 rustc는 프로젝트 및 기본 임시 경로 쓰기에 오류 5를 반환했다. 아래처럼 빌드와 임시 파일만 쓰기 가능한 Cargo 홈에 둔다. 저장소의 `Cargo.lock`을 그대로 사용한다.
+- 최초 의존성 준비 중 네트워크나 해시 검증이 실패하면 중단한다. 폐쇄망에서는 동일 대상의 Cargo 캐시와 검증한 자산을 미리 반입한다. DLL 누락 또는 버전 불일치 시 Windows x64용 1.31.0 배포본과 아래 경로를 확인한다.
+- `ORT_DISABLE_TELEMETRY=1`이 없으면 DLL 로딩 전에 종료한다. 샘플 생성은 기존 TIFF·정답을 덮어쓰지 않는다. 아래 실행은 성공 시에만 `local-results/plate.json`을 갱신한다.
+
+### 최초 준비
+
+저장소 루트에서 실행한다. 앞의 두 명령은 외부 접속이 허용된 개발 PC에서만 실행한다. 세 번째 명령은 새 합성 샘플이 필요할 때만 실행한다.
+
+```powershell
+cargo fetch --locked --target x86_64-pc-windows-msvc
+.\scripts\prepare-m0-assets.ps1
+.\scripts\new-m0-sample.ps1
+```
+
+### 같은 도면 재현
+
+PowerShell 7에서 다음을 실행한다. 이 세션의 빌드 경로만 변경한다.
+
+```powershell
+if (!$env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
+$stage=Join-Path $env:CARGO_HOME 'fastocr-m0'
+$env:CARGO_TARGET_DIR=Join-Path $stage 'target'
+$env:TEMP=$env:TMP=Join-Path $stage 'tmp'
+New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+$env:ORT_DISABLE_TELEMETRY='1'
+New-Item -ItemType Directory -Force -Path .\local-results | Out-Null
+$result = cargo run --frozen --quiet -- .\local-samples\plate.tiff
+if ($LASTEXITCODE -ne 0) { throw 'OCR failed' }
+$result | Set-Content -LiteralPath .\local-results\plate.json -Encoding utf8
+.\scripts\measure-m0.ps1
+```
+
+결과의 `regions[]`에는 `text`, 원본 픽셀 좌표 `polygon`, `detection_confidence`, `recognition_confidence`가 들어간다. JSON은 표준 출력으로만 내보낸다. 채점은 합성 도면 전용이며 정답 파일은 OCR 입력에 사용하지 않는다. 도면·모델·결과는 Git에서 제외한다.
+
+## 품질 검사
+
+위 빌드 경로를 설정한 세션에서 실행한다.
+
+```powershell
+$env:CARGO_NET_OFFLINE = 'true'
+cargo +stable fmt --all --check
+cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+cargo +stable test --locked --workspace
+```
