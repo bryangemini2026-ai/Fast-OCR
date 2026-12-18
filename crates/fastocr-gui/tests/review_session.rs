@@ -144,6 +144,8 @@ fn parses_gui_args_and_rejects_unknown_flags() {
         "assets",
         "--font",
         "malgun.ttf",
+        "--logs",
+        "custom-logs",
         "--help",
     ])
     .unwrap();
@@ -151,6 +153,7 @@ fn parses_gui_args_and_rejects_unknown_flags() {
     assert_eq!(custom.rules_path, PathBuf::from("my.yaml"));
     assert_eq!(custom.assets_dir, PathBuf::from("assets"));
     assert_eq!(custom.font_path, Some(PathBuf::from("malgun.ttf")));
+    assert_eq!(custom.log_dir, Some(PathBuf::from("custom-logs")));
     assert!(custom.show_help);
 
     assert!(parse_gui_args(["fastocr-gui", "--bogus"]).is_err());

@@ -15,6 +15,7 @@ pub struct GuiArgs {
     pub rules_path: PathBuf,
     pub assets_dir: PathBuf,
     pub font_path: Option<PathBuf>,
+    pub log_dir: Option<PathBuf>,
     pub show_help: bool,
 }
 
@@ -30,6 +31,7 @@ Fast-OCR GUI — 도면 치수 및 계측기 확인/수정 데스크톱 도구 (
   --rules <YAML>    계측기 규칙 YAML 경로 (기본값: 실행파일 옆 config/gauge_rules.yaml)
   --assets <DIR>    오프라인 OCR 모델/사전/DLL 디렉터리 (기본값: assets 또는 local-assets)
   --font <TTF>      한글 UI·오버레이용 TrueType 폰트 (기본값: 시스템 malgun.ttf)
+  --logs <DIR>      진단 로그 저장 폴더 (기본값: 실행파일 옆 logs)
   -h, --help        도움말 출력"
 }
 
@@ -79,6 +81,7 @@ where
     let mut rules_path: Option<PathBuf> = None;
     let mut assets_dir: Option<PathBuf> = None;
     let mut font_path: Option<PathBuf> = None;
+    let mut log_dir: Option<PathBuf> = None;
     let mut show_help = false;
 
     while let Some(arg) = iter.next() {
@@ -111,6 +114,12 @@ where
                 }
                 font_path = Some(PathBuf::from(next_value(&mut iter, "--font")?));
             }
+            "--logs" => {
+                if log_dir.is_some() {
+                    bail!("--logs 옵션은 한 번만 지정할 수 있습니다.");
+                }
+                log_dir = Some(PathBuf::from(next_value(&mut iter, "--logs")?));
+            }
             other if !other.starts_with('-') => {
                 if open_path.is_some() {
                     bail!("열 파일 경로는 하나만 지정할 수 있습니다: '{other}'");
@@ -128,6 +137,7 @@ where
         rules_path: rules_path.unwrap_or(default_rules),
         assets_dir: assets_dir.unwrap_or(default_assets),
         font_path,
+        log_dir,
         show_help,
     })
 }

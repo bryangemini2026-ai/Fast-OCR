@@ -2,6 +2,19 @@
 
 모든 주요 변경 사항은 마일스톤 단위로 기록한다. 자동 계측기 추천은 참고용이며 최종 확정은 검사 담당자 승인을 필요로 한다.
 
+## [0.2.0] - 2026-12-18
+
+### 추가 (Added)
+- **워크스페이스 버전 단일화**: 루트 `Cargo.toml` `[workspace.package]` 버전(`0.2.0`)을 전 크레이트 및 포터블/릴리스 패키징 스크립트(`build-portable.ps1`, `build-dist.ps1`), GUI 창 제목에 자동 연동.
+- **좌측 메뉴 · 우측 작업 캔버스 전면 개편 (`fastocr-gui`)**: 모든 메뉴·필터·페이지 썸네일·확대 미리보기(루페)·설정 탭을 좌측 사이드바에 배치하고, 우측 캔버스에 도면 먼저 열기 → `▶ 계측기 마킹 시작` 2단계 실행·스캔라인·실시간 팝인 마킹 애니메이션 제공.
+- **범용 도면 포맷 및 암호화 PDF (`fastocr-preprocess`)**: 순수 Rust raw IFD 디코더(`tiff_raw`)로 Lab/서브샘플 YCbCr/CCITT 팩스/불균일 비트/팔레트 TIFF 확장 지원, EXR 디코딩, `Windows.Data.Pdf` 암호 입력 창/`--pdf-password` 및 `pdftoppm` 오프라인 폴백 지원.
+- **영구 진단 로그 (`logs/`) 및 패닉 백트레이스 (`fastocr-gui::logger`)**: 실행파일 옆 `logs/fastocr-YYYY-MM-DD.log` 자동 생성·일별 누적·10 MiB 로테이션·스레드 패닉 백트레이스 캡처, `--logs <DIR>` 옵션 및 설정 탭의 `로그 폴더 열기`/`최근 로그 보기` 뷰어 제공.
+
+### 수정 (Fixed)
+- **대용량 CAD 도면 디코딩/GPU 텍스처 한계 (`fastocr-preprocess`, `fastocr-gui`)**: `tiff` 디코더 버퍼·IFD 제한 상향 및 `LimitsExceeded` 발생 시 `tiff_raw`/WIC 폴백 연계, GPU `max_texture_side` 상한에 맞춘 표시용 다운스케일(원본 고해상도 OCR/루페 유지).
+- **60 FPS 매 프레임 도면 이미지 전체 복제 제거 (`fastocr-gui`)**: `LoadedPage.raw_image`를 `Arc<RgbImage>`로 전환하고 루페 캐시 미스 시에만 참조해 대형 도면 검토 중 메모리 급증과 UI 프리징 방지, 설정 탭의 매 프레임 YAML·자산 디스크 검사 캐싱.
+- **계측기 마킹 작업 스레드 정상 종료 오인식 및 퇴화 박스 크래시 수정 (`fastocr-gui`, `fastocr-ocr`)**: 채널 종료 이벤트(`Finished`/`Failed`) 수신 즉시 드레인을 중단해 정상 종료를 스레드 비정상 종료로 덮어쓰던 버그 수정, 워커 8 MiB 스택+`catch_unwind` 격리, `oar-ocr` 크롭 실패 퇴화 박스 건너뛰기, `batch_p180` 64건 청크 분할 및 후처리 픽셀 상한 가드 적용.
+
 ## [0.1.0] - 2026-12-18
 
 ### 추가 (Added)

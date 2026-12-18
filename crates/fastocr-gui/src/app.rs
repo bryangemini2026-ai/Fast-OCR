@@ -2,11 +2,13 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc,
         mpsc::{self, Receiver, TryRecvError},
     },
     thread,
+    time::Instant,
 };
 
 use eframe::{
@@ -34,6 +36,7 @@ use crate::{
         make_display_texture_image, make_thumbnail, paint_item_overlay, paint_scanline_overlay,
         paint_spotlight_dim,
     },
+    logger,
     session::{ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
     theme::{Palette, ThemeMode, apply_theme},
 };
@@ -96,8 +99,13 @@ struct ListRow {
 pub struct FastOcrApp {
     rules_path: PathBuf,
     assets_dir: PathBuf,
+    log_dir: PathBuf,
     font_path: Option<PathBuf>,
     render_font: Option<FontFace>,
+    cached_rules_preview: Result<Vec<String>, String>,
+    cached_missing_assets: Vec<&'static str>,
+    recent_log_lines: Vec<String>,
+    show_log_viewer: bool,
     theme_mode: ThemeMode,
     sidebar_tab: SidebarTab,
     session: Option<ReviewSession>,
@@ -106,6 +114,7 @@ pub struct FastOcrApp {
     pending_marking: Option<MarkingJob>,
     page_reveals: HashMap<usize, PageRevealAnim>,
     main_texture: Option<(usize, TextureHandle)>,
+    scaled_texture_logged_page: Option<(usize, u32)>,
     thumb_textures: Vec<Option<TextureHandle>>,
     loupe_cache: Option<((usize, usize), TextureHandle, LoupeCropMeta)>,
     canvas_avail_size: Vec2,
@@ -137,9 +146,24 @@ pub struct FastOcrApp {
 
 impl FastOcrApp {
     pub fn new(cc: &CreationContext<'_>, args: GuiArgs) -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let log_dir = match args.log_dir.clone() {
+            Some(custom) => logger::init(custom),
+            None => logger::active_log_dir().unwrap_or_else(|| {
+                let cwd = std::env::current_dir().ok();
+                logger::init(logger::resolve_default_log_dir(
+                    exe_dir.as_deref(),
+                    cwd.as_deref(),
+                ))
+            }),
+        };
+
         let mut status_notes = Vec::new();
         let (render_font, font_error) = load_runtime_fonts(&cc.egui_ctx, args.font_path.as_deref());
         if let Some(err) = font_error {
+            logger::log_warn(&format!("한글 폰트 초기화 경고: {err}"));
             status_notes.push(err);
         }
 
@@ -149,8 +173,13 @@ impl FastOcrApp {
         let mut app = Self {
             rules_path: args.rules_path,
             assets_dir: args.assets_dir,
+            log_dir,
             font_path: args.font_path,
             render_font,
+            cached_rules_preview: Err("초기화 중".to_owned()),
+            cached_missing_assets: Vec::new(),
+            recent_log_lines: Vec::new(),
+            show_log_viewer: false,
             theme_mode,
             sidebar_tab: SidebarTab::Review,
             session: None,
@@ -159,6 +188,7 @@ impl FastOcrApp {
             pending_marking: None,
             page_reveals: HashMap::new(),
             main_texture: None,
+            scaled_texture_logged_page: None,
             thumb_textures: Vec::new(),
             loupe_cache: None,
             canvas_avail_size: Vec2::new(900.0, 700.0),
@@ -192,12 +222,21 @@ impl FastOcrApp {
             allow_close_unsaved: false,
             pending_export_and_close: false,
         };
+        app.refresh_settings_cache();
 
         if let Some(open_path) = args.open_path {
             app.open_any_path(&cc.egui_ctx, open_path);
         }
 
         app
+    }
+
+    fn refresh_settings_cache(&mut self) {
+        self.cached_missing_assets = OarEngine::missing_assets(&self.assets_dir);
+        self.cached_rules_preview = RuleEngine::from_yaml_file(&self.rules_path)
+            .map(|r| r.configured_gauges())
+            .map_err(|e| e.to_string());
+        self.recent_log_lines = logger::read_recent_lines(40);
     }
 
     fn palette(&self) -> Palette {
@@ -294,9 +333,13 @@ impl FastOcrApp {
                 self.cached_engine = None;
                 self.assets_dir = dir;
             }
-            let missing = OarEngine::missing_assets(&self.assets_dir);
-            if missing.is_empty() {
+            self.refresh_settings_cache();
+            if self.cached_missing_assets.is_empty() {
                 self.last_error = None;
+                logger::log_info(&format!(
+                    "오프라인 OCR 모델 폴더 변경 확인 완료: {}",
+                    self.assets_dir.display()
+                ));
                 self.status_message = format!(
                     "오프라인 OCR 모델 폴더 확인 완료: {}",
                     self.assets_dir.display()
@@ -304,8 +347,8 @@ impl FastOcrApp {
             } else {
                 self.set_error(format!(
                     "모델 폴더에 필수 자산 {}개 누락: {}",
-                    missing.len(),
-                    missing.join(", ")
+                    self.cached_missing_assets.len(),
+                    self.cached_missing_assets.join(", ")
                 ));
             }
         }
@@ -333,6 +376,15 @@ impl FastOcrApp {
         let ctx_clone = ctx.clone();
         let target_for_pw = drawing_path.clone();
         let target_name = file_label(&drawing_path);
+        let file_bytes = std::fs::metadata(&drawing_path).map(|m| m.len()).ok();
+        logger::log_info(&format!(
+            "도면 열기 시작: path={} | bytes={} | password_supplied={}",
+            drawing_path.display(),
+            file_bytes
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "unknown".to_owned()),
+            pdf_password.is_some(),
+        ));
 
         let (tx, rx) = mpsc::channel();
         self.pending_load = Some(LoadJob {
@@ -343,6 +395,7 @@ impl FastOcrApp {
         self.status_message = format!("도면 파일 불러오는 중: {target_name}");
 
         let worker = move || {
+            let started = Instant::now();
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (|| -> anyhow::Result<ReviewSession> {
                     let rules = RuleEngine::from_yaml_file(&rules_path)?;
@@ -354,6 +407,7 @@ impl FastOcrApp {
                     )
                 })()
             }));
+            let elapsed_ms = started.elapsed().as_millis();
             match caught {
                 Ok(outcome) => {
                     if let Err(err) = &outcome {
@@ -367,6 +421,12 @@ impl FastOcrApp {
                             }
                         });
                         if let Some(wrong_password) = pw_status {
+                            logger::log_info(&format!(
+                                "PDF 암호 입력 요청: file={} | wrong_password={} | {}ms",
+                                target_for_pw.display(),
+                                wrong_password,
+                                elapsed_ms,
+                            ));
                             let _ = tx.send(LoadEvent::PasswordNeeded {
                                 path: target_for_pw,
                                 wrong_password,
@@ -374,6 +434,21 @@ impl FastOcrApp {
                             ctx_clone.request_repaint();
                             return;
                         }
+                        logger::log_error(&format!("도면 디코드 실패 ({elapsed_ms}ms): {err:#}"));
+                    } else if let Ok(session) = &outcome {
+                        let dims_summary: Vec<String> = session
+                            .document
+                            .pages
+                            .iter()
+                            .take(6)
+                            .map(|p| format!("p{}:{}x{}", p.page, p.width_px, p.height_px))
+                            .collect();
+                        logger::log_info(&format!(
+                            "도면 디코드 완료: pages={} | {} | {}ms",
+                            session.document.pages.len(),
+                            dims_summary.join(", "),
+                            elapsed_ms,
+                        ));
                     }
                     let _ = tx.send(LoadEvent::Finished(Box::new(
                         outcome.map_err(|err| format!("{err:#}")),
@@ -381,6 +456,7 @@ impl FastOcrApp {
                 }
                 Err(payload) => {
                     let msg = panic_payload_message(payload);
+                    logger::log_fatal(&format!("도면 로딩 스레드 패닉 ({elapsed_ms}ms): {msg}"));
                     let _ = tx.send(LoadEvent::Finished(Box::new(Err(format!(
                         "내부 오류(패닉): {msg}"
                     )))));
@@ -420,6 +496,7 @@ impl FastOcrApp {
         self.last_error = None;
 
         let total_pages = session.raw_pages.len();
+        let source_file = session.document.source_file.clone();
         let page_inputs: Vec<_> = session
             .raw_pages
             .iter()
@@ -437,6 +514,14 @@ impl FastOcrApp {
             .as_ref()
             .filter(|(dir, _)| dir == &assets_dir)
             .map(|(_, engine)| Arc::clone(engine));
+        logger::log_info(&format!(
+            "계측기 마킹 시작: file={} | pages={} | engine_cached={} | rules={} | assets={}",
+            source_file,
+            total_pages,
+            reusable_engine.is_some(),
+            rules_path.display(),
+            assets_dir.display(),
+        ));
         let ctx_clone = ctx.clone();
 
         let (tx, rx) = mpsc::channel();
@@ -450,6 +535,7 @@ impl FastOcrApp {
         self.status_message = "계측기 마킹을 시작합니다...".to_owned();
 
         let worker = move || {
+            let total_started = Instant::now();
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (|| -> anyhow::Result<Arc<OarEngine>> {
                     let _ = tx.send(MarkingEvent::LoadingModel);
@@ -458,7 +544,15 @@ impl FastOcrApp {
                     let rules = RuleEngine::from_yaml_file(&rules_path)?;
                     let engine = match reusable_engine {
                         Some(existing) => existing,
-                        None => Arc::new(OarEngine::load(&assets_dir)?),
+                        None => {
+                            let load_start = Instant::now();
+                            let loaded = Arc::new(OarEngine::load(&assets_dir)?);
+                            logger::log_info(&format!(
+                                "OarEngine 로드 완료 ({}ms)",
+                                load_start.elapsed().as_millis()
+                            ));
+                            loaded
+                        }
                     };
 
                     for (page_idx, loaded_page, dpi) in page_inputs {
@@ -468,12 +562,37 @@ impl FastOcrApp {
                         });
                         ctx_clone.request_repaint();
 
+                        let (w, h) = loaded_page.raw_image.dimensions();
+                        logger::log_info(&format!(
+                            "OCR 인식 시작: page {}/{total_pages} ({w}x{h})",
+                            page_idx + 1,
+                        ));
+                        let page_start = Instant::now();
                         let page_annotation = ReviewSession::recognize_page(
                             &loaded_page,
                             dpi,
                             &rules,
                             engine.as_ref(),
                         )?;
+                        let page_ms = page_start.elapsed().as_millis();
+                        let auto_cnt = page_annotation
+                            .items
+                            .iter()
+                            .filter(|it| it.status == InspectionStatus::Auto)
+                            .count();
+                        let review_cnt = page_annotation
+                            .items
+                            .iter()
+                            .filter(|it| it.status == InspectionStatus::NeedsReview)
+                            .count();
+                        logger::log_info(&format!(
+                            "OCR 인식 완료: page {}/{total_pages} | items={} (Auto={}, NeedsReview={}) | {}ms",
+                            page_idx + 1,
+                            page_annotation.items.len(),
+                            auto_cnt,
+                            review_cnt,
+                            page_ms,
+                        ));
                         let _ = tx.send(MarkingEvent::PageMarked {
                             page_idx,
                             page_annotation,
@@ -484,16 +603,20 @@ impl FastOcrApp {
                     Ok(engine)
                 })()
             }));
+            let total_ms = total_started.elapsed().as_millis();
 
             match caught {
                 Ok(Ok(engine)) => {
+                    logger::log_info(&format!("계측기 마킹 워커 정상 종료 ({total_ms}ms)"));
                     let _ = tx.send(MarkingEvent::Finished(engine));
                 }
                 Ok(Err(err)) => {
+                    logger::log_error(&format!("계측기 마킹 실패 ({total_ms}ms): {err:#}"));
                     let _ = tx.send(MarkingEvent::Failed(format!("{err:#}")));
                 }
                 Err(payload) => {
                     let msg = panic_payload_message(payload);
+                    logger::log_fatal(&format!("계측기 마킹 스레드 패닉 ({total_ms}ms): {msg}"));
                     let _ = tx.send(MarkingEvent::Failed(format!("내부 오류(패닉): {msg}")));
                 }
             }
@@ -686,6 +809,7 @@ impl FastOcrApp {
         self.session = Some(session);
         self.sidebar_tab = SidebarTab::Review;
         self.main_texture = None;
+        self.scaled_texture_logged_page = None;
         self.thumb_textures = vec![None; page_len];
         self.loupe_cache = None;
         self.page_reveals.clear();
@@ -702,10 +826,17 @@ impl FastOcrApp {
         match RuleEngine::from_yaml_file(&new_rules_path) {
             Ok(rules) => {
                 self.rules_path = new_rules_path.clone();
+                self.refresh_settings_cache();
                 if let Some(session) = self.session.as_mut() {
                     let res = session.reload_rules(new_rules_path.clone(), &rules);
                     self.draft_key = None;
                     self.last_error = None;
+                    logger::log_info(&format!(
+                        "규칙 YAML 재적용: {} | updated={} | preserved={}",
+                        new_rules_path.display(),
+                        res.updated_items,
+                        res.preserved_items
+                    ));
                     self.status_message = format!(
                         "규칙 적용 완료 ({}): 자동 갱신 {}건, 확정/수동 유지 {}건",
                         file_label(&new_rules_path),
@@ -714,10 +845,14 @@ impl FastOcrApp {
                     );
                 } else {
                     self.last_error = None;
+                    logger::log_info(&format!("규칙 YAML 로드: {}", new_rules_path.display()));
                     self.status_message = format!("규칙 로드 완료: {}", new_rules_path.display());
                 }
             }
-            Err(err) => self.set_error(format!("규칙 YAML 로드 실패: {err:#}")),
+            Err(err) => {
+                self.refresh_settings_cache();
+                self.set_error(format!("규칙 YAML 로드 실패: {err:#}"));
+            }
         }
     }
 
@@ -752,6 +887,13 @@ impl FastOcrApp {
         match session.export_to_dir(&out_dir, &font, allow_overwrite) {
             Ok(summary) => {
                 self.last_error = None;
+                logger::log_info(&format!(
+                    "내보내기 완료: dir={} | pages={} | total={} | confirmed={}",
+                    summary.output_dir.display(),
+                    summary.pages,
+                    summary.total_items,
+                    summary.confirmed_items
+                ));
                 self.status_message = format!(
                     "내보내기 완료: {} ({}쪽, 전체 {} / 확정 {})",
                     summary.output_dir.display(),
@@ -769,6 +911,7 @@ impl FastOcrApp {
     }
 
     fn set_error(&mut self, message: String) {
+        logger::log_error(&message);
         self.last_error = Some(message.clone());
         self.status_message = message;
     }
@@ -833,6 +976,7 @@ impl FastOcrApp {
         {
             session.select_page(next_idx);
             self.main_texture = None;
+            self.scaled_texture_logged_page = None;
             self.loupe_cache = None;
             self.fit_next_frame = true;
             self.draft_key = None;
@@ -1809,13 +1953,11 @@ impl FastOcrApp {
     }
 
     fn render_selected_item_editor(&mut self, ui: &mut Ui, page_idx: usize, pal: Palette) {
-        let Some((item, available_gauges, raw_page_opt)) = self.session.as_ref().map(|s| {
-            (
-                s.selected_item().cloned(),
-                s.available_gauges.clone(),
-                s.current_raw_page().cloned(),
-            )
-        }) else {
+        let Some((item, available_gauges)) = self
+            .session
+            .as_ref()
+            .map(|s| (s.selected_item().cloned(), s.available_gauges.clone()))
+        else {
             return;
         };
 
@@ -1838,15 +1980,20 @@ impl FastOcrApp {
         let item_id = item.id;
         let bbox = finite_bbox(&item.polygon);
         if self.show_loupe_preview
-            && let (Some(bbox_coords), Some(raw_page)) = (bbox, raw_page_opt.as_ref())
+            && let Some(bbox_coords) = bbox
         {
             let key = (page_idx, item_id);
             if self
                 .loupe_cache
                 .as_ref()
                 .is_none_or(|(cached_key, _, _)| *cached_key != key)
+                && let Some(raw_img) = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.current_raw_page())
+                    .map(|p| Arc::clone(&p.raw_image))
             {
-                let crop = build_loupe_crop(&raw_page.raw_image, bbox_coords, 360, 86);
+                let crop = build_loupe_crop(&raw_img, bbox_coords, 360, 86);
                 let handle = ui.ctx().load_texture(
                     format!("fastocr-loupe-{page_idx}-{item_id}"),
                     crop.image,
@@ -2310,14 +2457,16 @@ impl FastOcrApp {
 
     fn render_sidebar_settings_tab(&mut self, ui: &mut Ui, pal: Palette) {
         self.hovered_list_item_id = None;
-        let missing_assets = OarEngine::missing_assets(&self.assets_dir);
-        let rules_preview = RuleEngine::from_yaml_file(&self.rules_path)
-            .map(|r| r.configured_gauges())
-            .map_err(|e| e.to_string());
+        let missing_assets = self.cached_missing_assets.clone();
+        let rules_preview = self.cached_rules_preview.clone();
+        let active_log_file = logger::active_log_file();
 
         let mut pick_rules = false;
         let mut reapply_rules = false;
         let mut pick_assets = false;
+        let mut refresh_cache = false;
+        let mut open_log_dir = false;
+        let mut refresh_logs = false;
         let mut open_help = false;
 
         ScrollArea::vertical()
@@ -2407,9 +2556,14 @@ impl FastOcrApp {
                                 .color(pal.muted),
                         );
                         ui.add_space(6.0);
-                        if ui.button("모델 폴더 변경").clicked() {
-                            pick_assets = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("모델 폴더 변경").clicked() {
+                                pick_assets = true;
+                            }
+                            if ui.button("상태 새로고침").clicked() {
+                                refresh_cache = true;
+                            }
+                        });
                     });
 
                 ui.add_space(8.0);
@@ -2438,6 +2592,83 @@ impl FastOcrApp {
                             &mut self.allow_overwrite,
                             "내보내기 시 기존 파일 덮어쓰기 허용",
                         );
+                    });
+
+                ui.add_space(8.0);
+
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("진단 로그 (logs/)").strong().size(13.5));
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!("폴더: {}", self.log_dir.display()))
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                        if let Some(file_path) = active_log_file.as_deref() {
+                            ui.label(
+                                RichText::new(format!("현재 파일: {}", file_label(file_path)))
+                                    .size(11.0)
+                                    .color(pal.confirmed),
+                            );
+                        }
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("로그 폴더 열기").clicked() {
+                                open_log_dir = true;
+                            }
+                            let toggle_label = if self.show_log_viewer {
+                                "최근 로그 숨기기"
+                            } else {
+                                "최근 로그 보기"
+                            };
+                            if ui.button(toggle_label).clicked() {
+                                self.show_log_viewer = !self.show_log_viewer;
+                                if self.show_log_viewer {
+                                    refresh_logs = true;
+                                }
+                            }
+                            if self.show_log_viewer && ui.small_button("새로고침").clicked() {
+                                refresh_logs = true;
+                            }
+                        });
+                        if self.show_log_viewer {
+                            ui.add_space(5.0);
+                            Frame::NONE
+                                .fill(pal.canvas_bg)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ScrollArea::vertical()
+                                        .id_salt("recent_log_lines_scroll")
+                                        .max_height(150.0)
+                                        .show(ui, |ui| {
+                                            if self.recent_log_lines.is_empty() {
+                                                ui.label(
+                                                    RichText::new("기록된 로그가 아직 없습니다.")
+                                                        .size(11.0)
+                                                        .color(pal.muted),
+                                                );
+                                            } else {
+                                                for line in &self.recent_log_lines {
+                                                    ui.label(
+                                                        RichText::new(line)
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(pal.text),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+                        }
                     });
 
                 ui.add_space(8.0);
@@ -2483,6 +2714,15 @@ impl FastOcrApp {
             self.reload_rules_from_path(current);
         } else if pick_assets {
             self.pick_assets_dir();
+        } else if refresh_cache {
+            self.refresh_settings_cache();
+            self.status_message = "규칙·모델·로그 상태를 새로고침했습니다.".to_owned();
+        } else if open_log_dir {
+            if let Err(err) = open_directory_in_explorer(&self.log_dir) {
+                self.set_error(err);
+            }
+        } else if refresh_logs {
+            self.recent_log_lines = logger::read_recent_lines(40);
         } else if open_help {
             self.show_help_modal = true;
         }
@@ -2549,6 +2789,11 @@ impl FastOcrApp {
                     return;
                 }
 
+                let gpu_max_side = ui
+                    .ctx()
+                    .input(|i| i.max_texture_side)
+                    .clamp(1024, MAX_DISPLAY_TEXTURE_SIDE as usize)
+                    as u32;
                 let page_idx = self.session.as_ref().map_or(0, |s| s.current_page_idx);
                 let img_dims = {
                     let Some(session) = self.session.as_ref() else {
@@ -2562,8 +2807,18 @@ impl FastOcrApp {
                         .as_ref()
                         .is_none_or(|(idx, _)| *idx != page_idx)
                     {
+                        let (orig_w, orig_h) = raw_page.raw_image.dimensions();
+                        if (orig_w > gpu_max_side || orig_h > gpu_max_side)
+                            && self.scaled_texture_logged_page != Some((page_idx, gpu_max_side))
+                        {
+                            logger::log_info(&format!(
+                                "표시용 텍스처 축소 업로드: page={} ({orig_w}x{orig_h} -> max_side={gpu_max_side})",
+                                raw_page.page
+                            ));
+                            self.scaled_texture_logged_page = Some((page_idx, gpu_max_side));
+                        }
                         let color_img =
-                            make_display_texture_image(&raw_page.raw_image, MAX_DISPLAY_TEXTURE_SIDE);
+                            make_display_texture_image(&raw_page.raw_image, gpu_max_side);
                         let handle = ui.ctx().load_texture(
                             format!("fastocr-page-{}", raw_page.page),
                             color_img,
@@ -3226,6 +3481,23 @@ fn drain_marking_rx(rx: &Receiver<MarkingEvent>) -> (Vec<MarkingEvent>, bool) {
             Err(TryRecvError::Disconnected) => return (events, true),
         }
     }
+}
+
+fn open_directory_in_explorer(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("로그 폴더 생성 실패 ({}): {err}", dir.display()))?;
+    #[cfg(windows)]
+    {
+        Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map_err(|err| format!("탐색기 열기 실패: {err}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 fn spawn_worker(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {

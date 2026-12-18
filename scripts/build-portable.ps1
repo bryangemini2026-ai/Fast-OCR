@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = '0.1.0',
+    [string]$Version = '',
     [string]$OutRoot = '.\dist',
     [string]$AssetsDir = '.\local-assets',
     [switch]$SkipBuild,
@@ -7,12 +7,20 @@
 )
 
 $ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $cargoText = Get-Content -LiteralPath (Join-Path $repoRoot 'Cargo.toml') -Raw -Encoding UTF8
+    if ($cargoText -match '(?ms)\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        throw 'Failed to detect workspace version from Cargo.toml'
+    }
+}
 $Version = $Version.TrimStart('v')
 if ([string]::IsNullOrWhiteSpace($Version)) {
     throw 'Version must not be empty'
 }
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Push-Location $repoRoot
 try {
     if (-not $SkipBuild) {
@@ -43,6 +51,7 @@ try {
 
     New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir 'config') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir 'logs') | Out-Null
 
     Copy-Item -LiteralPath $guiExe -Destination (Join-Path $bundleDir 'Fast-OCR.exe') -Force
     Copy-Item -LiteralPath $cliExe -Destination (Join-Path $bundleDir 'fastocr.exe') -Force
@@ -95,6 +104,7 @@ Fast-OCR Portable v$Version (Windows x64 오프라인 전용)
    - fastocr.exe                  배치 처리(`--pdf-password <암호>` 지원) 및 오프라인 업데이트용 CLI
    - config\gauge_rules.yaml      사내 계측기 판정 규칙 (메모장 등으로 편집 후 GUI에서 `재적용`)
    - assets\                      오프라인 OCR 모델(PP-OCRv6/v5)·사전·ONNX Runtime DLL
+   - logs\                        실행·디코드·OCR·오류/패닉 일별 누적 진단 로그 (`fastocr-YYYY-MM-DD.log`)
    - THIRD_PARTY_LICENSES.md      포함된 오픈소스 라이선스 고지
    - SHA256SUMS.txt               번들 전체 무결성 해시 목록
 

@@ -2,6 +2,7 @@
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
@@ -26,7 +27,7 @@ pub enum StatusFilter {
 #[derive(Debug, Clone)]
 pub struct LoadedPage {
     pub page: usize,
-    pub raw_image: RgbImage,
+    pub raw_image: Arc<RgbImage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -179,7 +180,7 @@ impl ReviewSession {
             });
             raw_pages.push(LoadedPage {
                 page: page.number,
-                raw_image: page.image,
+                raw_image: Arc::new(page.image),
             });
         }
 
@@ -236,7 +237,7 @@ impl ReviewSession {
             on_progress(page.number);
             let loaded = LoadedPage {
                 page: page.number,
-                raw_image: page.image,
+                raw_image: Arc::new(page.image),
             };
             let annotation = Self::recognize_page(&loaded, page.dpi, rules, engine)?;
             page_annotations.push(annotation);
@@ -780,7 +781,7 @@ fn load_pages_for_document(
             match page_res {
                 Ok(page) => loaded.push(LoadedPage {
                     page: page.number,
-                    raw_image: page.image,
+                    raw_image: Arc::new(page.image),
                 }),
                 Err(_) => {
                     ok = false;
@@ -807,7 +808,7 @@ fn load_pages_for_document(
         })?;
         loaded.push(LoadedPage {
             page: page.page,
-            raw_image: dyn_img.into_rgb8(),
+            raw_image: Arc::new(dyn_img.into_rgb8()),
         });
     }
 
