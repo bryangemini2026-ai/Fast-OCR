@@ -33,8 +33,9 @@ use crate::{
     args::GuiArgs,
     canvas::{
         LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PlacedBadge, ScanHudState, build_loupe_crop,
-        compute_badge_layout, format_overlay_label, make_display_texture_image, make_thumbnail,
-        paint_cyber_scan_overlay, paint_item_badge, paint_item_leader, paint_item_polygon,
+        compute_badge_layout, format_overlay_label, hit_test_screen_markings,
+        make_display_texture_image, make_thumbnail, markings_in_marquee, paint_cyber_scan_overlay,
+        paint_item_badge, paint_item_leader, paint_item_polygon, paint_marquee_box,
         paint_spotlight_dim,
     },
     logger,
@@ -102,6 +103,13 @@ struct PdfPasswordPrompt {
     wrong_password: bool,
 }
 
+#[derive(Clone)]
+struct DeleteConfirmPrompt {
+    page_idx: usize,
+    item_ids: Vec<usize>,
+    preview_lines: Vec<String>,
+}
+
 struct ListRow {
     id: usize,
     raw: String,
@@ -163,6 +171,8 @@ pub struct FastOcrApp {
     general_tolerance_override: Option<f64>,
     default_general_tol: f64,
     wheel_point_accum_y: f32,
+    marquee_drag: Option<(Pos2, Pos2, bool)>,
+    confirm_delete_modal: Option<DeleteConfirmPrompt>,
 }
 
 impl FastOcrApp {
@@ -248,6 +258,8 @@ impl FastOcrApp {
             general_tolerance_override: None,
             default_general_tol: 0.5,
             wheel_point_accum_y: 0.0,
+            marquee_drag: None,
+            confirm_delete_modal: None,
         };
         app.refresh_settings_cache();
 
@@ -516,13 +528,15 @@ impl FastOcrApp {
 
         // Reset existing items so live streaming reveals fresh page results cleanly.
         session.is_marked = false;
-        session.selected_item_id = None;
+        session.clear_selection();
         for page in &mut session.document.pages {
             page.items.clear();
         }
         let now = ctx.input(|i| i.time);
         self.scan_hud = Some((0, ScanHudState::new(now)));
         self.item_arrivals.clear();
+        self.marquee_drag = None;
+        self.confirm_delete_modal = None;
         self.show_overlay = true;
         self.sidebar_tab = SidebarTab::Review;
         self.loupe_cache = None;
@@ -951,6 +965,8 @@ impl FastOcrApp {
         self.loupe_cache = None;
         self.scan_hud = None;
         self.item_arrivals.clear();
+        self.marquee_drag = None;
+        self.confirm_delete_modal = None;
         self.hovered_list_item_id = None;
         self.scroll_list_to_selected = true;
         self.fit_next_frame = true;
@@ -1208,10 +1224,47 @@ impl FastOcrApp {
             self.main_texture = None;
             self.scaled_texture_logged_page = None;
             self.loupe_cache = None;
+            self.marquee_drag = None;
+            self.confirm_delete_modal = None;
             self.fit_next_frame = true;
             self.draft_key = None;
             self.scroll_list_to_selected = true;
         }
+    }
+
+    fn request_delete_selected(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let page_idx = session.current_page_idx;
+        let item_ids = session.selected_ids_sorted();
+        if item_ids.is_empty() {
+            return;
+        }
+        let Some(page) = session.document.pages.get(page_idx) else {
+            return;
+        };
+        let mut preview_lines: Vec<String> = item_ids
+            .iter()
+            .take(6)
+            .filter_map(|id| page.items.iter().find(|it| it.id == *id))
+            .map(|it| {
+                let raw = it.raw_text.as_deref().unwrap_or("(없음)");
+                let gauge = it.gauge.as_deref().unwrap_or("미할당");
+                format!("#{} · {} · {}", it.id, raw, gauge)
+            })
+            .collect();
+        if item_ids.len() > 6 {
+            preview_lines.push(format!("… 외 {}건", item_ids.len() - 6));
+        }
+        self.confirm_delete_modal = Some(DeleteConfirmPrompt {
+            page_idx,
+            item_ids,
+            preview_lines,
+        });
     }
 
     fn jump_next_needs_review(&mut self) {
@@ -1225,7 +1278,7 @@ impl FastOcrApp {
                 self.main_texture = None;
                 self.loupe_cache = None;
             }
-            session.selected_item_id = Some(item_id);
+            session.select_single_item(Some(item_id));
             self.sidebar_tab = SidebarTab::Review;
             self.draft_key = None;
             self.scroll_list_to_selected = true;
@@ -1258,7 +1311,7 @@ impl FastOcrApp {
             }
             None => 0,
         };
-        session.selected_item_id = Some(visible_ids[next_idx]);
+        session.select_single_item(Some(visible_ids[next_idx]));
         self.draft_key = None;
         self.scroll_list_to_selected = true;
         self.focus_selected_item();
@@ -1287,11 +1340,13 @@ impl FastOcrApp {
         if self.is_busy()
             || self.show_help_modal
             || self.confirm_close_modal
+            || self.confirm_delete_modal.is_some()
             || self.pdf_password_modal.is_some()
         {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.show_help_modal = false;
                 self.confirm_close_modal = false;
+                self.confirm_delete_modal = None;
                 self.pdf_password_modal = None;
                 self.pdf_password_draft.clear();
             }
@@ -1336,15 +1391,43 @@ impl FastOcrApp {
         }
 
         if self.session.is_some() {
-            if ctx.input(|i| i.key_pressed(Key::N) || i.key_pressed(Key::Space)) {
+            if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.selected_count() > 0)
+                {
+                    self.request_delete_selected();
+                }
+            } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if self.marquee_drag.is_some() {
+                    self.marquee_drag = None;
+                } else if let Some(session) = self.session.as_mut()
+                    && session.selected_count() > 0
+                {
+                    session.clear_selection();
+                    self.draft_key = None;
+                    self.loupe_cache = None;
+                    self.status_message = "마킹 선택을 해제했습니다.".to_owned();
+                }
+            } else if ctx.input(|i| i.key_pressed(Key::N) || i.key_pressed(Key::Space)) {
                 self.jump_next_needs_review();
             } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
-                if let Some(session) = self.session.as_mut()
-                    && let Some(item_id) = session.selected_item_id
-                {
+                if let Some(session) = self.session.as_mut() {
+                    let ids = session.selected_ids_sorted();
                     let page_idx = session.current_page_idx;
-                    session.set_item_status(page_idx, item_id, InspectionStatus::Confirmed);
-                    self.status_message = format!("항목 #{item_id} 확정 완료");
+                    if ids.len() > 1 {
+                        let mut changed = 0usize;
+                        for id in &ids {
+                            if session.set_item_status(page_idx, *id, InspectionStatus::Confirmed) {
+                                changed += 1;
+                            }
+                        }
+                        self.status_message = format!("선택 {changed}건 확정 완료");
+                    } else if let Some(item_id) = ids.first().copied() {
+                        session.set_item_status(page_idx, item_id, InspectionStatus::Confirmed);
+                        self.status_message = format!("항목 #{item_id} 확정 완료");
+                    }
                 }
             } else if ctx.input(|i| i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp)) {
                 if let Some(cur) = self.session.as_ref().map(|s| s.current_page_idx)
@@ -2006,11 +2089,13 @@ impl FastOcrApp {
 
         // 3. Live hover-synced marked item list
         let now = ui.ctx().input(|i| i.time);
-        let (page_idx, selected_id, list_rows) = {
+        let ctrl_click = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let (page_idx, selected_set, primary_selected_id, list_rows) = {
             let Some(session) = self.session.as_ref() else {
                 return;
             };
             let pidx = session.current_page_idx;
+            let sel_set: HashSet<usize> = session.selected_ids_sorted().into_iter().collect();
             let sel = session.selected_item_id;
             let rows: Vec<ListRow> = session
                 .visible_items_filtered(pidx, &self.search_query)
@@ -2031,12 +2116,12 @@ impl FastOcrApp {
                     }
                 })
                 .collect();
-            (pidx, sel, rows)
+            (pidx, sel_set, sel, rows)
         };
 
         let prev_hover = self.hovered_list_item_id;
         let mut new_hover = None;
-        let mut next_selected = selected_id;
+        let mut clicked_row_id = None;
         let list_h = (ui.available_height() * 0.36).clamp(115.0, 240.0);
 
         ScrollArea::vertical()
@@ -2044,7 +2129,7 @@ impl FastOcrApp {
             .max_height(list_h)
             .show(ui, |ui| {
                 for row in &list_rows {
-                    let is_sel = selected_id == Some(row.id);
+                    let is_sel = selected_set.contains(&row.id);
                     let is_hov = prev_hover == Some(row.id);
                     let fg = pal.status_fg(row.status);
                     let bg = if is_sel {
@@ -2119,9 +2204,9 @@ impl FastOcrApp {
                         new_hover = Some(row.id);
                     }
                     if interact.clicked() {
-                        next_selected = Some(row.id);
+                        clicked_row_id = Some(row.id);
                     }
-                    if is_sel && self.scroll_list_to_selected {
+                    if primary_selected_id == Some(row.id) && self.scroll_list_to_selected {
                         interact.scroll_to_me(Some(Align::Center));
                         self.scroll_list_to_selected = false;
                     }
@@ -2141,10 +2226,14 @@ impl FastOcrApp {
             ui.ctx().request_repaint();
         }
 
-        if next_selected != selected_id
+        if let Some(clicked_id) = clicked_row_id
             && let Some(session) = self.session.as_mut()
         {
-            session.selected_item_id = next_selected;
+            if ctrl_click {
+                session.toggle_item_selection(clicked_id);
+            } else {
+                session.select_single_item(Some(clicked_id));
+            }
             self.draft_key = None;
             self.focus_selected_item();
         }
@@ -2157,13 +2246,95 @@ impl FastOcrApp {
     }
 
     fn render_selected_item_editor(&mut self, ui: &mut Ui, page_idx: usize, pal: Palette) {
-        let Some((item, available_gauges)) = self
-            .session
-            .as_ref()
-            .map(|s| (s.selected_item().cloned(), s.available_gauges.clone()))
-        else {
+        let Some((selected_ids, item, available_gauges)) = self.session.as_ref().map(|s| {
+            (
+                s.selected_ids_sorted(),
+                s.selected_item().cloned(),
+                s.available_gauges.clone(),
+            )
+        }) else {
             return;
         };
+
+        if selected_ids.len() > 1 {
+            let mut request_del = false;
+            let mut request_clear = false;
+            let preview_labels: Vec<String> = self
+                .session
+                .as_ref()
+                .and_then(|s| s.document.pages.get(page_idx))
+                .map(|page| {
+                    selected_ids
+                        .iter()
+                        .take(8)
+                        .filter_map(|id| page.items.iter().find(|it| it.id == *id))
+                        .map(|it| {
+                            format!("#{} {}", it.id, it.raw_text.as_deref().unwrap_or("(없음)"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Frame::NONE
+                .fill(pal.card_bg)
+                .stroke(Stroke::new(1.5, pal.selected))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("다중 선택됨 ({}건)", selected_ids.len()))
+                                .strong()
+                                .size(13.5)
+                                .color(pal.selected),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("선택 해제 (Esc)").clicked() {
+                                request_clear = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for label in &preview_labels {
+                            Frame::NONE
+                                .fill(pal.surface_subtle)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(label).size(11.5));
+                                });
+                        }
+                        if selected_ids.len() > 8 {
+                            ui.label(
+                                RichText::new(format!("외 {}건", selected_ids.len() - 8))
+                                    .size(11.5)
+                                    .color(pal.muted),
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let del_btn = Button::new(
+                        RichText::new(format!("선택 마킹 {}건 삭제 (Del)", selected_ids.len()))
+                            .strong()
+                            .size(12.5)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(pal.danger)
+                    .min_size(Vec2::new(ui.available_width(), 28.0));
+                    if ui.add(del_btn).clicked() {
+                        request_del = true;
+                    }
+                });
+            if request_del {
+                self.request_delete_selected();
+            } else if request_clear && let Some(session) = self.session.as_mut() {
+                session.clear_selection();
+                self.draft_key = None;
+                self.loupe_cache = None;
+            }
+            return;
+        }
 
         let Some(item) = item else {
             Frame::NONE
@@ -2173,9 +2344,11 @@ impl FastOcrApp {
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("목록 또는 우측 도면에서 치수를 클릭해 확인·수정하세요.")
-                            .size(12.0)
-                            .color(pal.muted),
+                        RichText::new(
+                            "좌측 목록이나 우측 도면에서 마킹 클릭 (Ctrl+드래그 다중 선택)으로 편집·삭제할 수 있습니다.",
+                        )
+                        .size(12.0)
+                        .color(pal.muted),
                     );
                 });
             return;
@@ -2211,6 +2384,7 @@ impl FastOcrApp {
 
         let mut focus_requested = false;
         let mut reset_requested = false;
+        let mut delete_requested = false;
         let mut clicked_gauge: Option<Option<String>> = None;
         let mut apply_custom_gauge = false;
         let mut next_status: Option<InspectionStatus> = None;
@@ -2245,6 +2419,15 @@ impl FastOcrApp {
                                     );
                                 });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(Button::new(
+                                        RichText::new("삭제").size(11.5).color(pal.danger),
+                                    ))
+                                    .on_hover_text("선택된 마킹 삭제 (Del / Backspace)")
+                                    .clicked()
+                                {
+                                    delete_requested = true;
+                                }
                                 if ui.small_button("자동 복원").clicked() {
                                     reset_requested = true;
                                 }
@@ -2525,6 +2708,9 @@ impl FastOcrApp {
         }
         if focus_requested {
             self.focus_selected_item();
+        }
+        if delete_requested {
+            self.request_delete_selected();
         }
     }
 
@@ -3048,9 +3234,18 @@ impl FastOcrApp {
                     self.fit_next_frame = false;
                 }
 
-                if response.double_clicked() {
+                let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                let shift_down = ui.input(|i| i.modifiers.shift);
+                let marquee_starting = ctrl_down
+                    && !self.is_busy()
+                    && response.drag_started_by(egui::PointerButton::Primary);
+
+                if response.double_clicked() && !ctrl_down {
                     self.fit_next_frame = true;
-                } else if response.dragged() {
+                } else if !marquee_starting
+                    && self.marquee_drag.is_none()
+                    && response.dragged()
+                {
                     self.pan += response.drag_delta();
                 }
 
@@ -3098,78 +3293,38 @@ impl FastOcrApp {
                     self.hover_canvas_coords = Some((ix, iy));
                 }
 
-                let hovered_canvas_item_id = response.hover_pos().and_then(|pos| {
-                    let ix = (pos.x - img_rect.min.x) / self.zoom;
-                    let iy = (pos.y - img_rect.min.y) / self.zoom;
-                    self.session.as_ref()?.hit_test_item(page_idx, ix, iy)
-                });
+                let now = ui.ctx().input(|i| i.time);
+                let to_screen = |x: f32, y: f32| {
+                    Pos2::new(
+                        img_rect.min.x + x * self.zoom,
+                        img_rect.min.y + y * self.zoom,
+                    )
+                };
 
-                if response.clicked()
-                    && let Some(pos) = response.interact_pointer_pos()
-                {
-                    let ix = (pos.x - img_rect.min.x) / self.zoom;
-                    let iy = (pos.y - img_rect.min.y) / self.zoom;
-                    if let Some(session) = self.session.as_mut()
-                        && let Some(hit_id) = session.hit_test_item(page_idx, ix, iy)
-                    {
-                        session.selected_item_id = Some(hit_id);
-                        self.draft_key = None;
-                        self.scroll_list_to_selected = true;
-                        self.sidebar_tab = SidebarTab::Review;
-                    }
+                struct PreparedOverlay {
+                    item: AnnotationItem,
+                    dimmed: bool,
+                    reveal: f32,
+                    screen_box: Rect,
+                    layout: PlacedBadge,
+                    galley: Arc<egui::Galley>,
+                    color: Color32,
                 }
 
-                let now = ui.ctx().input(|i| i.time);
-                let effective_hovered_id = hovered_canvas_item_id.or(self.hovered_list_item_id);
-                let mut hovered_tooltip: Option<(String, String, Option<f32>)> = None;
+                let mut prepared: Vec<PreparedOverlay> = Vec::new();
+                let mut hit_entries: Vec<(usize, Rect, Rect)> = Vec::new();
 
                 if let Some(session) = self.session.as_ref()
                     && let Some(page) = session.document.pages.get(page_idx)
                 {
-                    let to_screen = |x: f32, y: f32| {
-                        Pos2::new(
-                            img_rect.min.x + x * self.zoom,
-                            img_rect.min.y + y * self.zoom,
-                        )
-                    };
-
-                    if self.spotlight_selected
-                        && self.show_overlay
-                        && let Some(sel_item) = session.selected_item()
-                        && live_reveal_progress(&self.item_arrivals, page_idx, sel_item.id, now)
-                            .is_some()
-                        && let Some((bx0, by0, bx1, by1)) = finite_bbox(&sel_item.polygon)
-                    {
-                        let focus_screen =
-                            Rect::from_min_max(to_screen(bx0, by0), to_screen(bx1, by1));
-                        paint_spotlight_dim(&painter, img_rect, focus_screen, pal.dim_overlay);
-                    }
-
+                    let initial_selected_set: HashSet<usize> =
+                        session.selected_ids_sorted().into_iter().collect();
                     let visible_ids: HashSet<usize> = session
                         .visible_items_filtered(page_idx, &self.search_query)
                         .into_iter()
                         .map(|it| it.id)
                         .collect();
 
-                    if let Some(hid) = hovered_canvas_item_id
-                        && let Some(hitem) = page.items.iter().find(|it| it.id == hid)
-                    {
-                        let conf = match (hitem.detection_confidence, hitem.recognition_confidence)
-                        {
-                            (Some(d), Some(r)) if d.is_finite() && r.is_finite() => Some(d.min(r)),
-                            _ => None,
-                        };
-                        hovered_tooltip = Some((
-                            hitem
-                                .raw_text
-                                .clone()
-                                .unwrap_or_else(|| "(빈 값)".to_owned()),
-                            hitem.gauge.clone().unwrap_or_else(|| "미할당".to_owned()),
-                            conf,
-                        ));
-                    }
-
-                    // Pre-compute every revealed dimension box so badges avoid ALL dimension texts.
                     let dim_obstacles: Vec<Option<Rect>> = page
                         .items
                         .iter()
@@ -3181,66 +3336,28 @@ impl FastOcrApp {
                         })
                         .collect();
 
-                    struct PreparedOverlay<'a> {
-                        item: &'a AnnotationItem,
-                        selected: bool,
-                        hovered: bool,
-                        reveal: f32,
-                        layout: PlacedBadge,
-                        galley: Arc<egui::Galley>,
-                        color: Color32,
-                    }
-
                     let font_size = (13.0 * self.zoom.clamp(0.7, 1.3)).clamp(11.0, 17.5);
                     let layout_bounds = img_rect.expand(56.0);
                     let mut placed_badges: Vec<Rect> = Vec::with_capacity(page.items.len());
                     let mut placed_leaders: Vec<(Pos2, Pos2)> =
                         Vec::with_capacity(page.items.len() * 2);
-                    let mut prepared: Vec<PreparedOverlay<'_>> = Vec::with_capacity(page.items.len());
-                    let mut deferred_dimmed_focus = Vec::new();
+                    let mut deferred_dimmed = Vec::new();
 
-                    // Layer 1: Polygons (dimmed background items first, then active items).
-                    for pass_dimmed in [true, false] {
-                        for item in &page.items {
-                            let Some(reveal) =
-                                live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
-                            else {
-                                continue;
-                            };
-                            let is_selected = session.selected_item_id == Some(item.id);
-                            let is_hovered = effective_hovered_id == Some(item.id);
-                            let is_dimmed = !visible_ids.contains(&item.id);
-                            if !is_selected && !is_hovered && is_dimmed == pass_dimmed && self.show_overlay {
-                                paint_item_polygon(
-                                    &painter,
-                                    item,
-                                    false,
-                                    false,
-                                    is_dimmed,
-                                    reveal,
-                                    pal,
-                                    &to_screen,
-                                );
-                            }
-                        }
-                    }
-
-                    // Deterministic badge placement across all visible non-dimmed items (hover/selection never shifts neighbors).
+                    // Compute deterministic badge positions for all revealed visible items BEFORE pointer hit-testing.
                     for (idx, item) in page.items.iter().enumerate() {
                         let Some(reveal) =
                             live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
                         else {
                             continue;
                         };
-                        let is_selected = session.selected_item_id == Some(item.id);
-                        let is_hovered = effective_hovered_id == Some(item.id);
+                        let is_selected = initial_selected_set.contains(&item.id);
                         let is_dimmed = !visible_ids.contains(&item.id);
-                        if !self.show_overlay && !is_selected && !is_hovered {
+                        if !self.show_overlay && !is_selected {
                             continue;
                         }
                         if is_dimmed {
-                            if is_selected || is_hovered {
-                                deferred_dimmed_focus.push((idx, item, is_selected, is_hovered, reveal));
+                            if is_selected {
+                                deferred_dimmed.push((idx, item, reveal));
                             }
                             continue;
                         }
@@ -3269,17 +3386,18 @@ impl FastOcrApp {
                         for seg in layout.leader_pts.windows(2) {
                             placed_leaders.push((seg[0], seg[1]));
                         }
+                        hit_entries.push((item.id, screen_box, layout.badge_rect));
                         prepared.push(PreparedOverlay {
-                            item,
-                            selected: is_selected,
-                            hovered: is_hovered,
+                            item: item.clone(),
+                            dimmed: false,
                             reveal,
+                            screen_box,
                             layout,
                             galley,
                             color: pal.status_fg(item.status),
                         });
                     }
-                    for (idx, item, is_selected, is_hovered, reveal) in deferred_dimmed_focus {
+                    for (idx, item, reveal) in deferred_dimmed {
                         if let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon) {
                             let screen_box =
                                 Rect::from_min_max(to_screen(min_x, min_y), to_screen(max_x, max_y));
@@ -3303,20 +3421,206 @@ impl FastOcrApp {
                             for seg in layout.leader_pts.windows(2) {
                                 placed_leaders.push((seg[0], seg[1]));
                             }
+                            hit_entries.push((item.id, screen_box, layout.badge_rect));
                             prepared.push(PreparedOverlay {
-                                item,
-                                selected: is_selected,
-                                hovered: is_hovered,
+                                item: item.clone(),
+                                dimmed: true,
                                 reveal,
+                                screen_box,
                                 layout,
                                 galley,
                                 color: pal.status_fg(item.status),
                             });
                         }
                     }
+                }
+
+                // Handle Ctrl+Drag marquee start / update / commit and click / Ctrl+Click selection.
+                if marquee_starting {
+                    let origin = ui
+                        .input(|i| i.pointer.press_origin())
+                        .or_else(|| response.interact_pointer_pos())
+                        .or_else(|| response.hover_pos())
+                        .unwrap_or(avail_rect.center());
+                    let cur = response
+                        .interact_pointer_pos()
+                        .or_else(|| response.hover_pos())
+                        .unwrap_or(origin);
+                    self.marquee_drag = Some((origin, cur, shift_down));
+                }
+
+                if let Some((start, prev_cur, additive)) = self.marquee_drag {
+                    let cur = response
+                        .interact_pointer_pos()
+                        .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                        .unwrap_or(prev_cur);
+                    let released =
+                        response.drag_stopped() || !ui.input(|i| i.pointer.primary_down());
+                    if released {
+                        self.marquee_drag = None;
+                        let mrect = Rect::from_two_pos(start, cur);
+                        if mrect.width() >= 4.0 || mrect.height() >= 4.0 {
+                            let hits = markings_in_marquee(mrect, &hit_entries);
+                            let count = hits.len();
+                            if let Some(session) = self.session.as_mut() {
+                                session.set_selected_items(hits, additive);
+                            }
+                            self.draft_key = None;
+                            self.scroll_list_to_selected = true;
+                            self.sidebar_tab = SidebarTab::Review;
+                            self.status_message = if count > 0 {
+                                format!("영역 드래그로 마킹 {count}건 선택")
+                            } else {
+                                "선택 영역 안에 마킹이 없습니다.".to_owned()
+                            };
+                        } else {
+                            let hit_id = hit_test_screen_markings(cur, &hit_entries).or_else(|| {
+                                let ix = (cur.x - img_rect.min.x) / self.zoom;
+                                let iy = (cur.y - img_rect.min.y) / self.zoom;
+                                self.session.as_ref()?.hit_test_item(page_idx, ix, iy)
+                            });
+                            if let Some(hit_id) = hit_id
+                                && let Some(session) = self.session.as_mut()
+                            {
+                                session.toggle_item_selection(hit_id);
+                                self.draft_key = None;
+                                self.scroll_list_to_selected = true;
+                                self.sidebar_tab = SidebarTab::Review;
+                            }
+                        }
+                    } else {
+                        self.marquee_drag = Some((start, cur, additive));
+                    }
+                } else if response.clicked()
+                    && !self.is_busy()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let hit_id = hit_test_screen_markings(pos, &hit_entries).or_else(|| {
+                        let ix = (pos.x - img_rect.min.x) / self.zoom;
+                        let iy = (pos.y - img_rect.min.y) / self.zoom;
+                        self.session.as_ref()?.hit_test_item(page_idx, ix, iy)
+                    });
+                    if let Some(hit_id) = hit_id {
+                        if let Some(session) = self.session.as_mut() {
+                            if ctrl_down {
+                                session.toggle_item_selection(hit_id);
+                            } else {
+                                session.select_single_item(Some(hit_id));
+                            }
+                        }
+                        self.draft_key = None;
+                        self.scroll_list_to_selected = true;
+                        self.sidebar_tab = SidebarTab::Review;
+                    } else if !ctrl_down
+                        && let Some(session) = self.session.as_mut()
+                        && session.selected_count() > 0
+                    {
+                        session.clear_selection();
+                        self.draft_key = None;
+                        self.loupe_cache = None;
+                    }
+                }
+
+                let hovered_canvas_item_id = if self.marquee_drag.is_some() {
+                    None
+                } else {
+                    response.hover_pos().and_then(|pos| {
+                        hit_test_screen_markings(pos, &hit_entries).or_else(|| {
+                            let ix = (pos.x - img_rect.min.x) / self.zoom;
+                            let iy = (pos.y - img_rect.min.y) / self.zoom;
+                            self.session.as_ref()?.hit_test_item(page_idx, ix, iy)
+                        })
+                    })
+                };
+                let effective_hovered_id = hovered_canvas_item_id.or(self.hovered_list_item_id);
+                let mut hovered_tooltip: Option<(String, String, Option<f32>)> = None;
+
+                let marquee_preview_rect = self
+                    .marquee_drag
+                    .map(|(start, cur, _)| Rect::from_two_pos(start, cur));
+                let marquee_preview_hits: Vec<usize> = marquee_preview_rect
+                    .map(|r| markings_in_marquee(r, &hit_entries))
+                    .unwrap_or_default();
+                let marquee_preview_set: HashSet<usize> =
+                    marquee_preview_hits.iter().copied().collect();
+
+                if let Some(session) = self.session.as_ref()
+                    && let Some(page) = session.document.pages.get(page_idx)
+                {
+                    let selected_ids_now: HashSet<usize> = session
+                        .selected_ids_sorted()
+                        .into_iter()
+                        .chain(marquee_preview_set.iter().copied())
+                        .collect();
+                    let visible_ids: HashSet<usize> = session
+                        .visible_items_filtered(page_idx, &self.search_query)
+                        .into_iter()
+                        .map(|it| it.id)
+                        .collect();
+
+                    if self.spotlight_selected
+                        && self.show_overlay
+                        && self.marquee_drag.is_none()
+                        && selected_ids_now.len() == 1
+                        && let Some(sel_item) = session.selected_item()
+                        && live_reveal_progress(&self.item_arrivals, page_idx, sel_item.id, now)
+                            .is_some()
+                        && let Some((bx0, by0, bx1, by1)) = finite_bbox(&sel_item.polygon)
+                    {
+                        let focus_screen =
+                            Rect::from_min_max(to_screen(bx0, by0), to_screen(bx1, by1));
+                        paint_spotlight_dim(&painter, img_rect, focus_screen, pal.dim_overlay);
+                    }
+
+                    if let Some(hid) = hovered_canvas_item_id
+                        && let Some(hitem) = page.items.iter().find(|it| it.id == hid)
+                    {
+                        let conf = match (hitem.detection_confidence, hitem.recognition_confidence)
+                        {
+                            (Some(d), Some(r)) if d.is_finite() && r.is_finite() => Some(d.min(r)),
+                            _ => None,
+                        };
+                        hovered_tooltip = Some((
+                            hitem
+                                .raw_text
+                                .clone()
+                                .unwrap_or_else(|| "(빈 값)".to_owned()),
+                            hitem.gauge.clone().unwrap_or_else(|| "미할당".to_owned()),
+                            conf,
+                        ));
+                    }
+
+                    // Layer 1: Polygons (dimmed items + normal non-selected/non-hovered items).
+                    for pass_dimmed in [true, false] {
+                        for item in &page.items {
+                            let Some(reveal) =
+                                live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
+                            else {
+                                continue;
+                            };
+                            let is_selected = selected_ids_now.contains(&item.id);
+                            let is_hovered = effective_hovered_id == Some(item.id);
+                            let is_dimmed = !visible_ids.contains(&item.id);
+                            if !is_selected && !is_hovered && is_dimmed == pass_dimmed && self.show_overlay {
+                                paint_item_polygon(
+                                    &painter,
+                                    item,
+                                    false,
+                                    false,
+                                    is_dimmed,
+                                    reveal,
+                                    pal,
+                                    &to_screen,
+                                );
+                            }
+                        }
+                    }
 
                     // Layer 2: Normal CAD leader lines underneath ALL badges.
-                    for entry in prepared.iter().filter(|e| !e.selected && !e.hovered) {
+                    for entry in prepared.iter().filter(|e| {
+                        !selected_ids_now.contains(&e.item.id)
+                            && effective_hovered_id != Some(e.item.id)
+                    }) {
                         paint_item_leader(
                             &painter,
                             &entry.layout.leader_pts,
@@ -3327,7 +3631,10 @@ impl FastOcrApp {
                         );
                     }
                     // Layer 3: Normal pill badges cleanly above all leaders.
-                    for entry in prepared.iter().filter(|e| !e.selected && !e.hovered) {
+                    for entry in prepared.iter().filter(|e| {
+                        !selected_ids_now.contains(&e.item.id)
+                            && effective_hovered_id != Some(e.item.id)
+                    }) {
                         paint_item_badge(
                             &painter,
                             entry.layout.badge_rect,
@@ -3341,17 +3648,23 @@ impl FastOcrApp {
                     // Layer 4: Hovered, then Selected items (polygon + leader + badge) crisp on top.
                     for pass_selected in [false, true] {
                         for entry in prepared.iter().filter(|e| {
+                            let is_sel = selected_ids_now.contains(&e.item.id);
+                            let is_hov = effective_hovered_id == Some(e.item.id);
                             if pass_selected {
-                                e.selected
+                                is_sel
                             } else {
-                                e.hovered && !e.selected
+                                is_hov && !is_sel
                             }
                         }) {
+                            let is_sel = selected_ids_now.contains(&entry.item.id);
+                            let is_hov = effective_hovered_id == Some(entry.item.id);
+                            let _ = entry.screen_box;
+                            let _ = entry.dimmed;
                             paint_item_polygon(
                                 &painter,
-                                entry.item,
-                                entry.selected,
-                                entry.hovered,
+                                &entry.item,
+                                is_sel,
+                                is_hov,
                                 false,
                                 entry.reveal,
                                 pal,
@@ -3361,8 +3674,8 @@ impl FastOcrApp {
                                 &painter,
                                 &entry.layout.leader_pts,
                                 entry.color,
-                                entry.selected,
-                                entry.hovered,
+                                is_sel,
+                                is_hov,
                                 entry.reveal,
                             );
                             paint_item_badge(
@@ -3370,11 +3683,15 @@ impl FastOcrApp {
                                 entry.layout.badge_rect,
                                 Arc::clone(&entry.galley),
                                 entry.color,
-                                entry.selected,
+                                is_sel,
                                 entry.reveal,
                                 pal,
                             );
                         }
+                    }
+
+                    if let Some(mrect) = marquee_preview_rect {
+                        paint_marquee_box(&painter, mrect, marquee_preview_hits.len(), pal);
                     }
                 }
 
@@ -3481,6 +3798,55 @@ impl FastOcrApp {
                         Color32::WHITE,
                     );
                 }
+
+                // Floating top-left action bar whenever markings are selected (outside scan HUD).
+                let selected_count = self.session.as_ref().map_or(0, |s| s.selected_count());
+                if !self.is_busy() && self.scan_hud.is_none() && selected_count > 0 {
+                    let mut bar_delete = false;
+                    let mut bar_clear = false;
+                    Area::new(Id::unique("canvas_selection_bar"))
+                        .order(Order::Foreground)
+                        .fixed_pos(Pos2::new(avail_rect.min.x + 12.0, avail_rect.min.y + 12.0))
+                        .show(ui.ctx(), |ui| {
+                            Frame::NONE
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.5, pal.selected))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("선택 {selected_count}건"))
+                                                .strong()
+                                                .size(12.5)
+                                                .color(pal.selected),
+                                        );
+                                        if ui
+                                            .add(Button::new(
+                                                RichText::new("선택 삭제 (Del)")
+                                                    .strong()
+                                                    .size(12.0)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(pal.danger))
+                                            .clicked()
+                                        {
+                                            bar_delete = true;
+                                        }
+                                        if ui.small_button("해제").clicked() {
+                                            bar_clear = true;
+                                        }
+                                    });
+                                });
+                        });
+                    if bar_delete {
+                        self.request_delete_selected();
+                    } else if bar_clear && let Some(session) = self.session.as_mut() {
+                        session.clear_selection();
+                        self.draft_key = None;
+                        self.loupe_cache = None;
+                    }
+                }
             });
     }
 
@@ -3543,7 +3909,13 @@ impl FastOcrApp {
                                 ("H", "선택 치수 집중 강조(주변 어둡게) 전환"),
                                 ("T", "도면 배지에 인식 원문 함께 표시 전환"),
                                 ("V", "도면 위 마킹/배지 표시 전환"),
-                                ("마우스 휠 / 드래그 / 더블클릭", "줌 / 팬 / 화면 맞춤(0)"),
+                                ("클릭 / Ctrl+클릭", "우측 도면 마킹 선택 / 다중 토글"),
+                                ("Ctrl + 드래그", "우측 도면 영역 다중 선택 (+Shift 추가)"),
+                                ("Delete / Backspace", "선택된 마킹 삭제 (확인 팝업)"),
+                                (
+                                    "마우스 휠 / 드래그 / 더블클릭",
+                                    "줌(1%) / 팬 / 화면 맞춤(0)",
+                                ),
                             ] {
                                 ui.label(RichText::new(key).strong().monospace().color(pal.accent));
                                 ui.label(desc);
@@ -3559,6 +3931,83 @@ impl FastOcrApp {
                     );
                 });
             self.show_help_modal = open;
+        }
+
+        if let Some(prompt) = self.confirm_delete_modal.clone() {
+            let count = prompt.item_ids.len();
+            let mut action = None;
+            egui::Window::new("마킹 삭제 확인")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!("선택한 마킹 {count}건을 삭제하시겠습니까?"))
+                            .strong()
+                            .size(13.5),
+                    );
+                    ui.add_space(6.0);
+                    Frame::NONE
+                        .fill(pal.surface_subtle)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(280.0);
+                            for line in &prompt.preview_lines {
+                                ui.label(RichText::new(line).monospace().size(11.5));
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("삭제된 마킹은 내보내기(PNG·CSV·JSON)에서도 제외됩니다.")
+                            .size(12.0)
+                            .color(pal.muted),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(format!("삭제 ({count}건)"))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(pal.danger),
+                            )
+                            .clicked()
+                        {
+                            action = Some(true);
+                        }
+                        if ui.button("취소 (Esc)").clicked() {
+                            action = Some(false);
+                        }
+                    });
+                });
+            match action {
+                Some(true) => {
+                    if let Some(session) = self.session.as_mut() {
+                        let removed = session.delete_items(prompt.page_idx, &prompt.item_ids);
+                        for id in &prompt.item_ids {
+                            self.item_arrivals.remove(&(prompt.page_idx, *id));
+                        }
+                        self.loupe_cache = None;
+                        self.draft_key = None;
+                        logger::log_info(&format!(
+                            "마킹 삭제 완료: page={} | removed={} | ids={:?}",
+                            prompt.page_idx + 1,
+                            removed,
+                            prompt.item_ids
+                        ));
+                        self.status_message = format!("선택된 마킹 {removed}건을 삭제했습니다.");
+                    }
+                    self.confirm_delete_modal = None;
+                }
+                Some(false) => {
+                    self.confirm_delete_modal = None;
+                }
+                None => {}
+            }
         }
 
         if self.confirm_close_modal {

@@ -884,3 +884,53 @@ fn recognize_page_streaming_emits_live_batches_matching_final_ids_and_respects_t
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_selection_toggle_marquee_set_and_delete_items() {
+    let dir = fresh_temp_dir("multi-del");
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let tiff_path = dir.join("multi.tif");
+    write_two_page_tiff(&tiff_path);
+
+    let mut session =
+        ReviewSession::from_tiff(&tiff_path, rules_path, &rules, &MockEngine::new()).unwrap();
+    assert_eq!(session.selected_count(), 1);
+    assert_eq!(session.selected_ids_sorted(), vec![1]);
+
+    // Ctrl+Click toggle adds #2 and removes #1 when toggled again.
+    session.toggle_item_selection(2);
+    assert_eq!(session.selected_ids_sorted(), vec![1, 2]);
+    assert!(session.is_item_selected(1));
+    assert!(session.is_item_selected(2));
+
+    session.toggle_item_selection(1);
+    assert_eq!(session.selected_ids_sorted(), vec![2]);
+    assert_eq!(session.selected_item_id, Some(2));
+
+    // Marquee replace & additive
+    session.set_selected_items([1, 3], false);
+    assert_eq!(session.selected_ids_sorted(), vec![1, 3]);
+    session.set_selected_items([2], true);
+    assert_eq!(session.selected_ids_sorted(), vec![1, 2, 3]);
+
+    // Delete #1 and #3 -> #2 stays with original ID = 2, dirty = true, selection cleaned up.
+    assert!(!session.dirty);
+    let removed = session.delete_items(0, &[1, 3, 999]);
+    assert_eq!(removed, 2);
+    assert!(session.dirty);
+    let remaining_ids: Vec<usize> = session.document.pages[0]
+        .items
+        .iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(remaining_ids, vec![2]);
+    assert_eq!(session.selected_ids_sorted(), vec![2]);
+    assert_eq!(session.selected_item_id, Some(2));
+
+    session.clear_selection();
+    assert_eq!(session.selected_count(), 0);
+    assert_eq!(session.selected_item_id, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}

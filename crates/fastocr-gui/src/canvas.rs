@@ -1049,6 +1049,63 @@ fn nearest_point_on_rect(pos: Pos2, rect: Rect) -> Pos2 {
     )
 }
 
+/// Hit-test screen coordinates against `(item_id, screen_box, badge_rect)` in draw order:
+/// badges have priority (topmost wins), then smallest matching dimension `screen_box`.
+pub fn hit_test_screen_markings(pos: Pos2, entries: &[(usize, Rect, Rect)]) -> Option<usize> {
+    if !pos.x.is_finite() || !pos.y.is_finite() {
+        return None;
+    }
+    for &(id, _, badge_rect) in entries.iter().rev() {
+        if badge_rect.expand(3.0).contains(pos) {
+            return Some(id);
+        }
+    }
+    let mut best: Option<(f32, usize)> = None;
+    for &(id, screen_box, _) in entries {
+        if screen_box.expand(6.0).contains(pos) {
+            let area = screen_box.width().max(1.0) * screen_box.height().max(1.0);
+            if best.is_none_or(|(best_area, _)| area < best_area) {
+                best = Some((area, id));
+            }
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Collect unique `item_id`s whose `screen_box` or `badge_rect` intersects `marquee`.
+pub fn markings_in_marquee(marquee: Rect, entries: &[(usize, Rect, Rect)]) -> Vec<usize> {
+    let mut hits = Vec::new();
+    for &(id, screen_box, badge_rect) in entries {
+        if (screen_box.intersects(marquee) || badge_rect.intersects(marquee)) && !hits.contains(&id)
+        {
+            hits.push(id);
+        }
+    }
+    hits
+}
+
+/// Paint a crisp marquee multi-selection rectangle with a live item count badge.
+pub fn paint_marquee_box(painter: &egui::Painter, marquee: Rect, hit_count: usize, pal: Palette) {
+    if !marquee.is_positive() {
+        return;
+    }
+    let fill =
+        Color32::from_rgba_unmultiplied(pal.selected.r(), pal.selected.g(), pal.selected.b(), 38);
+    painter.rect_filled(marquee, CornerRadius::same(2), fill);
+    painter.rect_stroke(
+        marquee,
+        CornerRadius::same(2),
+        Stroke::new(1.8, pal.selected),
+        StrokeKind::Outside,
+    );
+    let label = format!("선택 {hit_count}건");
+    let galley = painter.layout_no_wrap(label, FontId::proportional(11.5), Color32::WHITE);
+    let size = galley.size() + Vec2::new(10.0, 4.0);
+    let pill = Rect::from_min_size(Pos2::new(marquee.max.x + 4.0, marquee.max.y + 4.0), size);
+    painter.rect_filled(pill, CornerRadius::same(4), pal.selected);
+    painter.galley(pill.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+}
+
 pub fn format_overlay_label(item: &AnnotationItem, show_text_with_gauge: bool) -> String {
     let gauge_part = match (item.gauge.as_deref(), item.status) {
         (Some(g), InspectionStatus::Auto) => g.to_owned(),
@@ -1217,5 +1274,48 @@ mod tests {
         let huge = RgbImage::from_pixel(1200, 600, Rgb([10, 20, 30]));
         let capped = make_display_texture_image(&huge, 400);
         assert_eq!(capped.resolution(), [400, 200]);
+    }
+
+    #[test]
+    fn screen_hit_test_prefers_badge_and_matches_small_screen_boxes() {
+        let small = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(40.0, 20.0));
+        let outer = Rect::from_min_size(Pos2::new(90.0, 90.0), Vec2::new(120.0, 60.0));
+        let badge1 = Rect::from_min_size(Pos2::new(250.0, 80.0), Vec2::new(60.0, 22.0));
+        let badge2 = Rect::from_min_size(Pos2::new(180.0, 170.0), Vec2::new(60.0, 22.0));
+        let entries = vec![(1, outer, badge1), (2, small, badge2)];
+
+        // Clicking badge1 hits #1 directly even though outside outer polygon.
+        assert_eq!(hit_test_screen_markings(badge1.center(), &entries), Some(1));
+        // Clicking inside overlap prefers smaller box (#2).
+        assert_eq!(hit_test_screen_markings(small.center(), &entries), Some(2));
+        // Clicking far away hits nothing.
+        assert_eq!(
+            hit_test_screen_markings(Pos2::new(500.0, 500.0), &entries),
+            None
+        );
+    }
+
+    #[test]
+    fn marquee_selection_collects_items_hitting_either_box_or_badge() {
+        let entries = vec![
+            (
+                1,
+                Rect::from_min_size(Pos2::new(50.0, 50.0), Vec2::new(40.0, 20.0)),
+                Rect::from_min_size(Pos2::new(50.0, 15.0), Vec2::new(60.0, 20.0)),
+            ),
+            (
+                2,
+                Rect::from_min_size(Pos2::new(200.0, 200.0), Vec2::new(40.0, 20.0)),
+                Rect::from_min_size(Pos2::new(260.0, 180.0), Vec2::new(60.0, 20.0)),
+            ),
+            (
+                3,
+                Rect::from_min_size(Pos2::new(500.0, 500.0), Vec2::new(40.0, 20.0)),
+                Rect::from_min_size(Pos2::new(560.0, 500.0), Vec2::new(60.0, 20.0)),
+            ),
+        ];
+        // Marquee covers box #1 and badge #2 (misses #3 completely).
+        let marquee = Rect::from_min_max(Pos2::new(40.0, 45.0), Pos2::new(270.0, 190.0));
+        assert_eq!(markings_in_marquee(marquee, &entries), vec![1, 2]);
     }
 }

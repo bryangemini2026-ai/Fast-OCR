@@ -1,5 +1,6 @@
 //! Headless inspection session state shared between the GUI and CI tests.
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     path::{Path, PathBuf},
     sync::Arc,
@@ -79,6 +80,7 @@ pub struct ReviewSession {
     pub available_gauges: Vec<String>,
     pub current_page_idx: usize,
     pub selected_item_id: Option<usize>,
+    pub selected_item_ids: BTreeSet<usize>,
     pub filter: StatusFilter,
     pub dirty: bool,
 }
@@ -373,6 +375,7 @@ impl ReviewSession {
             available_gauges: rules.configured_gauges(),
             current_page_idx: 0,
             selected_item_id: None,
+            selected_item_ids: BTreeSet::new(),
             filter: StatusFilter::All,
             dirty: false,
         })
@@ -391,6 +394,7 @@ impl ReviewSession {
             *slot = page_annotation;
             if page_idx == self.current_page_idx && self.selected_item_id.is_none() {
                 self.selected_item_id = first_selectable_id(&self.document, page_idx);
+                self.selected_item_ids = self.selected_item_id.into_iter().collect();
             }
         }
     }
@@ -441,6 +445,7 @@ impl ReviewSession {
             available_gauges: rules.configured_gauges(),
             current_page_idx: 0,
             selected_item_id: initial_selected,
+            selected_item_ids: initial_selected.into_iter().collect(),
             filter: StatusFilter::All,
             dirty: false,
         })
@@ -469,6 +474,7 @@ impl ReviewSession {
             available_gauges: rules.configured_gauges(),
             current_page_idx: 0,
             selected_item_id: initial_selected,
+            selected_item_ids: initial_selected.into_iter().collect(),
             filter: StatusFilter::All,
             dirty: false,
         })
@@ -649,7 +655,102 @@ impl ReviewSession {
         if page_idx < self.document.pages.len() {
             self.current_page_idx = page_idx;
             self.selected_item_id = first_selectable_id(&self.document, page_idx);
+            self.selected_item_ids = self.selected_item_id.into_iter().collect();
         }
+    }
+
+    pub fn is_item_selected(&self, item_id: usize) -> bool {
+        self.selected_item_ids.contains(&item_id) || self.selected_item_id == Some(item_id)
+    }
+
+    pub fn selected_ids_sorted(&self) -> Vec<usize> {
+        let Some(page) = self.current_page() else {
+            return Vec::new();
+        };
+        let mut combined = self.selected_item_ids.clone();
+        if let Some(id) = self.selected_item_id {
+            combined.insert(id);
+        }
+        combined
+            .into_iter()
+            .filter(|id| page.items.iter().any(|it| it.id == *id))
+            .collect()
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected_ids_sorted().len()
+    }
+
+    pub fn select_single_item(&mut self, item_id: Option<usize>) {
+        self.selected_item_ids.clear();
+        self.selected_item_id = item_id;
+        if let Some(id) = item_id {
+            self.selected_item_ids.insert(id);
+        }
+    }
+
+    pub fn toggle_item_selection(&mut self, item_id: usize) {
+        if let Some(primary) = self.selected_item_id {
+            self.selected_item_ids.insert(primary);
+        }
+        if !self.selected_item_ids.remove(&item_id) {
+            self.selected_item_ids.insert(item_id);
+            self.selected_item_id = Some(item_id);
+        } else {
+            self.selected_item_id = self.selected_item_ids.iter().next_back().copied();
+        }
+    }
+
+    pub fn set_selected_items(&mut self, ids: impl IntoIterator<Item = usize>, additive: bool) {
+        if additive {
+            if let Some(primary) = self.selected_item_id {
+                self.selected_item_ids.insert(primary);
+            }
+        } else {
+            self.selected_item_ids.clear();
+        }
+        let mut last = None;
+        for id in ids {
+            self.selected_item_ids.insert(id);
+            last = Some(id);
+        }
+        self.selected_item_id = if additive {
+            last.or(self.selected_item_id)
+                .filter(|id| self.selected_item_ids.contains(id))
+                .or_else(|| self.selected_item_ids.iter().next_back().copied())
+        } else {
+            last
+        };
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_item_ids.clear();
+        self.selected_item_id = None;
+    }
+
+    pub fn delete_items(&mut self, page_idx: usize, ids: &[usize]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let del_set: BTreeSet<usize> = ids.iter().copied().collect();
+        let Some(page) = self.document.pages.get_mut(page_idx) else {
+            return 0;
+        };
+        let before = page.items.len();
+        page.items.retain(|it| !del_set.contains(&it.id));
+        let removed = before.saturating_sub(page.items.len());
+        if removed > 0 {
+            self.dirty = true;
+            if page_idx == self.current_page_idx {
+                self.selected_item_ids.retain(|id| !del_set.contains(id));
+                if self.selected_item_id.is_some_and(|id| {
+                    del_set.contains(&id) || !self.selected_item_ids.contains(&id)
+                }) {
+                    self.selected_item_id = self.selected_item_ids.iter().next_back().copied();
+                }
+            }
+        }
+        removed
     }
 
     pub fn selected_item(&self) -> Option<&AnnotationItem> {
