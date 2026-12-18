@@ -74,6 +74,7 @@ fn run() -> Result<()> {
         viewport: ViewportBuilder::default()
             .with_title(title.clone())
             .with_inner_size([1440.0, 900.0])
+            .with_maximized(true)
             .with_min_inner_size([1024.0, 660.0])
             .with_icon(Arc::new(build_app_icon())),
         ..Default::default()

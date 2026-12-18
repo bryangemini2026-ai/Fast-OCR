@@ -326,52 +326,145 @@ impl PageRevealAnim {
     }
 }
 
-/// Paint a lightweight sweeping CAD scanline across `img_rect` while OCR is running on this page.
+/// Paint a cyberpunk-style scan effect (neon beam, glow trail, local grid, HUD brackets and
+/// readout) across `img_rect` while OCR is running on this page. Cheap: a few dozen shapes.
 pub fn paint_scanline_overlay(
     painter: &egui::Painter,
     img_rect: Rect,
     time_sec: f64,
-    accent: Color32,
+    _accent: Color32,
 ) {
     if !img_rect.is_positive() {
         return;
     }
-    let phase = ((time_sec % 1.4) / 1.4) as f32;
-    let scan_y = img_rect.min.y + img_rect.height() * phase;
+    let cyan = |a: u8| Color32::from_rgba_unmultiplied(0, 255, 230, a);
+    let magenta = |a: u8| Color32::from_rgba_unmultiplied(255, 30, 200, a);
 
+    const PERIOD: f64 = 2.2;
+    let phase = ((time_sec % PERIOD) / PERIOD) as f32;
+    let scan_y = img_rect.min.y + img_rect.height() * phase;
+    let pulse = 0.5 + 0.5 * (time_sec * 9.0).sin() as f32;
+
+    // Neon frame, with a faint magenta outer echo.
     painter.rect_stroke(
         img_rect.expand(1.0),
         CornerRadius::ZERO,
-        Stroke::new(
-            2.0,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150),
-        ),
+        Stroke::new(2.0, cyan(110 + (pulse * 90.0) as u8)),
+        StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        img_rect.expand(5.0),
+        CornerRadius::ZERO,
+        Stroke::new(1.0, magenta(60)),
         StrokeKind::Outside,
     );
 
-    let trail_h = 34.0_f32.min(img_rect.height() * 0.25);
-    let band_top = (scan_y - trail_h).max(img_rect.min.y);
-    let band_rect = Rect::from_min_max(
-        Pos2::new(img_rect.min.x, band_top),
-        Pos2::new(img_rect.max.x, scan_y),
-    );
-    if band_rect.is_positive() {
-        painter.rect_filled(
-            band_rect,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
-        );
+    // Glow trail behind the beam: stacked bands fading upward.
+    let trail_h = 120.0_f32.min(img_rect.height() * 0.3);
+    const BANDS: usize = 12;
+    for i in 0..BANDS {
+        let t0 = i as f32 / BANDS as f32;
+        let t1 = (i + 1) as f32 / BANDS as f32;
+        let top = (scan_y - trail_h * t1).max(img_rect.min.y);
+        let bot = (scan_y - trail_h * t0).max(img_rect.min.y);
+        if bot > top {
+            let alpha = (70.0 * (1.0 - t0).powi(2)) as u8;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(img_rect.min.x, top),
+                    Pos2::new(img_rect.max.x, bot),
+                ),
+                CornerRadius::ZERO,
+                cyan(alpha),
+            );
+        }
     }
 
+    // Digital grid revealed only near the beam.
+    let grid_h = 90.0_f32;
+    let g_top = (scan_y - grid_h).max(img_rect.min.y);
+    let g_bot = (scan_y + grid_h * 0.4).min(img_rect.max.y);
+    let step = (img_rect.width() / 28.0).clamp(14.0, 64.0);
+    let mut x = img_rect.min.x;
+    while x <= img_rect.max.x {
+        painter.line_segment(
+            [Pos2::new(x, g_top), Pos2::new(x, g_bot)],
+            Stroke::new(1.0, cyan(34)),
+        );
+        x += step;
+    }
+    let mut y = img_rect.min.y + ((g_top - img_rect.min.y) / step).floor() * step;
+    while y <= g_bot {
+        if y >= g_top {
+            painter.line_segment(
+                [Pos2::new(img_rect.min.x, y), Pos2::new(img_rect.max.x, y)],
+                Stroke::new(1.0, cyan(34)),
+            );
+        }
+        y += step;
+    }
+
+    // Beam: magenta halo, cyan glow, white-hot core.
+    let beam = |dy: f32, w: f32, c: Color32| {
+        painter.line_segment(
+            [
+                Pos2::new(img_rect.min.x, scan_y + dy),
+                Pos2::new(img_rect.max.x, scan_y + dy),
+            ],
+            Stroke::new(w, c),
+        );
+    };
+    beam(0.0, 9.0, cyan(40));
+    beam(0.0, 5.0, cyan(90));
+    beam(-3.0, 1.5, magenta(190));
+    beam(0.0, 2.0, Color32::WHITE);
+
+    // Vertical secondary beam sweeping horizontally (slower), forming a targeting crosshair.
+    let vphase = ((time_sec % (PERIOD * 1.7)) / (PERIOD * 1.7)) as f32;
+    let scan_x = img_rect.min.x + img_rect.width() * vphase;
     painter.line_segment(
         [
-            Pos2::new(img_rect.min.x, scan_y),
-            Pos2::new(img_rect.max.x, scan_y),
+            Pos2::new(scan_x, img_rect.min.y),
+            Pos2::new(scan_x, img_rect.max.y),
         ],
-        Stroke::new(2.2, accent),
+        Stroke::new(1.0, magenta(110)),
+    );
+    painter.circle_stroke(
+        Pos2::new(scan_x, scan_y),
+        6.0 + pulse * 4.0,
+        Stroke::new(1.5, Color32::WHITE),
+    );
+
+    // HUD corner brackets.
+    let arm = 28.0_f32
+        .min(img_rect.width() * 0.2)
+        .min(img_rect.height() * 0.2);
+    let hud = Stroke::new(3.0, cyan(230));
+    for (corner, dx, dy) in [
+        (img_rect.left_top(), 1.0, 1.0),
+        (img_rect.right_top(), -1.0, 1.0),
+        (img_rect.left_bottom(), 1.0, -1.0),
+        (img_rect.right_bottom(), -1.0, -1.0),
+    ] {
+        painter.line_segment([corner, corner + Vec2::new(arm * dx, 0.0)], hud);
+        painter.line_segment([corner, corner + Vec2::new(0.0, arm * dy)], hud);
+    }
+
+    // Readout next to the beam.
+    let label_pos = Pos2::new(
+        (img_rect.min.x + 12.0).min(img_rect.max.x),
+        (scan_y + 6.0)
+            .min(img_rect.max.y - 16.0)
+            .max(img_rect.min.y),
+    );
+    painter.text(
+        label_pos,
+        egui::Align2::LEFT_TOP,
+        format!("SCANNING // {:03.0}%", phase * 100.0),
+        FontId::monospace(13.0),
+        cyan(235),
     );
 }
-
 /// Draw polygon highlight, selection corner brackets / hover crosshairs, leader line, and pill badge.
 #[expect(clippy::too_many_arguments)]
 pub fn paint_item_overlay(
