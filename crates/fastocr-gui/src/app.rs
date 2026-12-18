@@ -1,6 +1,8 @@
 //! CAD inspection workbench: all menus and review controls on the left, full-height live drawing canvas on the right.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -14,9 +16,9 @@ use std::{
 use eframe::{
     CreationContext,
     egui::{
-        self, Align, Align2, Area, Button, Color32, CornerRadius, FontData, FontDefinitions,
-        FontFamily, FontId, Frame, Grid, Id, Key, Layout, Margin, Modifiers, Order, Pos2,
-        ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
+        self, Align, Align2, Area, Button, Color32, ComboBox, CornerRadius, FontData,
+        FontDefinitions, FontFamily, FontId, Frame, Grid, Id, Key, Layout, Margin, Modifiers,
+        Order, Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
         TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
     },
 };
@@ -173,6 +175,8 @@ pub struct FastOcrApp {
     wheel_point_accum_y: f32,
     marquee_drag: Option<(Pos2, Pos2, bool)>,
     confirm_delete_modal: Option<DeleteConfirmPrompt>,
+    gauge_shortcuts: BTreeMap<String, char>,
+    recording_shortcut_gauge: Option<String>,
 }
 
 impl FastOcrApp {
@@ -200,6 +204,8 @@ impl FastOcrApp {
 
         let theme_mode = ThemeMode::Light;
         apply_theme(&cc.egui_ctx, theme_mode);
+
+        let initial_shortcuts = load_gauge_shortcuts(&shortcuts_config_path(&args.rules_path));
 
         let mut app = Self {
             rules_path: args.rules_path,
@@ -260,6 +266,8 @@ impl FastOcrApp {
             wheel_point_accum_y: 0.0,
             marquee_drag: None,
             confirm_delete_modal: None,
+            gauge_shortcuts: initial_shortcuts,
+            recording_shortcut_gauge: None,
         };
         app.refresh_settings_cache();
 
@@ -1267,6 +1275,83 @@ impl FastOcrApp {
         });
     }
 
+    fn configured_gauge_list(&self) -> Vec<String> {
+        let mut out = if let Some(s) = self.session.as_ref() {
+            s.available_gauges.clone()
+        } else if let Ok(gauges) = &self.cached_rules_preview {
+            gauges.clone()
+        } else {
+            Vec::new()
+        };
+        for fallback in ["R.G", "C.G", "3차원", "V.C", "줄자", "M.M"] {
+            if !out.iter().any(|g| g == fallback) {
+                out.push(fallback.to_owned());
+            }
+        }
+        out
+    }
+
+    fn format_gauge_with_shortcut(&self, gauge: &str) -> String {
+        match self.gauge_shortcuts.get(gauge) {
+            Some(ch) => format!("{gauge} ({ch})"),
+            None => gauge.to_owned(),
+        }
+    }
+
+    fn selected_common_gauge_label(&self) -> String {
+        let Some(session) = self.session.as_ref() else {
+            return "계측기 선택".to_owned();
+        };
+        let ids = session.selected_ids_sorted();
+        let Some(page) = session.current_page() else {
+            return "계측기 선택".to_owned();
+        };
+        let mut gauges = ids
+            .iter()
+            .filter_map(|id| page.items.iter().find(|it| it.id == *id))
+            .map(|it| it.gauge.as_deref());
+        let Some(first) = gauges.next() else {
+            return "계측기 선택".to_owned();
+        };
+        if gauges.all(|g| g == first) {
+            first.unwrap_or("미할당").to_owned()
+        } else {
+            "계측기 변경".to_owned()
+        }
+    }
+
+    fn apply_gauge_to_selected(&mut self, new_gauge: Option<String>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let page_idx = session.current_page_idx;
+        let ids = session.selected_ids_sorted();
+        if ids.is_empty() {
+            return;
+        }
+        let normalized = new_gauge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        for &id in &ids {
+            session.set_item_gauge(page_idx, id, normalized.clone());
+        }
+        self.custom_gauge_draft = normalized.clone().unwrap_or_default();
+        self.draft_key = None;
+        let label = normalized.as_deref().unwrap_or("미할당");
+        logger::log_info(&format!(
+            "계측기 변경 적용: page={} | count={} | gauge={label} | ids={ids:?}",
+            page_idx + 1,
+            ids.len()
+        ));
+        self.status_message = if ids.len() == 1 {
+            format!("항목 #{} 계측기 → {label}", ids[0])
+        } else {
+            format!("선택 {}건 계측기 → {label}", ids.len())
+        };
+    }
+
     fn jump_next_needs_review(&mut self) {
         let next = self.session.as_ref().and_then(|s| s.next_needs_review());
         if let Some((target_page, item_id)) = next
@@ -1318,6 +1403,9 @@ impl FastOcrApp {
     }
 
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
+        if self.sidebar_tab != SidebarTab::Settings {
+            self.recording_shortcut_gauge = None;
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close_unsaved
             && self.session.as_ref().is_some_and(|s| s.dirty)
@@ -1335,6 +1423,51 @@ impl FastOcrApp {
         });
         if let Some(first_path) = dropped.into_iter().next() {
             self.open_any_path(ctx, first_path);
+        }
+
+        if let Some(target_gauge) = self.recording_shortcut_gauge.clone() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.recording_shortcut_gauge = None;
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
+                assign_gauge_shortcut(&mut self.gauge_shortcuts, &target_gauge, None);
+                let path = shortcuts_config_path(&self.rules_path);
+                let known = self.configured_gauge_list();
+                if let Err(err) = save_gauge_shortcuts(&path, &self.gauge_shortcuts, &known) {
+                    self.set_error(err);
+                } else {
+                    self.status_message = format!("{target_gauge} 단축키를 해제했습니다.");
+                }
+                self.recording_shortcut_gauge = None;
+                return;
+            }
+            let no_mods =
+                ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command);
+            if no_mods {
+                let pressed_key =
+                    ctx.input(|i| SHORTCUT_KEYS.iter().copied().find(|&k| i.key_pressed(k)));
+                if let Some(key) = pressed_key
+                    && let Some(ch) = egui_key_to_shortcut_char(key)
+                {
+                    let displaced =
+                        assign_gauge_shortcut(&mut self.gauge_shortcuts, &target_gauge, Some(ch));
+                    let path = shortcuts_config_path(&self.rules_path);
+                    let known = self.configured_gauge_list();
+                    if let Err(err) = save_gauge_shortcuts(&path, &self.gauge_shortcuts, &known) {
+                        self.set_error(err);
+                    } else {
+                        self.status_message = match displaced {
+                            Some(prev) => {
+                                format!("{target_gauge} 단축키 → {ch} ({prev} 할당 해제됨)")
+                            }
+                            None => format!("{target_gauge} 단축키 → {ch} 저장 완료"),
+                        };
+                    }
+                    self.recording_shortcut_gauge = None;
+                }
+            }
+            return;
         }
 
         if self.is_busy()
@@ -1368,7 +1501,29 @@ impl FastOcrApp {
             return;
         }
 
-        if ctx.input(|i| i.key_pressed(Key::V)) {
+        let no_mods = ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command);
+        if no_mods
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.selected_count() > 0)
+        {
+            let matched_gauge = ctx.input(|i| {
+                SHORTCUT_KEYS.iter().copied().find_map(|k| {
+                    if i.key_pressed(k) {
+                        find_gauge_for_key(&self.gauge_shortcuts, k).map(str::to_owned)
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(gauge) = matched_gauge {
+                self.apply_gauge_to_selected(Some(gauge));
+                return;
+            }
+        }
+
+        if no_mods && ctx.input(|i| i.key_pressed(Key::O)) {
             self.show_overlay = !self.show_overlay;
         }
         if ctx.input(|i| i.key_pressed(Key::H)) {
@@ -1836,7 +1991,7 @@ impl FastOcrApp {
 
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.show_overlay, "마킹(V)");
+                    ui.checkbox(&mut self.show_overlay, "마킹(O)");
                     ui.checkbox(&mut self.spotlight_selected, "집중(H)");
                     ui.checkbox(&mut self.show_text_with_gauge, "원문(T)");
                     ui.checkbox(&mut self.enable_marking_animation, "애니메이션");
@@ -2259,6 +2414,8 @@ impl FastOcrApp {
         if selected_ids.len() > 1 {
             let mut request_del = false;
             let mut request_clear = false;
+            let mut batch_gauge: Option<Option<String>> = None;
+            let common_gauge_label = self.selected_common_gauge_label();
             let preview_labels: Vec<String> = self
                 .session
                 .as_ref()
@@ -2314,6 +2471,30 @@ impl FastOcrApp {
                         }
                     });
                     ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("계측기 변경:").size(12.0));
+                        ComboBox::from_id_salt("sidebar_multi_gauge_combo")
+                            .width(180.0)
+                            .selected_text(&common_gauge_label)
+                            .show_ui(ui, |ui| {
+                                for g in &available_gauges {
+                                    let label = self.format_gauge_with_shortcut(g);
+                                    if ui
+                                        .selectable_label(common_gauge_label == *g, label)
+                                        .clicked()
+                                    {
+                                        batch_gauge = Some(Some(g.clone()));
+                                    }
+                                }
+                                if ui
+                                    .selectable_label(common_gauge_label == "미할당", "(미할당)")
+                                    .clicked()
+                                {
+                                    batch_gauge = Some(None);
+                                }
+                            });
+                    });
+                    ui.add_space(6.0);
                     let del_btn = Button::new(
                         RichText::new(format!("선택 마킹 {}건 삭제 (Del)", selected_ids.len()))
                             .strong()
@@ -2326,6 +2507,9 @@ impl FastOcrApp {
                         request_del = true;
                     }
                 });
+            if let Some(new_gauge) = batch_gauge {
+                self.apply_gauge_to_selected(new_gauge);
+            }
             if request_del {
                 self.request_delete_selected();
             } else if request_clear && let Some(session) = self.session.as_mut() {
@@ -2569,11 +2753,35 @@ impl FastOcrApp {
                         }
 
                         ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("계측기:").size(12.0).color(pal.muted));
+                            let current_label = item.gauge.as_deref().unwrap_or("미할당");
+                            ComboBox::from_id_salt("sidebar_single_gauge_combo")
+                                .width(180.0)
+                                .selected_text(current_label)
+                                .show_ui(ui, |ui| {
+                                    for g in &available_gauges {
+                                        let active = item.gauge.as_deref() == Some(g.as_str());
+                                        let label = self.format_gauge_with_shortcut(g);
+                                        if ui.selectable_label(active, label).clicked() {
+                                            clicked_gauge = Some(Some(g.clone()));
+                                        }
+                                    }
+                                    if ui
+                                        .selectable_label(item.gauge.is_none(), "(미할당)")
+                                        .clicked()
+                                    {
+                                        clicked_gauge = Some(None);
+                                    }
+                                });
+                        });
+                        ui.add_space(3.0);
                         ui.horizontal_wrapped(|ui| {
                             for g in &available_gauges {
                                 let active = item.gauge.as_deref() == Some(g.as_str());
+                                let label = self.format_gauge_with_shortcut(g);
                                 let btn = Button::new(
-                                    RichText::new(g).strong().size(12.0).color(if active {
+                                    RichText::new(label).strong().size(12.0).color(if active {
                                         pal.accent_text
                                     } else {
                                         pal.text
@@ -2910,6 +3118,107 @@ impl FastOcrApp {
 
                 ui.add_space(8.0);
 
+                let shortcut_gauges = self.configured_gauge_list();
+                let mut record_target: Option<String> = None;
+                let mut clear_target: Option<String> = None;
+                let mut reset_shortcuts = false;
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("계측기 단축키 설정").strong().size(13.5));
+                        ui.label(
+                            RichText::new(
+                                "마킹 선택 후 지정 키를 누르면 해당 계측기로 즉시 변경됩니다.",
+                            )
+                            .size(11.5)
+                            .color(pal.muted),
+                        );
+                        ui.add_space(6.0);
+                        Grid::new("gauge_shortcut_grid")
+                            .num_columns(3)
+                            .spacing([8.0, 5.0])
+                            .show(ui, |ui| {
+                                for g in &shortcut_gauges {
+                                    ui.label(RichText::new(g).strong().size(12.5));
+                                    let recording = self.recording_shortcut_gauge.as_deref()
+                                        == Some(g.as_str());
+                                    let bound = self.gauge_shortcuts.get(g).copied();
+                                    let btn_label = if recording {
+                                        "키 입력... (Esc 취소)".to_owned()
+                                    } else if let Some(ch) = bound {
+                                        format!("[ {ch} ]")
+                                    } else {
+                                        "미지정".to_owned()
+                                    };
+                                    let btn = Button::new(
+                                        RichText::new(btn_label).monospace().size(12.0).color(
+                                            if recording { pal.accent_text } else { pal.text },
+                                        ),
+                                    )
+                                    .fill(if recording {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_subtle
+                                    })
+                                    .min_size(Vec2::new(120.0, 22.0));
+                                    if ui.add(btn).clicked() {
+                                        record_target = Some(g.clone());
+                                    }
+                                    if ui
+                                        .add_enabled(bound.is_some(), Button::new("해제"))
+                                        .clicked()
+                                    {
+                                        clear_target = Some(g.clone());
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("기본값 복원").clicked() {
+                                reset_shortcuts = true;
+                            }
+                            ui.label(
+                                RichText::new("설정 저장: gauge_shortcuts.json")
+                                    .size(11.0)
+                                    .color(pal.muted),
+                            );
+                        });
+                    });
+                if let Some(g) = record_target {
+                    self.recording_shortcut_gauge = Some(g.clone());
+                    self.status_message =
+                        format!("{g}에 할당할 영문/숫자 키를 누르세요 (Esc 취소, Del 해제).");
+                } else if let Some(g) = clear_target {
+                    assign_gauge_shortcut(&mut self.gauge_shortcuts, &g, None);
+                    self.recording_shortcut_gauge = None;
+                    let path = shortcuts_config_path(&self.rules_path);
+                    if let Err(err) =
+                        save_gauge_shortcuts(&path, &self.gauge_shortcuts, &shortcut_gauges)
+                    {
+                        self.set_error(err);
+                    } else {
+                        self.status_message = format!("{g} 단축키를 해제했습니다.");
+                    }
+                } else if reset_shortcuts {
+                    self.gauge_shortcuts = default_gauge_shortcuts();
+                    self.recording_shortcut_gauge = None;
+                    let path = shortcuts_config_path(&self.rules_path);
+                    if let Err(err) =
+                        save_gauge_shortcuts(&path, &self.gauge_shortcuts, &shortcut_gauges)
+                    {
+                        self.set_error(err);
+                    } else {
+                        self.status_message = "계측기 단축키를 기본값으로 복원했습니다.".to_owned();
+                    }
+                }
+
+                ui.add_space(8.0);
+
                 Frame::NONE
                     .fill(pal.card_bg)
                     .stroke(Stroke::new(1.0, pal.border))
@@ -2975,7 +3284,7 @@ impl FastOcrApp {
                             &mut self.enable_marking_animation,
                             "실시간 스캔 · 팝인 마킹 애니메이션",
                         );
-                        ui.checkbox(&mut self.show_overlay, "도면 위 계측기 마킹·배지 표시 (V)");
+                        ui.checkbox(&mut self.show_overlay, "도면 위 계측기 마킹·배지 표시 (O)");
                         ui.checkbox(&mut self.spotlight_selected, "선택 영역 집중 강조 (H)");
                         ui.checkbox(&mut self.show_text_with_gauge, "배지에 원문 함께 표시 (T)");
                         ui.checkbox(
@@ -3804,6 +4113,9 @@ impl FastOcrApp {
                 if !self.is_busy() && self.scan_hud.is_none() && selected_count > 0 {
                     let mut bar_delete = false;
                     let mut bar_clear = false;
+                    let mut bar_gauge: Option<Option<String>> = None;
+                    let common_gauge_label = self.selected_common_gauge_label();
+                    let gauges = self.configured_gauge_list();
                     Area::new(Id::unique("canvas_selection_bar"))
                         .order(Order::Foreground)
                         .fixed_pos(Pos2::new(avail_rect.min.x + 12.0, avail_rect.min.y + 12.0))
@@ -3821,6 +4133,32 @@ impl FastOcrApp {
                                                 .size(12.5)
                                                 .color(pal.selected),
                                         );
+                                        ComboBox::from_id_salt("canvas_gauge_combo")
+                                            .width(115.0)
+                                            .selected_text(&common_gauge_label)
+                                            .show_ui(ui, |ui| {
+                                                for g in &gauges {
+                                                    let label = self.format_gauge_with_shortcut(g);
+                                                    if ui
+                                                        .selectable_label(
+                                                            common_gauge_label == *g,
+                                                            label,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        bar_gauge = Some(Some(g.clone()));
+                                                    }
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        common_gauge_label == "미할당",
+                                                        "(미할당)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    bar_gauge = Some(None);
+                                                }
+                                            });
                                         if ui
                                             .add(Button::new(
                                                 RichText::new("선택 삭제 (Del)")
@@ -3839,6 +4177,9 @@ impl FastOcrApp {
                                     });
                                 });
                         });
+                    if let Some(new_gauge) = bar_gauge {
+                        self.apply_gauge_to_selected(new_gauge);
+                    }
                     if bar_delete {
                         self.request_delete_selected();
                     } else if bar_clear && let Some(session) = self.session.as_mut() {
@@ -3908,10 +4249,13 @@ impl FastOcrApp {
                                 ("F", "선택 치수로 우측 도면 중심 확대"),
                                 ("H", "선택 치수 집중 강조(주변 어둡게) 전환"),
                                 ("T", "도면 배지에 인식 원문 함께 표시 전환"),
-                                ("V", "도면 위 마킹/배지 표시 전환"),
+                                ("O", "도면 위 마킹/배지 표시 전환"),
                                 ("클릭 / Ctrl+클릭", "우측 도면 마킹 선택 / 다중 토글"),
                                 ("Ctrl + 드래그", "우측 도면 영역 다중 선택 (+Shift 추가)"),
-                                ("Delete / Backspace", "선택된 마킹 삭제 (확인 팝업)"),
+                                (
+                                    "Delete / Backspace",
+                                    "선택된 마킹 삭제 (확인 팝업 · Enter 삭제)",
+                                ),
                                 (
                                     "마우스 휠 / 드래그 / 더블클릭",
                                     "줌(1%) / 팬 / 화면 맞춤(0)",
@@ -3919,6 +4263,23 @@ impl FastOcrApp {
                             ] {
                                 ui.label(RichText::new(key).strong().monospace().color(pal.accent));
                                 ui.label(desc);
+                                ui.end_row();
+                            }
+                            let gauge_hint: Vec<String> = self
+                                .configured_gauge_list()
+                                .into_iter()
+                                .filter_map(|g| {
+                                    self.gauge_shortcuts.get(&g).map(|ch| format!("{ch}={g}"))
+                                })
+                                .collect();
+                            if !gauge_hint.is_empty() {
+                                ui.label(
+                                    RichText::new("계측기 단축키")
+                                        .strong()
+                                        .monospace()
+                                        .color(pal.accent),
+                                );
+                                ui.label(gauge_hint.join(" · "));
                                 ui.end_row();
                             }
                         });
@@ -3935,7 +4296,11 @@ impl FastOcrApp {
 
         if let Some(prompt) = self.confirm_delete_modal.clone() {
             let count = prompt.item_ids.len();
-            let mut action = None;
+            let mut action = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                Some(true)
+            } else {
+                None
+            };
             egui::Window::new("마킹 삭제 확인")
                 .collapsible(false)
                 .resizable(false)
@@ -3969,7 +4334,7 @@ impl FastOcrApp {
                         if ui
                             .add(
                                 Button::new(
-                                    RichText::new(format!("삭제 ({count}건)"))
+                                    RichText::new(format!("삭제 ({count}건 · Enter)"))
                                         .strong()
                                         .color(Color32::WHITE),
                                 )
@@ -4393,9 +4758,324 @@ fn wheel_zoom_steps(events: &[egui::Event], point_accum_y: &mut f32) -> i32 {
     steps
 }
 
+const SHORTCUT_KEYS: [Key; 36] = [
+    Key::A,
+    Key::B,
+    Key::C,
+    Key::D,
+    Key::E,
+    Key::F,
+    Key::G,
+    Key::H,
+    Key::I,
+    Key::J,
+    Key::K,
+    Key::L,
+    Key::M,
+    Key::N,
+    Key::O,
+    Key::P,
+    Key::Q,
+    Key::R,
+    Key::S,
+    Key::T,
+    Key::U,
+    Key::V,
+    Key::W,
+    Key::X,
+    Key::Y,
+    Key::Z,
+    Key::Num0,
+    Key::Num1,
+    Key::Num2,
+    Key::Num3,
+    Key::Num4,
+    Key::Num5,
+    Key::Num6,
+    Key::Num7,
+    Key::Num8,
+    Key::Num9,
+];
+
+fn default_gauge_shortcuts() -> BTreeMap<String, char> {
+    BTreeMap::from([
+        ("R.G".to_owned(), 'R'),
+        ("C.G".to_owned(), 'C'),
+        ("3차원".to_owned(), '3'),
+        ("V.C".to_owned(), 'V'),
+        ("줄자".to_owned(), 'J'),
+        ("M.M".to_owned(), 'M'),
+    ])
+}
+
+fn parse_shortcut_char(text: &str) -> Option<char> {
+    let mut chars = text.trim().chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || !ch.is_ascii_alphanumeric() {
+        return None;
+    }
+    Some(ch.to_ascii_uppercase())
+}
+
+fn egui_key_to_shortcut_char(key: Key) -> Option<char> {
+    match key {
+        Key::A => Some('A'),
+        Key::B => Some('B'),
+        Key::C => Some('C'),
+        Key::D => Some('D'),
+        Key::E => Some('E'),
+        Key::F => Some('F'),
+        Key::G => Some('G'),
+        Key::H => Some('H'),
+        Key::I => Some('I'),
+        Key::J => Some('J'),
+        Key::K => Some('K'),
+        Key::L => Some('L'),
+        Key::M => Some('M'),
+        Key::N => Some('N'),
+        Key::O => Some('O'),
+        Key::P => Some('P'),
+        Key::Q => Some('Q'),
+        Key::R => Some('R'),
+        Key::S => Some('S'),
+        Key::T => Some('T'),
+        Key::U => Some('U'),
+        Key::V => Some('V'),
+        Key::W => Some('W'),
+        Key::X => Some('X'),
+        Key::Y => Some('Y'),
+        Key::Z => Some('Z'),
+        Key::Num0 => Some('0'),
+        Key::Num1 => Some('1'),
+        Key::Num2 => Some('2'),
+        Key::Num3 => Some('3'),
+        Key::Num4 => Some('4'),
+        Key::Num5 => Some('5'),
+        Key::Num6 => Some('6'),
+        Key::Num7 => Some('7'),
+        Key::Num8 => Some('8'),
+        Key::Num9 => Some('9'),
+        _ => None,
+    }
+}
+
+fn assign_gauge_shortcut(
+    map: &mut BTreeMap<String, char>,
+    gauge: &str,
+    ch: Option<char>,
+) -> Option<String> {
+    let Some(raw_c) = ch else {
+        map.remove(gauge);
+        return None;
+    };
+    let upper = raw_c.to_ascii_uppercase();
+    let displaced = map
+        .iter()
+        .find_map(|(k, &v)| (v == upper && k != gauge).then(|| k.clone()));
+    if let Some(prev) = &displaced {
+        map.remove(prev);
+    }
+    map.insert(gauge.to_owned(), upper);
+    displaced
+}
+
+fn find_gauge_for_key(map: &BTreeMap<String, char>, key: Key) -> Option<&str> {
+    let target = egui_key_to_shortcut_char(key)?;
+    map.iter()
+        .find_map(|(gauge, &ch)| (ch == target).then_some(gauge.as_str()))
+}
+
+fn shortcuts_config_path(rules_path: &Path) -> PathBuf {
+    let candidate = rules_path.with_file_name("gauge_shortcuts.json");
+    if candidate.as_os_str().is_empty() {
+        PathBuf::from("gauge_shortcuts.json")
+    } else {
+        candidate
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn encode_shortcuts_json(entries: &BTreeMap<String, String>) -> String {
+    let mut out = String::from("{\n");
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        let comma = if idx + 1 < entries.len() { "," } else { "" };
+        out.push_str(&format!(
+            "  \"{}\": \"{}\"{comma}\n",
+            escape_json_str(k),
+            escape_json_str(v)
+        ));
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn decode_shortcuts_json(text: &str) -> Option<BTreeMap<String, String>> {
+    let mut chars = text.chars().peekable();
+    let skip_ws = |c: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while c.peek().is_some_and(|ch| ch.is_whitespace()) {
+            c.next();
+        }
+    };
+    let read_str = |c: &mut std::iter::Peekable<std::str::Chars<'_>>| -> Option<String> {
+        if c.next()? != '"' {
+            return None;
+        }
+        let mut s = String::new();
+        while let Some(ch) = c.next() {
+            match ch {
+                '"' => return Some(s),
+                '\\' => match c.next()? {
+                    '"' => s.push('"'),
+                    '\\' => s.push('\\'),
+                    '/' => s.push('/'),
+                    'n' => s.push('\n'),
+                    'r' => s.push('\r'),
+                    't' => s.push('\t'),
+                    other => s.push(other),
+                },
+                other => s.push(other),
+            }
+        }
+        None
+    };
+
+    skip_ws(&mut chars);
+    if chars.next()? != '{' {
+        return None;
+    }
+    let mut map = BTreeMap::new();
+    loop {
+        skip_ws(&mut chars);
+        if chars.peek() == Some(&'}') {
+            chars.next();
+            return Some(map);
+        }
+        let key = read_str(&mut chars)?;
+        skip_ws(&mut chars);
+        if chars.next()? != ':' {
+            return None;
+        }
+        skip_ws(&mut chars);
+        let val = read_str(&mut chars)?;
+        map.insert(key, val);
+        skip_ws(&mut chars);
+        match chars.next() {
+            Some(',') => continue,
+            Some('}') => return Some(map),
+            _ => return None,
+        }
+    }
+}
+
+fn load_gauge_shortcuts(path: &Path) -> BTreeMap<String, char> {
+    let mut map = default_gauge_shortcuts();
+    let Ok(file) = fs::File::open(path) else {
+        return map;
+    };
+    let mut bytes = Vec::new();
+    if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
+        return map;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return map;
+    };
+    let Some(raw_map) = decode_shortcuts_json(&text) else {
+        return map;
+    };
+    for (gauge, raw) in raw_map {
+        if raw.trim().is_empty() {
+            assign_gauge_shortcut(&mut map, &gauge, None);
+        } else if let Some(ch) = parse_shortcut_char(&raw) {
+            assign_gauge_shortcut(&mut map, &gauge, Some(ch));
+        }
+    }
+    map
+}
+
+fn save_gauge_shortcuts(
+    path: &Path,
+    map: &BTreeMap<String, char>,
+    known_gauges: &[String],
+) -> Result<(), String> {
+    let mut serialized = BTreeMap::new();
+    for g in default_gauge_shortcuts().keys() {
+        serialized.insert(g.clone(), String::new());
+    }
+    for g in known_gauges {
+        serialized.entry(g.clone()).or_default();
+    }
+    for (g, ch) in map {
+        serialized.insert(g.clone(), ch.to_string());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("단축키 설정 폴더 생성 실패 ({}): {err}", parent.display()))?;
+    }
+    let json = encode_shortcuts_json(&serialized);
+    fs::write(path, json.as_bytes())
+        .map_err(|err| format!("단축키 설정 저장 실패 ({}): {err}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_gauge_shortcuts_match_spec() {
+        let map = default_gauge_shortcuts();
+        assert_eq!(find_gauge_for_key(&map, Key::R), Some("R.G"));
+        assert_eq!(find_gauge_for_key(&map, Key::C), Some("C.G"));
+        assert_eq!(find_gauge_for_key(&map, Key::Num3), Some("3차원"));
+        assert_eq!(find_gauge_for_key(&map, Key::V), Some("V.C"));
+        assert_eq!(find_gauge_for_key(&map, Key::J), Some("줄자"));
+        assert_eq!(find_gauge_for_key(&map, Key::M), Some("M.M"));
+    }
+
+    #[test]
+    fn assign_gauge_shortcut_reassigns_duplicate_key_cleanly() {
+        let mut map = default_gauge_shortcuts();
+        // Assigning 'R' to "M.M" displaces "R.G".
+        let displaced = assign_gauge_shortcut(&mut map, "M.M", Some('r'));
+        assert_eq!(displaced.as_deref(), Some("R.G"));
+        assert_eq!(map.get("M.M"), Some(&'R'));
+        assert_eq!(map.get("R.G"), None);
+    }
+
+    #[test]
+    fn gauge_shortcuts_json_roundtrip_preserves_custom_and_cleared_bindings() {
+        let dir = std::env::temp_dir().join(format!("fastocr-shortcut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gauge_shortcuts.json");
+
+        let mut map = default_gauge_shortcuts();
+        assign_gauge_shortcut(&mut map, "V.C", Some('1'));
+        assign_gauge_shortcut(&mut map, "줄자", None);
+        save_gauge_shortcuts(&path, &map, &["R.G".to_owned(), "CUSTOM".to_owned()]).unwrap();
+
+        let loaded = load_gauge_shortcuts(&path);
+        assert_eq!(loaded.get("V.C"), Some(&'1'));
+        assert_eq!(loaded.get("줄자"), None);
+        assert_eq!(loaded.get("R.G"), Some(&'R'));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn zoom_steps_are_exact_10_percent_increments() {
