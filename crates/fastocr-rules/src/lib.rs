@@ -101,7 +101,7 @@ pub struct RuleContext {
     pub conflicting_general_tolerance: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MatchedBy {
     KindRule,
     LargeGeneralTolerance,
@@ -111,13 +111,13 @@ pub enum MatchedBy {
     Unmatched,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewStatus {
     Auto,
     NeedsReview,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Error)]
 pub enum DecisionReason {
     #[error(transparent)]
     Parse(#[from] ReviewReason),
@@ -130,7 +130,7 @@ pub enum DecisionReason {
 }
 
 /// Advisory gauge recommendation. Final inspection sign-off always stays with the inspector.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
     pub gauge: Option<String>,
     pub matched_by: MatchedBy,
@@ -286,6 +286,24 @@ impl RuleEngine {
             }
         };
         dims.iter().map(|d| self.evaluate(d, &ctx)).collect()
+    }
+
+    /// Unique gauge names configured in the loaded YAML, preserving config order.
+    pub fn configured_gauges(&self) -> Vec<String> {
+        let mut gauges = Vec::new();
+        let mut push_unique = |gauge: &str| {
+            if !gauges.iter().any(|existing| existing == gauge) {
+                gauges.push(gauge.to_owned());
+            }
+        };
+        for kr in &self.kind_rules {
+            push_unique(&kr.gauge);
+        }
+        push_unique(&self.general_tolerance.large_nominal_gauge);
+        for tr in &self.tolerance_rules {
+            push_unique(&tr.gauge);
+        }
+        gauges
     }
 
     fn match_tolerance_rule(&self, half_width: f64) -> &ToleranceRule {

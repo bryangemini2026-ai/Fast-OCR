@@ -4,6 +4,8 @@ members = [
     "crates/fastocr-ocr",
     "crates/fastocr-parse",
     "crates/fastocr-rules",
+    "crates/fastocr-render",
+    "crates/fastocr-cli",
 ]
 default-members = [
     ".",
@@ -11,6 +13,8 @@ default-members = [
     "crates/fastocr-ocr",
     "crates/fastocr-parse",
     "crates/fastocr-rules",
+    "crates/fastocr-render",
+    "crates/fastocr-cli",
 ]
 resolver = "3"
 
@@ -20,10 +24,13 @@ rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]
+ab_glyph = "0.2.33"
 anyhow = "1"
+csv = "1.4.0"
 fastocr-ocr = { path = "crates/fastocr-ocr" }
 fastocr-parse = { path = "crates/fastocr-parse" }
 fastocr-preprocess = { path = "crates/fastocr-preprocess" }
+fastocr-render = { path = "crates/fastocr-render" }
 fastocr-rules = { path = "crates/fastocr-rules" }
 image = { version = "0.25.10", default-features = false }
 serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }

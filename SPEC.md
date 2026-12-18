@@ -13,6 +13,8 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - `crates/fastocr-ocr`는 `OcrEngine`과 엔진 공통 결과 형식, 오프라인 `OarEngine`을 제공한다. M2부터 루트와 두 라이브러리가 기본 검사 대상이다.
 - `crates/fastocr-parse`는 OCR·이미지 런타임 없이 단일 OCR 영역의 치수 문자열과 신뢰도를 보수적으로 해석하는 라이브러리다. M3부터 기본 검사 대상에 포함된다.
 - `crates/fastocr-rules`는 `config/gauge_rules.yaml`을 로드해 해석된 치수에 계측기 후보와 검토 상태를 산정하는 라이브러리다. M4부터 기본 검사 대상에 포함된다.
+- `crates/fastocr-render`는 OCR/TIFF 의존성 없이 주석 결과 JSON 모델(`DocumentAnnotation`), 시스템 폰트(`malgun.ttf`) 런타임 로딩, 오버레이 PNG 렌더링, UTF-8 BOM CSV 내보내기를 제공하는 라이브러리다. M5부터 기본 검사 대상에 포함된다.
+- `crates/fastocr-cli`는 멀티페이지 TIFF를 페이지별로 스트리밍 OCR→파싱→YAML 규칙 평가→오버레이 PNG·CSV·JSON으로 출력하는 `fastocr` 실행 바이너리다. M5부터 기본 검사 대상에 포함된다.
 
 ## 가정
 - C.G = Chamfer Gauge. 공차 구간은 예시값
@@ -32,6 +34,9 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - M4의 계측기 이름과 공차·대형 치수 기준은 모두 YAML(`config/gauge_rules.yaml`)에서 읽으며 코드에 하드코딩하지 않는다. 우선순위는 `유형 규칙(kind_rules)` > `대형 일반공차(general_tolerance.large_nominal_mm)` > `공차폭 규칙(tolerance_rules)`이다.
 - 공차폭 규칙은 반폭 `(upper - lower) * 0.5`를 `1e-9` 부동소수점 오차 여유와 함께 상한 비교하며, 규칙 파일의 `tolerance_rules`는 양의 유한 상한의 엄격 오름차순으로 정렬되고 마지막에 `max_plus_minus: null` 포괄 구간을 가져야 한다.
 - 초안 규칙에서 `Thread`는 `V.C` 후보를 제시하되 `requires_review: true`로 보류한다. 한 페이지에 서로 다른 일반공차 주석이 공존하면 `ConflictingGeneralTolerance`로 `NeedsReview`를 남기고 기본 일반공차로 폴백한다. 파서 단계의 `NeedsReview` 항목은 규칙 엔진에서도 절대 `Auto`로 강등하지 않는다.
+- M5의 오버레이 PNG(`page-0001.png` 등)는 원본 픽셀 해상도(`width_px × height_px`)를 그대로 유지하며, 시스템 `malgun.ttf`를 런타임에 읽기 전용(32 MiB 상한)으로 로드한다. 폰트 바이너리는 저장소에 커밋하거나 바이너리에 내장하지 않는다.
+- M5 CSV(`results.csv`)는 한국어 Excel 호환을 위해 UTF-8 BOM을 포함하며 `페이지,좌표,원문,유형,공칭값,공차,계측기,신뢰도,검토상태` 9열을 출력한다. 신뢰도 열은 `min(detection_confidence, recognition_confidence)`를 소수 4자리로 기록하며, 둘 중 하나라도 누락·범위 밖이면 빈 칸으로 남긴다.
+- CLI(`fastocr run`)는 `--force`가 없으면 비어 있지 않은 출력 디렉터리를 거부하며, 다중 입력 시 파일 스템 기반 하위 디렉터리(`_2`, `_3` 접미로 중복 회피)로 분리 저장한다. 처리 중 페이지 오류가 발생하면 해당 실행에서 새로 생성한 출력 파일을 정리하고 종료한다.
 
 ## 릴리스
 - 태그 vX.Y.Z → CI가 Windows 빌드와 Release 생성(dist)

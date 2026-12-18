@@ -1,5 +1,11 @@
 # Fast-OCR
 
+## M5 · 오버레이 PNG, CSV 및 통합 CLI
+
+[fastocr-render](crates/fastocr-render)는 시스템 `malgun.ttf`를 런타임에 읽어 도면 위에 계측기 배지와 상태 색상을 겹쳐 그린 PNG와 UTF-8 BOM CSV(`페이지,좌표,원문,유형,공칭값,공차,계측기,신뢰도,검토상태`), GUI 연계용 `results.json`을 생성한다.
+[fastocr-cli](crates/fastocr-cli) (`fastocr run`)는 멀티페이지 `.tif/.tiff` 입력부터 전처리·오프라인 OCR·파싱·YAML 규칙 평가·오버레이/CSV/JSON 생성까지 한 번에 실행한다.
+[M5 실행 방법과 검증 결과](docs/m5-report.md)
+
 ## M4 · YAML 계측기 규칙 엔진
 
 [fastocr-rules](crates/fastocr-rules)는 [계측기 규칙 초안](config/gauge_rules.yaml)을 로드해 `fastocr-parse` 결과에 계측기 후보(`V.C`, `줄자`, `3차원`, `M.M`, `R.G`, `C.G`)와 검토 상태를 산정한다.

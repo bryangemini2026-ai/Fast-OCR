@@ -23,6 +23,10 @@ fn loads_repo_draft_yaml() {
     let d = engine.evaluate(&parse_ok("60.0"), &RuleContext::default());
     assert_eq!(d.gauge.as_deref(), Some("V.C"));
     assert_eq!(d.status, ReviewStatus::Auto);
+    assert_eq!(
+        engine.configured_gauges(),
+        vec!["R.G", "C.G", "3차원", "V.C", "줄자", "M.M"]
+    );
 }
 
 #[test]

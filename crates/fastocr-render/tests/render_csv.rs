@@ -1,0 +1,402 @@
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
+
+use fastocr_parse::{Kind, Tolerance, parse_dimension};
+use fastocr_render::{
+    ADVISORY_NOTICE, AnnotationItem, CSV_HEADERS, DocumentAnnotation, FontFace, InspectionStatus,
+    PageAnnotation, Point, RenderError, RenderOptions, SCHEMA_VERSION, render_page_overlay,
+    write_csv,
+};
+use fastocr_rules::{Decision, DecisionReason, MatchedBy, ReviewStatus};
+use image::{Rgb, RgbImage};
+
+fn load_test_font() -> FontFace {
+    match FontFace::load_system_malgun() {
+        Ok(font) => font,
+        Err(RenderError::FontNotFound(_)) => {
+            let windir = env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            for candidate in ["arial.ttf", "segoeui.ttf", "tahoma.ttf"] {
+                let path = windir.join("Fonts").join(candidate);
+                if let Ok(font) = FontFace::from_file(&path) {
+                    return font;
+                }
+            }
+            panic!("no Windows system font found for render tests");
+        }
+        Err(err) => panic!("failed to load system font: {err}"),
+    }
+}
+
+fn rect_poly(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Point> {
+    vec![
+        Point { x: x0, y: y0 },
+        Point { x: x1, y: y0 },
+        Point { x: x1, y: y1 },
+        Point { x: x0, y: y1 },
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_item(
+    id: usize,
+    page: usize,
+    poly: Vec<Point>,
+    raw_text: Option<&str>,
+    det: Option<f32>,
+    rec: Option<f32>,
+    gauge: Option<&str>,
+    matched_by: MatchedBy,
+    applied_tol: Option<f64>,
+    status: ReviewStatus,
+    reasons: Vec<DecisionReason>,
+) -> AnnotationItem {
+    let parsed = parse_dimension(raw_text, det, rec);
+    let decision = Decision {
+        gauge: gauge.map(str::to_owned),
+        matched_by,
+        applied_tolerance_plus_minus: applied_tol,
+        status,
+        review_reasons: reasons,
+    };
+    AnnotationItem::from_evaluated(
+        id,
+        page,
+        poly,
+        raw_text.map(str::to_owned),
+        det,
+        rec,
+        &parsed,
+        &decision,
+    )
+}
+
+#[test]
+fn missing_font_returns_font_not_found() {
+    let missing = Path::new("definitely_missing_fastocr_font_12345.ttf");
+    let err = FontFace::from_file(missing).unwrap_err();
+    assert!(matches!(err, RenderError::FontNotFound(_)));
+}
+
+#[test]
+fn overlay_renders_korean_badges_and_handles_edge_polygons() {
+    let font = load_test_font();
+    let canvas = RgbImage::from_pixel(900, 600, Rgb([255, 255, 255]));
+
+    let mut confirmed = sample_item(
+        3,
+        1,
+        rect_poly(520.0, 220.0, 620.0, 250.0),
+        Some("45°"),
+        Some(0.95),
+        Some(0.98),
+        Some("3차원"),
+        MatchedBy::KindRule,
+        None,
+        ReviewStatus::Auto,
+        vec![],
+    );
+    confirmed.status = InspectionStatus::Confirmed;
+
+    let items = vec![
+        sample_item(
+            1,
+            1,
+            rect_poly(80.0, 100.0, 200.0, 130.0),
+            Some("400.0"),
+            Some(0.97),
+            Some(0.99),
+            Some("줄자"),
+            MatchedBy::LargeGeneralTolerance,
+            None,
+            ReviewStatus::Auto,
+            vec![],
+        ),
+        sample_item(
+            2,
+            1,
+            rect_poly(280.0, 100.0, 420.0, 130.0),
+            Some("±0.2"),
+            Some(0.92),
+            Some(0.95),
+            None,
+            MatchedBy::Unmatched,
+            None,
+            ReviewStatus::NeedsReview,
+            vec![],
+        ),
+        confirmed,
+        // Edge cases: empty polygon, NaN coordinates, out-of-bounds box
+        sample_item(
+            4,
+            1,
+            vec![],
+            Some("R5"),
+            Some(0.95),
+            Some(0.96),
+            Some("R.G"),
+            MatchedBy::KindRule,
+            None,
+            ReviewStatus::Auto,
+            vec![],
+        ),
+        sample_item(
+            5,
+            1,
+            vec![
+                Point {
+                    x: f32::NAN,
+                    y: 10.0,
+                },
+                Point { x: 10.0, y: 10.0 },
+            ],
+            Some("C2"),
+            Some(0.95),
+            Some(0.96),
+            Some("C.G"),
+            MatchedBy::KindRule,
+            None,
+            ReviewStatus::Auto,
+            vec![],
+        ),
+        sample_item(
+            6,
+            1,
+            rect_poly(-20.0, -10.0, 40.0, 20.0),
+            Some("60.0"),
+            Some(0.95),
+            Some(0.95),
+            Some("V.C"),
+            MatchedBy::DefaultGeneralToleranceRule,
+            Some(0.2),
+            ReviewStatus::Auto,
+            vec![],
+        ),
+    ];
+
+    let rendered = render_page_overlay(&canvas, &items, &font, &RenderOptions::default());
+    assert_eq!(rendered.dimensions(), canvas.dimensions());
+
+    let mut auto_px = 0usize;
+    let mut review_px = 0usize;
+    let mut confirmed_px = 0usize;
+    for px in rendered.pixels() {
+        match px.0 {
+            [0, 114, 178] => auto_px += 1,
+            [213, 94, 0] => review_px += 1,
+            [0, 158, 115] => confirmed_px += 1,
+            _ => {}
+        }
+    }
+    assert!(auto_px > 200, "expected Auto colored pixels, got {auto_px}");
+    assert!(
+        review_px > 200,
+        "expected NeedsReview colored pixels, got {review_px}"
+    );
+    assert!(
+        confirmed_px > 200,
+        "expected Confirmed colored pixels, got {confirmed_px}"
+    );
+}
+
+#[test]
+fn adjacent_items_avoid_stacking_badges_in_same_spot() {
+    let font = load_test_font();
+    let canvas = RgbImage::from_pixel(600, 400, Rgb([255, 255, 255]));
+    let opts = RenderOptions {
+        draw_legend: false,
+        font_size_px: Some(18.0),
+    };
+
+    let item1 = sample_item(
+        1,
+        1,
+        rect_poly(200.0, 180.0, 300.0, 210.0),
+        Some("60.0"),
+        Some(0.95),
+        Some(0.96),
+        Some("V.C"),
+        MatchedBy::DefaultGeneralToleranceRule,
+        Some(0.2),
+        ReviewStatus::Auto,
+        vec![],
+    );
+    let mut item2 = item1.clone();
+    item2.id = 2;
+    item2.status = InspectionStatus::NeedsReview;
+    item2.gauge = Some("M.M".to_owned());
+
+    let single = render_page_overlay(&canvas, std::slice::from_ref(&item1), &font, &opts);
+    let both = render_page_overlay(&canvas, &[item1, item2], &font, &opts);
+
+    let single_colored = single.pixels().filter(|p| p.0 != [255, 255, 255]).count();
+    let both_colored = both.pixels().filter(|p| p.0 != [255, 255, 255]).count();
+    assert!(
+        both_colored > single_colored + 400,
+        "second badge should not overwrite the first: single={single_colored}, both={both_colored}"
+    );
+}
+
+#[test]
+fn csv_export_has_bom_exact_headers_and_expected_columns() {
+    let mut item_sym = sample_item(
+        1,
+        1,
+        rect_poly(10.0, 20.0, 110.0, 50.0),
+        Some("50±0.03"),
+        Some(0.94),
+        Some(0.89),
+        Some("M.M"),
+        MatchedBy::ToleranceRule,
+        Some(0.03),
+        ReviewStatus::Auto,
+        vec![],
+    );
+    item_sym.status = InspectionStatus::Confirmed;
+
+    let item_asym = sample_item(
+        2,
+        1,
+        rect_poly(20.0, 80.0, 140.0, 110.0),
+        Some("30 +0.05/0"),
+        Some(0.96),
+        Some(0.93),
+        Some("M.M"),
+        MatchedBy::ToleranceRule,
+        Some(0.025),
+        ReviewStatus::Auto,
+        vec![],
+    );
+
+    let mut item_gen = sample_item(
+        3,
+        2,
+        rect_poly(40.0, 90.0, 150.0, 120.0),
+        Some("60.0"),
+        Some(0.71),
+        Some(0.92),
+        Some("V.C"),
+        MatchedBy::DefaultGeneralToleranceRule,
+        Some(0.2),
+        ReviewStatus::NeedsReview,
+        vec![],
+    );
+    item_gen.nominal = Some(-0.0);
+
+    let mut item_gdt = sample_item(
+        4,
+        2,
+        vec![],
+        None,
+        None,
+        Some(0.95),
+        None,
+        MatchedBy::Unmatched,
+        None,
+        ReviewStatus::NeedsReview,
+        vec![],
+    );
+    item_gdt.kind = Kind::GdtFrame;
+    item_gdt.tolerance = Some(Tolerance {
+        lower: -0.05,
+        upper: -0.02,
+    });
+
+    let doc = DocumentAnnotation::new(
+        "sample.tif",
+        "config/gauge_rules.yaml",
+        vec![
+            PageAnnotation {
+                page: 1,
+                width_px: 1000,
+                height_px: 800,
+                dpi: Some((300.0, 300.0)),
+                image_file: Some("page-0001.png".to_owned()),
+                items: vec![item_sym, item_asym],
+            },
+            PageAnnotation {
+                page: 2,
+                width_px: 1000,
+                height_px: 800,
+                dpi: None,
+                image_file: Some("page-0002.png".to_owned()),
+                items: vec![item_gen, item_gdt],
+            },
+        ],
+    );
+
+    let mut buf = Vec::new();
+    write_csv(&mut buf, &doc).unwrap();
+    assert!(buf.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+    let text = String::from_utf8(buf[3..].to_vec()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0], CSV_HEADERS.join(","));
+    assert_eq!(
+        lines[1],
+        "1,\"10,20;110,20;110,50;10,50\",50±0.03,Length,50,±0.03,M.M,0.8900,Confirmed"
+    );
+    assert_eq!(
+        lines[2],
+        "1,\"20,80;140,80;140,110;20,110\",30 +0.05/0,Length,30,+0.05/0,M.M,0.9300,Auto"
+    );
+    assert_eq!(
+        lines[3],
+        "2,\"40,90;150,90;150,120;40,120\",60.0,Length,0,±0.2 (일반공차),V.C,0.7100,NeedsReview"
+    );
+    assert_eq!(lines[4], "2,,,GdtFrame,,-0.02/-0.05,,,NeedsReview");
+}
+
+#[test]
+fn document_annotation_json_round_trip_and_version_check() {
+    let dir = env::temp_dir().join(format!("fastocr-render-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let json_path = dir.join("results.json");
+
+    let item = sample_item(
+        1,
+        1,
+        rect_poly(10.0, 20.0, 80.0, 40.0),
+        Some("R12"),
+        Some(0.95),
+        Some(0.97),
+        Some("R.G"),
+        MatchedBy::KindRule,
+        None,
+        ReviewStatus::Auto,
+        vec![],
+    );
+    let doc = DocumentAnnotation::new(
+        "plate.tiff",
+        "config/gauge_rules.yaml",
+        vec![PageAnnotation {
+            page: 1,
+            width_px: 1600,
+            height_px: 1040,
+            dpi: Some((300.0, 300.0)),
+            image_file: Some("page-0001.png".to_owned()),
+            items: vec![item],
+        }],
+    );
+
+    doc.write_json_file(&json_path).unwrap();
+    let reloaded = DocumentAnnotation::from_json_file(&json_path).unwrap();
+    assert_eq!(reloaded.schema_version, SCHEMA_VERSION);
+    assert_eq!(reloaded.notice, ADVISORY_NOTICE);
+    assert_eq!(reloaded, doc);
+
+    let bad_path = dir.join("bad.json");
+    let bad_json = serde_json::to_string(&doc)
+        .unwrap()
+        .replace("\"schema_version\":1", "\"schema_version\":99")
+        .replace("\"schema_version\": 1", "\"schema_version\": 99");
+    std::fs::write(&bad_path, bad_json).unwrap();
+    let err = DocumentAnnotation::from_json_file(&bad_path).unwrap_err();
+    assert!(matches!(err, RenderError::UnsupportedSchemaVersion(99)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

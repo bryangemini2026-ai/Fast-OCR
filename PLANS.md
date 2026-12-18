@@ -37,5 +37,11 @@
 
 2026-12-18 · M4 구현 및 로컬 검증 완료. 테스트 11개(전체 워크스페이스 99개) 통과. M2 14개 영역 전부 `Auto` 계측기 매핑 확인, 5페이지 106건에서 78 `Auto` / 28 `NeedsReview` 분류. 사내 정식 기준서 반영 전까지는 초안 YAML을 사용한다.
 ## M5 fastocr-render + CSV + CLI 통합
+- [x] `fastocr-render`에 GUI 공유용 주석 JSON 스키마(`DocumentAnnotation`), `malgun.ttf` 런타임 로더, 충돌 회피 한국어 배지 오버레이 PNG 렌더러 구현
+- [x] UTF-8 BOM + 9열(`페이지,좌표,원문,유형,공칭값,공차,계측기,신뢰도,검토상태`) CSV 내보내기 구현 및 테스트 5개 통과
+- [x] `fastocr-cli`(`fastocr run`)에 멀티페이지 TIFF 스트리밍 파이프라인, `--force` 덮어쓰기 보호, 오류 시 부분 파일 정리 구현 및 테스트 3개 통과
+- [x] 2페이지(14건 전부 `Auto`)·5페이지(106건: `Auto` 78 / `NeedsReview` 28)·YAML 단독 변경·오버레이 PNG 시각 점검 및 [M5 작업 보고서](docs/m5-report.md) 기록
+
+2026-12-18 · M5 구현 및 로컬 검증 완료. 전체 워크스페이스 테스트 107개 통과. `bench-5page.tif` 5페이지(`page-0001.png`~`page-0005.png`, `results.csv` 106행, `results.json`)와 `m1-plate-pair.tif` 2페이지(14행) 종단간 생성 및 `malgun.ttf` 한글 배지 렌더링을 확인했다. 사내 정식 기준서·실도면 검증은 M4와 동일하게 별도다.
 ## M6 fastocr-gui (확인/수정)
 ## M7 dist 릴리스 + 오프라인 업데이트 번들 + CHANGELOG
