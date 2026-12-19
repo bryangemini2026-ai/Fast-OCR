@@ -21,7 +21,7 @@ use fastocr_render::{
     AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus, PageAnnotation, Point,
     RenderOptions, render_page_overlay, write_csv_file,
 };
-use fastocr_rules::{DecisionReason, MatchedBy, RuleContext, RuleEngine};
+use fastocr_rules::{DecisionReason, LearningStore, MatchedBy, RuleContext, RuleEngine};
 use image::{ImageFormat, RgbImage, imageops};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +195,34 @@ impl ReviewSession {
         engine: &dyn OcrEngine,
         filter_non_dimensions: bool,
         general_tolerance_override: Option<f64>,
+        on_update: F,
+    ) -> Result<(PageAnnotation, usize)>
+    where
+        F: FnMut(PageStreamUpdate),
+    {
+        Self::recognize_page_streaming_with_learning(
+            page,
+            dpi,
+            rules,
+            engine,
+            filter_non_dimensions,
+            general_tolerance_override,
+            None,
+            on_update,
+        )
+    }
+
+    /// Like `recognize_page_streaming`, additionally applying an optional `LearningStore`
+    /// after YAML rule evaluation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recognize_page_streaming_with_learning<F>(
+        page: &LoadedPage,
+        dpi: Option<(f64, f64)>,
+        rules: &RuleEngine,
+        engine: &dyn OcrEngine,
+        filter_non_dimensions: bool,
+        general_tolerance_override: Option<f64>,
+        learning: Option<&LearningStore>,
         mut on_update: F,
     ) -> Result<(PageAnnotation, usize)>
     where
@@ -303,7 +331,10 @@ impl ReviewSession {
                             &region.polygon,
                             region.text.as_deref(),
                         );
-                        let decision = rules.evaluate(parsed, &item_ctx);
+                        let mut decision = rules.evaluate(parsed, &item_ctx);
+                        if let Some(store) = learning {
+                            store.apply_to_decision(parsed, &item_ctx, &mut decision);
+                        }
                         let polygon = region
                             .polygon
                             .iter()
@@ -350,11 +381,23 @@ impl ReviewSession {
             .iter()
             .map(|r| is_boxed_critical_dimension(&page.raw_image, &r.polygon, r.text.as_deref()))
             .collect();
-        let decisions = rules.evaluate_page_with_options(
+        let mut decisions = rules.evaluate_page_with_options(
             &parsed_dims,
             general_tolerance_override,
             Some(&boxed_flags),
         );
+        if let Some(store) = learning {
+            let final_ctx = derive_page_rule_context(&parsed_dims, general_tolerance_override);
+            for ((parsed, &boxed), decision) in parsed_dims
+                .iter()
+                .zip(boxed_flags.iter())
+                .zip(decisions.iter_mut())
+            {
+                let mut item_ctx = final_ctx;
+                item_ctx.is_boxed_critical = boxed;
+                store.apply_to_decision(parsed, &item_ctx, decision);
+            }
+        }
         let notes_zones = if filter_non_dimensions {
             detect_notes_zones(&all_boxes, pw as f32, ph as f32)
         } else {
@@ -571,6 +614,18 @@ impl ReviewSession {
         rules: &RuleEngine,
         general_tolerance_override: Option<f64>,
     ) -> ReevalSummary {
+        self.reload_rules_with_learning(rules_path, rules, general_tolerance_override, None)
+    }
+
+    /// Re-apply YAML rules plus optional `LearningStore` overrides while preserving Confirmed and
+    /// manual-override items.
+    pub fn reload_rules_with_learning(
+        &mut self,
+        rules_path: PathBuf,
+        rules: &RuleEngine,
+        general_tolerance_override: Option<f64>,
+        learning: Option<&LearningStore>,
+    ) -> ReevalSummary {
         self.rules_path = rules_path.clone();
         self.document.rules_file = rules_path.to_string_lossy().into_owned();
         self.available_gauges = rules.configured_gauges();
@@ -614,11 +669,23 @@ impl ReviewSession {
                     }
                 })
                 .collect();
-            let decisions = rules.evaluate_page_with_options(
+            let mut decisions = rules.evaluate_page_with_options(
                 &parsed_dims,
                 general_tolerance_override,
                 Some(&boxed_flags),
             );
+            if let Some(store) = learning {
+                let page_ctx = derive_page_rule_context(&parsed_dims, general_tolerance_override);
+                for ((parsed, &boxed), decision) in parsed_dims
+                    .iter()
+                    .zip(boxed_flags.iter())
+                    .zip(decisions.iter_mut())
+                {
+                    let mut item_ctx = page_ctx;
+                    item_ctx.is_boxed_critical = boxed;
+                    store.apply_to_decision(parsed, &item_ctx, decision);
+                }
+            }
 
             for (item, decision) in page.items.iter_mut().zip(decisions.iter()) {
                 let preserve = item.status == InspectionStatus::Confirmed || item.manual_override;
@@ -653,6 +720,22 @@ impl ReviewSession {
         }
 
         summary
+    }
+
+    /// Check whether `item` on `page_idx` sits inside a boxed critical-dimension frame.
+    pub fn item_is_boxed_critical(&self, page_idx: usize, item: &AnnotationItem) -> bool {
+        if self.has_clean_base_images
+            && let Some(rp) = self.raw_pages.get(page_idx)
+        {
+            let ocr_poly: Vec<OcrPoint> = item
+                .polygon
+                .iter()
+                .map(|pt| OcrPoint { x: pt.x, y: pt.y })
+                .collect();
+            is_boxed_critical_dimension(&rp.raw_image, &ocr_poly, item.raw_text.as_deref())
+        } else {
+            is_bracketed_critical_text(item.raw_text.as_deref())
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1084,6 +1167,27 @@ impl ReviewSession {
         engine: Option<&dyn OcrEngine>,
         general_tolerance_override: Option<f64>,
     ) -> Option<ManualAddOutcome> {
+        self.add_manual_item_from_bbox_with_learning(
+            page_idx,
+            bbox,
+            rules,
+            engine,
+            general_tolerance_override,
+            None,
+        )
+    }
+
+    /// Like `add_manual_item_from_bbox`, also applying learned feedback overrides when `learning`
+    /// is provided.
+    pub fn add_manual_item_from_bbox_with_learning(
+        &mut self,
+        page_idx: usize,
+        bbox: (f32, f32, f32, f32),
+        rules: Option<&RuleEngine>,
+        engine: Option<&dyn OcrEngine>,
+        general_tolerance_override: Option<f64>,
+        learning: Option<&LearningStore>,
+    ) -> Option<ManualAddOutcome> {
         if !bbox.0.is_finite() || !bbox.1.is_finite() || !bbox.2.is_finite() || !bbox.3.is_finite()
         {
             return None;
@@ -1177,7 +1281,10 @@ impl ReviewSession {
                     ctx
                 }
             };
-            let decision = rule_engine.evaluate(&parsed, &ctx);
+            let mut decision = rule_engine.evaluate(&parsed, &ctx);
+            if let Some(store) = learning {
+                store.apply_to_decision(&parsed, &ctx, &mut decision);
+            }
             AnnotationItem::from_evaluated(
                 next_id,
                 page_num,
@@ -1505,6 +1612,47 @@ pub fn format_reason_korean(reason: &DecisionReason) -> &'static str {
         DecisionReason::RuleRequiresReview => "규칙상 검사자 수동 확인 필요",
         DecisionReason::UnmatchedDimension => "적용 가능한 계측기 규칙 없음",
         DecisionReason::ConflictingGeneralTolerance => "페이지 내 일반공차 주석 충돌",
+    }
+}
+
+fn derive_page_rule_context(
+    dims: &[ParsedDimension<'_>],
+    override_plus_minus: Option<f64>,
+) -> RuleContext {
+    if let Some(hw) = override_plus_minus.filter(|v| v.is_finite() && *v > 0.0) {
+        return RuleContext {
+            general_tolerance: Some(Tolerance {
+                lower: -hw,
+                upper: hw,
+            }),
+            conflicting_general_tolerance: false,
+            is_boxed_critical: false,
+        };
+    }
+    let mut page_tols = dims
+        .iter()
+        .filter(|d| d.kind == Kind::GeneralTolerance)
+        .filter_map(|d| d.tolerance);
+    match page_tols.next() {
+        None => RuleContext::default(),
+        Some(first) => {
+            let conflict = page_tols.any(|other| {
+                (other.lower - first.lower).abs() > 1e-9 || (other.upper - first.upper).abs() > 1e-9
+            });
+            if conflict {
+                RuleContext {
+                    general_tolerance: None,
+                    conflicting_general_tolerance: true,
+                    is_boxed_critical: false,
+                }
+            } else {
+                RuleContext {
+                    general_tolerance: Some(first),
+                    conflicting_general_tolerance: false,
+                    is_boxed_critical: false,
+                }
+            }
+        }
     }
 }
 

@@ -10,7 +10,7 @@ use std::{
         mpsc::{self, Receiver, TryRecvError},
     },
     thread,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use eframe::{
@@ -23,12 +23,15 @@ use eframe::{
     },
 };
 use fastocr_ocr::{OarEngine, OcrEngine};
-use fastocr_parse::{Kind, Tolerance};
+use fastocr_parse::{Kind, Tolerance, parse_dimension};
 use fastocr_render::{
     ADVISORY_NOTICE, AnnotationItem, FontFace, InspectionStatus, PageAnnotation, RenderOptions,
     font::read_font_bytes, read_system_malgun_bytes, render_page_overlay,
 };
-use fastocr_rules::{KindRuleConfig, RuleConfig, RuleEngine, RuleError, ToleranceRuleConfig};
+use fastocr_rules::{
+    FeedbackSample, KindRuleConfig, LearnedTier, LearningStore, MatchedBy, RuleConfig, RuleContext,
+    RuleEngine, RuleError, ToleranceRuleConfig,
+};
 use image::ImageFormat;
 use rfd::FileDialog;
 use tiff::encoder::{TiffEncoder, colortype};
@@ -61,6 +64,7 @@ enum RightPanelTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Rules,
+    Learning,
     Shortcuts,
     Display,
     Logs,
@@ -194,6 +198,8 @@ pub struct FastOcrApp {
     add_marking_drag: Option<(Pos2, Pos2)>,
     gauge_shortcuts: BTreeMap<String, char>,
     recording_shortcut_gauge: Option<String>,
+    learning_store: LearningStore,
+    learning_undo_entries: Vec<(usize, usize)>,
     canvas_badge_menu: Option<(usize, usize)>,
 }
 
@@ -226,6 +232,7 @@ impl FastOcrApp {
         let initial_shortcuts = load_gauge_shortcuts(&shortcuts_config_path(&args.rules_path));
         let initial_wheel_default =
             load_default_wheel_zoom_step_pct(&gui_settings_path(&args.rules_path));
+        let initial_learning = LearningStore::load_file(learning_config_path(&args.rules_path));
 
         let mut app = Self {
             rules_path: args.rules_path,
@@ -299,6 +306,8 @@ impl FastOcrApp {
             add_marking_drag: None,
             gauge_shortcuts: initial_shortcuts,
             recording_shortcut_gauge: None,
+            learning_store: initial_learning,
+            learning_undo_entries: Vec::new(),
             canvas_badge_menu: None,
         };
         app.refresh_settings_cache();
@@ -554,6 +563,7 @@ impl FastOcrApp {
         session.is_marked = false;
         session.clear_selection();
         session.clear_undo_history();
+        self.learning_undo_entries.clear();
         for page in &mut session.document.pages {
             page.items.clear();
         }
@@ -561,6 +571,7 @@ impl FastOcrApp {
         self.scan_hud = Some((0, ScanHudState::new(now)));
         self.item_arrivals.clear();
         self.hidden_gauges.clear();
+        self.learning_undo_entries.clear();
         self.marquee_drag = None;
         self.add_marking_drag = None;
         self.canvas_badge_menu = None;
@@ -593,6 +604,7 @@ impl FastOcrApp {
             .map(|(_, engine)| Arc::clone(engine));
         let filter_non_dimensions = self.filter_non_dimensions;
         let general_tolerance_override = self.general_tolerance_override;
+        let learning_store = self.learning_store.clone();
         logger::log_info(&format!(
             "계측기 마킹 시작: file={} | pages={} | engine_cached={} | filter_non_dimensions={} | rules={} | assets={}",
             source_file,
@@ -652,13 +664,14 @@ impl FastOcrApp {
                         ));
                         let page_start = Instant::now();
                         let (page_annotation, filtered_out) =
-                            ReviewSession::recognize_page_streaming(
+                            ReviewSession::recognize_page_streaming_with_learning(
                                 &loaded_page,
                                 dpi,
                                 &rules,
                                 engine.as_ref(),
                                 filter_non_dimensions,
                                 general_tolerance_override,
+                                Some(&learning_store),
                                 |update| {
                                     let ev = match update {
                                         PageStreamUpdate::Detected {
@@ -995,6 +1008,7 @@ impl FastOcrApp {
         self.scan_hud = None;
         self.item_arrivals.clear();
         self.hidden_gauges.clear();
+        self.learning_undo_entries.clear();
         self.marquee_drag = None;
         self.add_marking_drag = None;
         self.canvas_badge_menu = None;
@@ -1099,10 +1113,11 @@ impl FastOcrApp {
                 self.rule_editor_error = None;
                 self.refresh_settings_cache();
                 if let Some(session) = self.session.as_mut() {
-                    let res = session.reload_rules_with_general_tolerance(
+                    let res = session.reload_rules_with_learning(
                         new_rules_path.clone(),
                         &rules,
                         self.general_tolerance_override,
+                        Some(&self.learning_store),
                     );
                     self.draft_key = None;
                     self.last_error = None;
@@ -1443,6 +1458,21 @@ impl FastOcrApp {
             return;
         }
         self.canvas_badge_menu = None;
+        let Some(cur_undo_len) = self.session.as_ref().map(|s| s.undo_len()) else {
+            return;
+        };
+        let mut rolled_back_samples = 0usize;
+        if self
+            .learning_undo_entries
+            .last()
+            .is_some_and(|&(len, _)| len == cur_undo_len)
+            && let Some((_, sample_count)) = self.learning_undo_entries.pop()
+        {
+            rolled_back_samples = self.learning_store.pop_recent(sample_count);
+            if rolled_back_samples > 0 {
+                self.save_learning_store();
+            }
+        }
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -1458,13 +1488,85 @@ impl FastOcrApp {
                 self.draft_key = None;
                 self.scroll_list_to_selected = true;
                 let remain = session.undo_len();
-                logger::log_info(&format!("실행 취소(Ctrl+Z): {label} | 남은 이력={remain}"));
-                self.status_message = format!("되돌리기 완료: {label} (남은 이력 {remain}건)");
+                logger::log_info(&format!(
+                    "실행 취소(Ctrl+Z): {label} | 학습 취소={rolled_back_samples} | 남은 이력={remain}"
+                ));
+                self.status_message = if rolled_back_samples > 0 {
+                    format!(
+                        "되돌리기 완료: {label} (학습 취소 {rolled_back_samples}건 · 남은 이력 {remain}건)"
+                    )
+                } else {
+                    format!("되돌리기 완료: {label} (남은 이력 {remain}건)")
+                };
             }
             None => {
                 self.status_message = "되돌릴 작업 이력이 없습니다.".to_owned();
             }
         }
+    }
+
+    fn save_learning_store(&self) {
+        let path = learning_config_path(&self.rules_path);
+        if let Err(err) = self.learning_store.save_file(&path) {
+            logger::log_warn(&format!(
+                "자가 학습 데이터 저장 실패 ({}): {err}",
+                path.display()
+            ));
+        }
+    }
+
+    fn build_feedback_sample(
+        &self,
+        session: &ReviewSession,
+        page_idx: usize,
+        item: &AnnotationItem,
+        chosen_gauge: &str,
+        yaml_rules: Option<&RuleEngine>,
+    ) -> Option<FeedbackSample> {
+        let trimmed = chosen_gauge.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if item.raw_text.is_none() && item.kind == Kind::Unknown {
+            return None;
+        }
+        let is_boxed_critical = session.item_is_boxed_critical(page_idx, item);
+        let base_gauge = if item.matched_by == MatchedBy::LearnedFeedback
+            && let Some(engine) = yaml_rules
+        {
+            let parsed = parse_dimension(
+                item.raw_text.as_deref(),
+                item.detection_confidence,
+                item.recognition_confidence,
+            );
+            let ctx = RuleContext {
+                general_tolerance: item.applied_tolerance_plus_minus.map(|hw| Tolerance {
+                    lower: -hw,
+                    upper: hw,
+                }),
+                conflicting_general_tolerance: false,
+                is_boxed_critical,
+            };
+            engine.evaluate(&parsed, &ctx).gauge
+        } else {
+            item.auto_gauge.clone()
+        };
+        let applied_tolerance_plus_minus = item
+            .tolerance
+            .map(|t| (t.upper - t.lower) * 0.5)
+            .or(item.applied_tolerance_plus_minus);
+
+        Some(FeedbackSample {
+            timestamp_ms: now_epoch_ms(),
+            normalized_text: LearningStore::normalize_text(item.raw_text.as_deref()),
+            kind: item.kind,
+            nominal: item.nominal,
+            has_explicit_tolerance: item.tolerance.is_some(),
+            applied_tolerance_plus_minus,
+            is_boxed_critical,
+            base_gauge,
+            chosen_gauge: trimmed.to_owned(),
+        })
     }
 
     fn configured_gauge_list(&self) -> Vec<String> {
@@ -1593,32 +1695,80 @@ impl FastOcrApp {
 
     fn apply_gauge_to_selected(&mut self, new_gauge: Option<String>) {
         self.canvas_badge_menu = None;
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        let page_idx = session.current_page_idx;
-        let ids = session.selected_ids_sorted();
-        if ids.is_empty() {
-            return;
-        }
         let normalized = new_gauge
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        session.set_items_gauge(page_idx, &ids, normalized.clone());
+
+        let mut pending_samples = Vec::new();
+        let (page_idx, ids, changed, new_undo_len) = {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            let page_idx = session.current_page_idx;
+            let ids = session.selected_ids_sorted();
+            if ids.is_empty() {
+                return;
+            }
+            if self.learning_store.config.enabled
+                && let Some(chosen) = normalized.as_deref()
+                && let Some(page) = session.document.pages.get(page_idx)
+            {
+                let yaml_rules = RuleEngine::from_config(&self.rule_editor_draft).ok();
+                for id in &ids {
+                    if let Some(item) = page.items.iter().find(|it| it.id == *id)
+                        && item.gauge != normalized
+                        && let Some(sample) = self.build_feedback_sample(
+                            session,
+                            page_idx,
+                            item,
+                            chosen,
+                            yaml_rules.as_ref(),
+                        )
+                    {
+                        pending_samples.push(sample);
+                    }
+                }
+            }
+            let Some(session) = self.session.as_mut() else {
+                return;
+            };
+            let changed = session.set_items_gauge(page_idx, &ids, normalized.clone());
+            (page_idx, ids, changed, session.undo_len())
+        };
+
+        let mut learned_added = 0usize;
+        if changed > 0 && !pending_samples.is_empty() {
+            learned_added = pending_samples.len();
+            for sample in pending_samples {
+                self.learning_store.record_sample(sample);
+            }
+            self.learning_undo_entries
+                .push((new_undo_len, learned_added));
+            self.save_learning_store();
+        }
+
         self.custom_gauge_draft = normalized.clone().unwrap_or_default();
         self.draft_key = None;
         let label = normalized.as_deref().unwrap_or("미할당");
         logger::log_info(&format!(
-            "계측기 변경 적용: page={} | count={} | gauge={label} | ids={ids:?}",
+            "계측기 변경 적용: page={} | count={} | gauge={label} | learned={learned_added} | ids={ids:?}",
             page_idx + 1,
             ids.len()
         ));
-        self.status_message = if ids.len() == 1 {
+        let base_msg = if ids.len() == 1 {
             format!("항목 #{} 계측기 → {label}", ids[0])
         } else {
             format!("선택 {}건 계측기 → {label}", ids.len())
+        };
+        self.status_message = if learned_added > 0 {
+            format!(
+                "{base_msg} (자가 학습 누적 {}건)",
+                self.learning_store.samples.len()
+            )
+        } else {
+            base_msg
         };
     }
 
@@ -2143,6 +2293,9 @@ impl FastOcrApp {
                         }
                         if ui.button("판정 규칙 편집...").clicked() {
                             act_open_settings = Some(SettingsTab::Rules);
+                        }
+                        if ui.button("자가 학습 설정...").clicked() {
+                            act_open_settings = Some(SettingsTab::Learning);
                         }
                         if ui.button("계측기 단축키 설정...").clicked() {
                             act_open_settings = Some(SettingsTab::Shortcuts);
@@ -3695,6 +3848,20 @@ impl FastOcrApp {
                                         .size(11.5),
                                 );
                                 ui.end_row();
+
+                                ui.label(RichText::new("판정 근거").size(11.5).color(pal.muted));
+                                ui.label(
+                                    RichText::new(matched_by_korean(item.matched_by))
+                                        .size(11.5)
+                                        .color(if item.matched_by == MatchedBy::LearnedFeedback {
+                                            pal.accent
+                                        } else {
+                                            pal.text
+                                        }),
+                                );
+                                ui.label("");
+                                ui.label("");
+                                ui.end_row();
                             });
 
                         if !item.review_reasons.is_empty() {
@@ -3825,21 +3992,33 @@ impl FastOcrApp {
                     });
             });
 
+        let mut reset_negative_sample = None;
+        if reset_requested
+            && self.learning_store.config.enabled
+            && item.manual_override
+            && item.gauge != item.auto_gauge
+            && let Some(auto_g) = item.auto_gauge.as_deref()
+            && let Some(session) = self.session.as_ref()
+        {
+            let yaml_rules = RuleEngine::from_config(&self.rule_editor_draft).ok();
+            reset_negative_sample =
+                self.build_feedback_sample(session, page_idx, &item, auto_g, yaml_rules.as_ref());
+        }
+
+        let mut save_reset_learning = false;
         if let Some(session) = self.session.as_mut() {
             if unconfirm_requested {
                 session.unconfirm_item(page_idx, item_id);
                 self.status_message = format!("항목 #{item_id} 확정을 되돌렸습니다.");
             }
             if reset_requested {
-                session.reset_item_to_auto(page_idx, item_id);
+                let changed = session.reset_item_to_auto(page_idx, item_id);
                 self.draft_key = None;
-            }
-            if let Some(new_gauge) = clicked_gauge {
-                session.set_item_gauge(page_idx, item_id, new_gauge.clone());
-                self.custom_gauge_draft = new_gauge.unwrap_or_default();
-            }
-            if apply_custom_gauge {
-                session.set_item_gauge(page_idx, item_id, Some(self.custom_gauge_draft.clone()));
+                if changed && let Some(sample) = reset_negative_sample.take() {
+                    self.learning_store.record_sample(sample);
+                    self.learning_undo_entries.push((session.undo_len(), 1));
+                    save_reset_learning = true;
+                }
             }
             if let Some(st) = next_status {
                 session.set_item_status(page_idx, item_id, st);
@@ -3847,6 +4026,15 @@ impl FastOcrApp {
             if note_changed {
                 session.set_item_note(page_idx, item_id, Some(self.note_draft.clone()));
             }
+        }
+        if save_reset_learning {
+            self.save_learning_store();
+        }
+        if let Some(new_gauge) = clicked_gauge {
+            self.apply_gauge_to_selected(new_gauge);
+        } else if apply_custom_gauge {
+            let custom = self.custom_gauge_draft.clone();
+            self.apply_gauge_to_selected(Some(custom));
         }
         if focus_requested {
             self.focus_selected_item();
@@ -4057,6 +4245,7 @@ impl FastOcrApp {
         ui.horizontal(|ui| {
             for (tab, label) in [
                 (SettingsTab::Rules, "판정 규칙"),
+                (SettingsTab::Learning, "자가 학습"),
                 (SettingsTab::Shortcuts, "계측기 단축키"),
                 (SettingsTab::Display, "화면 · 마킹"),
                 (SettingsTab::Logs, "진단 로그 · 보안"),
@@ -4431,6 +4620,277 @@ impl FastOcrApp {
                             reset_rules_default = true;
                         }
                     });
+                }
+                SettingsTab::Learning => {
+                    let mut cfg_changed = false;
+                    let mut apply_learning_now = false;
+                    let mut clear_learning = false;
+                    let mut remove_pattern_key: Option<String> = None;
+                    let mut promote_suggestion: Option<(Kind, String)> = None;
+
+                    ui.label(
+                        RichText::new("사용자 수정 기반 자가 학습 루프")
+                            .strong()
+                            .size(13.0),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "사용자가 계측기를 수정할 때마다 패턴을 누적 학습해 다음 마킹·재평가에 자동 반영합니다.",
+                        )
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                    ui.add_space(4.0);
+
+                    if ui
+                        .checkbox(
+                            &mut self.learning_store.config.enabled,
+                            "계측기 수정 자동 학습 및 추론 반영 활성화",
+                        )
+                        .changed()
+                    {
+                        cfg_changed = true;
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("유형·공차 일반화 최소 누적:").size(12.0));
+                        let mut min_s = self.learning_store.config.min_samples;
+                        if ui
+                            .add(DragValue::new(&mut min_s).range(1..=10).suffix("회"))
+                            .changed()
+                        {
+                            self.learning_store.config.min_samples = min_s;
+                            cfg_changed = true;
+                        }
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("최소 일관성:").size(12.0));
+                        let mut conf_pct =
+                            (self.learning_store.config.min_confidence * 100.0).round() as usize;
+                        if ui
+                            .add(DragValue::new(&mut conf_pct).range(50..=100).suffix("%"))
+                            .changed()
+                        {
+                            self.learning_store.config.min_confidence =
+                                (conf_pct as f64 / 100.0).clamp(0.5, 1.0);
+                            cfg_changed = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "동일 원문 치수는 1회 수정부터 즉시 학습되고, 유사 치수 유형·공차 패턴은 위 누적 기준 충족 시 자동 일반화됩니다.",
+                        )
+                        .size(11.0)
+                        .color(pal.muted),
+                    );
+
+                    ui.separator();
+                    let patterns = self.learning_store.summarize_patterns();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "누적 수정 데이터: {}건 · 활성 학습 패턴: {}개",
+                                self.learning_store.samples.len(),
+                                patterns.len()
+                            ))
+                            .strong()
+                            .size(12.0),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.learning_store.samples.is_empty(),
+                                    Button::new(RichText::new("학습 초기화").color(pal.danger)),
+                                )
+                                .clicked()
+                            {
+                                clear_learning = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.session.is_some(),
+                                    Button::new("현재 도면에 반영"),
+                                )
+                                .clicked()
+                            {
+                                apply_learning_now = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "저장 파일: {}",
+                            learning_config_path(&self.rules_path).display()
+                        ))
+                        .size(11.0)
+                        .color(pal.muted),
+                    );
+
+                    let suggestions = self
+                        .learning_store
+                        .suggest_yaml_improvements(&self.rule_editor_draft);
+                    if !suggestions.is_empty() {
+                        ui.add_space(6.0);
+                        Frame::NONE
+                            .fill(pal.accent_bg)
+                            .stroke(Stroke::new(1.0, pal.accent))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("YAML 기본 규칙 영구 개선 제안")
+                                        .strong()
+                                        .size(12.0)
+                                        .color(pal.accent),
+                                );
+                                for sug in &suggestions {
+                                    ui.horizontal(|ui| {
+                                        let from_g = sug.current_gauge.as_deref().unwrap_or("없음");
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}: {} → {} ({}건 · {:.0}%)",
+                                                kind_korean(sug.kind),
+                                                from_g,
+                                                sug.suggested_gauge,
+                                                sug.support,
+                                                sug.confidence * 100.0
+                                            ))
+                                            .size(11.5),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.small_button("YAML 규칙에 반영").clicked() {
+                                                promote_suggestion = Some((
+                                                    sug.kind,
+                                                    sug.suggested_gauge.clone(),
+                                                ));
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("학습된 패턴 목록").strong().size(12.5));
+                    Frame::NONE
+                        .fill(pal.canvas_bg)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ScrollArea::vertical()
+                                .id_salt("learned_patterns_scroll")
+                                .max_height(185.0)
+                                .show(ui, |ui| {
+                                    if patterns.is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                "아직 활성화된 학습 패턴이 없습니다. 도면에서 계측기를 변경하면 자동으로 축적됩니다.",
+                                            )
+                                            .size(11.5)
+                                            .color(pal.muted),
+                                        );
+                                    } else {
+                                        for pat in &patterns {
+                                            ui.horizontal(|ui| {
+                                                let tier_lbl = match pat.tier {
+                                                    LearnedTier::ExactText => "[원문]",
+                                                    LearnedTier::FineFeature => "[세부]",
+                                                    LearnedTier::CoarseFeature => "[일반]",
+                                                };
+                                                ui.label(
+                                                    RichText::new(tier_lbl)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(pal.accent),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&pat.condition_label).size(11.5),
+                                                );
+                                                ui.label("→");
+                                                ui.label(
+                                                    RichText::new(&pat.learned_gauge)
+                                                        .strong()
+                                                        .size(11.5)
+                                                        .color(pal.gauge_color(Some(
+                                                            pat.learned_gauge.as_str(),
+                                                        ))),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "({}/{}건 · {:.0}%)",
+                                                        pat.support,
+                                                        pat.total_votes,
+                                                        pat.confidence * 100.0
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(pal.muted),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .small_button("×")
+                                                            .on_hover_text("이 패턴 학습 데이터 삭제")
+                                                            .clicked()
+                                                        {
+                                                            remove_pattern_key =
+                                                                Some(pat.pattern_key.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
+                                    }
+                                });
+                        });
+
+                    if cfg_changed {
+                        self.save_learning_store();
+                        if self.session.is_some() {
+                            let cur_rules = self.rules_path.clone();
+                            self.reload_rules_from_path(cur_rules);
+                        }
+                    } else if let Some(key) = remove_pattern_key {
+                        let removed = self.learning_store.remove_pattern(&key);
+                        self.save_learning_store();
+                        self.status_message = format!("학습 패턴 데이터 {removed}건을 삭제했습니다.");
+                        if self.session.is_some() {
+                            let cur_rules = self.rules_path.clone();
+                            self.reload_rules_from_path(cur_rules);
+                        }
+                    } else if clear_learning {
+                        self.learning_store.clear();
+                        self.learning_undo_entries.clear();
+                        self.save_learning_store();
+                        self.status_message = "자가 학습 데이터를 모두 초기화했습니다.".to_owned();
+                        if self.session.is_some() {
+                            let cur_rules = self.rules_path.clone();
+                            self.reload_rules_from_path(cur_rules);
+                        }
+                    } else if let Some((target_kind, new_gauge)) = promote_suggestion {
+                        if let Some(existing) = self
+                            .rule_editor_draft
+                            .kind_rules
+                            .iter_mut()
+                            .find(|kr| kr.kind == target_kind)
+                        {
+                            existing.gauge = new_gauge;
+                        } else {
+                            self.rule_editor_draft.kind_rules.push(KindRuleConfig {
+                                kind: target_kind,
+                                gauge: new_gauge,
+                                requires_review: matches!(
+                                    target_kind,
+                                    Kind::GdtFrame | Kind::Thread
+                                ),
+                                note: Some("자가 학습 제안으로 YAML 반영".to_owned()),
+                            });
+                        }
+                        self.save_and_apply_rule_draft();
+                    } else if apply_learning_now && self.session.is_some() {
+                        let cur_rules = self.rules_path.clone();
+                        self.reload_rules_from_path(cur_rules);
+                    }
                 }
                 SettingsTab::Shortcuts => {
                     let shortcut_gauges = self.configured_gauge_list();
@@ -5099,12 +5559,13 @@ impl FastOcrApp {
                                 .map(|(_, engine)| engine.as_ref() as &dyn OcrEngine);
                             let gen_override = self.general_tolerance_override;
                             if let Some(session) = self.session.as_mut()
-                                && let Some(outcome) = session.add_manual_item_from_bbox(
+                                && let Some(outcome) = session.add_manual_item_from_bbox_with_learning(
                                     page_idx,
                                     img_bbox,
                                     rules.as_ref(),
                                     engine_ref,
                                     gen_override,
+                                    Some(&self.learning_store),
                                 )
                             {
                                 self.show_overlay = true;
@@ -6659,6 +7120,34 @@ fn gui_settings_path(rules_path: &Path) -> PathBuf {
     }
 }
 
+fn learning_config_path(rules_path: &Path) -> PathBuf {
+    let candidate = rules_path.with_file_name("gauge_learning.json");
+    if candidate.as_os_str().is_empty() {
+        PathBuf::from("gauge_learning.json")
+    } else {
+        candidate
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn matched_by_korean(matched_by: MatchedBy) -> &'static str {
+    match matched_by {
+        MatchedBy::KindRule => "유형 우선 규칙",
+        MatchedBy::LargeGeneralTolerance => "대형 치수 기준",
+        MatchedBy::ToleranceRule => "공차 폭 규칙",
+        MatchedBy::PageGeneralToleranceRule => "도면/선택 공통공차",
+        MatchedBy::DefaultGeneralToleranceRule => "기본 공통공차",
+        MatchedBy::LearnedFeedback => "자가 학습 반영",
+        MatchedBy::Unmatched => "미분류",
+    }
+}
+
 fn gauge_is_visible(hidden: &HashSet<Option<String>>, gauge: Option<&str>) -> bool {
     !hidden.iter().any(|h| h.as_deref() == gauge)
 }
@@ -7160,6 +7649,18 @@ mod tests {
         assert_eq!(updated.get(&Some("V.C".to_owned())), Some(&1));
         assert_eq!(updated.get(&Some("3차원".to_owned())), Some(&1));
         assert_eq!(updated.get(&None), None);
+    }
+
+    #[test]
+    fn learning_config_path_and_matched_by_label_work() {
+        assert_eq!(
+            learning_config_path(Path::new("config/gauge_rules.yaml")),
+            PathBuf::from("config/gauge_learning.json")
+        );
+        assert_eq!(
+            matched_by_korean(MatchedBy::LearnedFeedback),
+            "자가 학습 반영"
+        );
     }
 
     #[test]

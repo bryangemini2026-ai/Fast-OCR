@@ -11,9 +11,9 @@ use fastocr_gui::{
     session::{PageStreamUpdate, ReviewSession, StatusFilter, format_reason_korean},
 };
 use fastocr_ocr::{OcrEngine, OcrError, OcrProgress, Point, Region};
-use fastocr_parse::ReviewReason;
+use fastocr_parse::{Kind, ReviewReason};
 use fastocr_render::{FontFace, InspectionStatus, RenderError, gauge_rgb};
-use fastocr_rules::{DecisionReason, RuleEngine};
+use fastocr_rules::{DecisionReason, FeedbackSample, LearningStore, MatchedBy, RuleEngine};
 use image::RgbImage;
 use tiff::encoder::{TiffEncoder, colortype};
 
@@ -1418,6 +1418,114 @@ fn undo_rolls_back_deletes_multi_edits_manual_add_and_respects_cap() {
         assert_eq!(session.set_items_gauge(0, &[1], Some(g.to_owned())), 1);
     }
     assert_eq!(session.undo_len(), 64);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn learning_loop_applies_learned_overrides_to_streaming_and_reload() {
+    struct LearningMockEngine;
+    impl OcrEngine for LearningMockEngine {
+        fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+            Ok(vec![
+                Region {
+                    polygon: box_poly(40.0, 40.0, 140.0, 70.0),
+                    text: Some("50±0.05".to_owned()),
+                    detection_confidence: Some(0.95),
+                    recognition_confidence: Some(0.96),
+                },
+                Region {
+                    polygon: box_poly(40.0, 120.0, 140.0, 150.0),
+                    text: Some("M10×1.5".to_owned()),
+                    detection_confidence: Some(0.95),
+                    recognition_confidence: Some(0.96),
+                },
+            ])
+        }
+    }
+
+    let dir = fresh_temp_dir("gui-learning-loop");
+    let tiff_path = dir.join("drawing.tif");
+    write_two_page_tiff(&tiff_path);
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let engine = LearningMockEngine;
+
+    // Baseline session without learning: 50±0.05 -> V.C, M10×1.5 -> V.C.
+    let mut session =
+        ReviewSession::from_tiff(&tiff_path, rules_path.clone(), &rules, &engine).unwrap();
+    assert_eq!(
+        session.document.pages[0].items[0].gauge.as_deref(),
+        Some("V.C")
+    );
+    assert_eq!(
+        session.document.pages[0].items[1].gauge.as_deref(),
+        Some("V.C")
+    );
+
+    // User confirms item #2 as-is, and overrides an exact pattern in LearningStore for 50±0.05 -> M.M.
+    session.set_item_status(0, 2, InspectionStatus::Confirmed);
+    let mut store = LearningStore::default();
+    store.record_sample(FeedbackSample {
+        timestamp_ms: 1,
+        normalized_text: Some("50±0.05".to_owned()),
+        kind: Kind::Length,
+        nominal: Some(50.0),
+        has_explicit_tolerance: true,
+        applied_tolerance_plus_minus: Some(0.05),
+        is_boxed_critical: false,
+        base_gauge: Some("V.C".to_owned()),
+        chosen_gauge: "M.M".to_owned(),
+    });
+    for ts in [2, 3] {
+        store.record_sample(FeedbackSample {
+            timestamp_ms: ts,
+            normalized_text: Some("M8×1.25".to_owned()),
+            kind: Kind::Thread,
+            nominal: Some(8.0),
+            has_explicit_tolerance: false,
+            applied_tolerance_plus_minus: None,
+            is_boxed_critical: false,
+            base_gauge: Some("V.C".to_owned()),
+            chosen_gauge: "나사게이지".to_owned(),
+        });
+    }
+
+    // 1) Reloading with learning updates all 3 unconfirmed items across 2 pages while preserving Confirmed #2 on page 1.
+    let summary = session.reload_rules_with_learning(rules_path, &rules, None, Some(&store));
+    assert_eq!(summary.updated_items, 3);
+    assert_eq!(summary.preserved_items, 1);
+    assert_eq!(
+        session.document.pages[0].items[0].gauge.as_deref(),
+        Some("M.M")
+    );
+    assert_eq!(
+        session.document.pages[0].items[0].matched_by,
+        MatchedBy::LearnedFeedback
+    );
+    assert_eq!(
+        session.document.pages[0].items[1].gauge.as_deref(),
+        Some("V.C")
+    );
+
+    // 2) Streaming recognition on a fresh marking applies both learned overrides automatically.
+    let loaded_page = &session.raw_pages[0];
+    let (stream_ann, _) = ReviewSession::recognize_page_streaming_with_learning(
+        loaded_page,
+        None,
+        &rules,
+        &engine,
+        true,
+        None,
+        Some(&store),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(stream_ann.items[0].gauge.as_deref(), Some("M.M"));
+    assert_eq!(stream_ann.items[0].matched_by, MatchedBy::LearnedFeedback);
+    assert_eq!(stream_ann.items[1].gauge.as_deref(), Some("나사게이지"));
+    assert_eq!(stream_ann.items[1].matched_by, MatchedBy::LearnedFeedback);
+    assert_eq!(stream_ann.items[1].status, InspectionStatus::NeedsReview);
 
     let _ = fs::remove_dir_all(&dir);
 }

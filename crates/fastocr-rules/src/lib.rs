@@ -1,4 +1,6 @@
-//! Conservative YAML gauge selection rules for parsed drawing dimensions.
+//! Conservative YAML gauge selection rules and offline self-learning feedback store.
+pub mod learning;
+
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -353,8 +355,14 @@ pub enum MatchedBy {
     ToleranceRule,
     PageGeneralToleranceRule,
     DefaultGeneralToleranceRule,
+    LearnedFeedback,
     Unmatched,
 }
+
+pub use learning::{
+    FeedbackSample, LearnedPatternSummary, LearnedPrediction, LearnedTier, LearningConfig,
+    LearningStore, RuleImprovementSuggestion,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewStatus {

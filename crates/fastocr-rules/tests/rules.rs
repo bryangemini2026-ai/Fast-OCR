@@ -2,8 +2,8 @@ use std::path::Path;
 
 use fastocr_parse::{Kind, ParsedDimension, parse_dimension};
 use fastocr_rules::{
-    DecisionReason, MatchedBy, ReviewStatus, RuleConfig, RuleContext, RuleEngine, RuleError,
-    ToleranceRuleConfig,
+    DecisionReason, FeedbackSample, LearnedTier, LearningStore, MatchedBy, ReviewStatus,
+    RuleConfig, RuleContext, RuleEngine, RuleError, ToleranceRuleConfig,
 };
 
 fn draft_engine() -> RuleEngine {
@@ -561,5 +561,173 @@ fn rule_config_rejects_invalid_edits_without_overwriting_disk() {
     ));
 
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel: keep");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn learning_store_learns_exact_callout_and_cancels_on_revert_feedback() {
+    let engine = draft_engine();
+    let mut store = LearningStore::default();
+    let ctx = RuleContext::default();
+    let dim = parse_ok("50.0 ±0.05");
+
+    let mut d0 = engine.evaluate(&dim, &ctx);
+    assert_eq!(d0.gauge.as_deref(), Some("V.C"));
+    assert_eq!(d0.matched_by, MatchedBy::ToleranceRule);
+
+    // One exact-text user correction immediately overrides identical callout.
+    store.record_sample(FeedbackSample {
+        timestamp_ms: 1,
+        normalized_text: Some("50.0 ±0.05".to_owned()),
+        kind: dim.kind,
+        nominal: dim.nominal,
+        has_explicit_tolerance: true,
+        applied_tolerance_plus_minus: d0.applied_tolerance_plus_minus,
+        is_boxed_critical: false,
+        base_gauge: d0.gauge.clone(),
+        chosen_gauge: "M.M".to_owned(),
+    });
+
+    let pred = store
+        .apply_to_decision(&parse_ok("  50.0  ±0.05 "), &ctx, &mut d0)
+        .expect("exact-text pattern should predict M.M");
+    assert_eq!(pred.tier, LearnedTier::ExactText);
+    assert_eq!(d0.gauge.as_deref(), Some("M.M"));
+    assert_eq!(d0.matched_by, MatchedBy::LearnedFeedback);
+
+    // Reverting back to YAML baseline twice outweighs the older override via recency decay.
+    for ts in [2, 3] {
+        store.record_sample(FeedbackSample {
+            timestamp_ms: ts,
+            normalized_text: Some("50.0 ±0.05".to_owned()),
+            kind: dim.kind,
+            nominal: dim.nominal,
+            has_explicit_tolerance: true,
+            applied_tolerance_plus_minus: Some(0.05),
+            is_boxed_critical: false,
+            base_gauge: Some("V.C".to_owned()),
+            chosen_gauge: "V.C".to_owned(),
+        });
+    }
+    let mut d_reverted = engine.evaluate(&dim, &ctx);
+    assert!(
+        store
+            .apply_to_decision(&dim, &ctx, &mut d_reverted)
+            .is_none()
+    );
+    assert_eq!(d_reverted.gauge.as_deref(), Some("V.C"));
+}
+
+#[test]
+fn learning_store_generalizes_feature_buckets_and_never_relaxes_needs_review() {
+    let engine = draft_engine();
+    let mut store = LearningStore::default();
+    let ctx = RuleContext::default();
+
+    // Two corrections on Diameter ±0.05 in different nominal ranges teach CoarseFeature rule.
+    for (ts, raw) in [(1, "Ø20 ±0.05"), (2, "Ø80 ±0.05")] {
+        let parsed = parse_ok(raw);
+        let base = engine.evaluate(&parsed, &ctx);
+        store.record_sample(FeedbackSample {
+            timestamp_ms: ts,
+            normalized_text: Some(raw.to_owned()),
+            kind: parsed.kind,
+            nominal: parsed.nominal,
+            has_explicit_tolerance: true,
+            applied_tolerance_plus_minus: base.applied_tolerance_plus_minus,
+            is_boxed_critical: false,
+            base_gauge: base.gauge.clone(),
+            chosen_gauge: "3차원".to_owned(),
+        });
+    }
+
+    // Unseen Diameter ±0.05 generalizes to 3차원 via CoarseFeature, keeping low-confidence NeedsReview intact.
+    let unseen_low_conf = parse_dimension(Some("Ø120 ±0.05"), Some(0.95), Some(0.55));
+    let mut decision = engine.evaluate(&unseen_low_conf, &ctx);
+    assert_eq!(decision.status, ReviewStatus::NeedsReview);
+    let pred = store
+        .apply_to_decision(&unseen_low_conf, &ctx, &mut decision)
+        .expect("feature bucket should generalize across unseen nominals");
+    assert_eq!(pred.tier, LearnedTier::CoarseFeature);
+    assert_eq!(decision.gauge.as_deref(), Some("3차원"));
+    assert_eq!(decision.matched_by, MatchedBy::LearnedFeedback);
+    assert_eq!(decision.status, ReviewStatus::NeedsReview);
+
+    // Unknown kind never generalizes across unrelated texts.
+    for (ts, raw) in [(10, "020"), (11, "030")] {
+        let unk = parse_ok(raw);
+        store.record_sample(FeedbackSample {
+            timestamp_ms: ts,
+            normalized_text: Some(raw.to_owned()),
+            kind: unk.kind,
+            nominal: unk.nominal,
+            has_explicit_tolerance: false,
+            applied_tolerance_plus_minus: None,
+            is_boxed_critical: false,
+            base_gauge: None,
+            chosen_gauge: "V.C".to_owned(),
+        });
+    }
+    let unrelated = parse_ok("040");
+    let mut d_unk = engine.evaluate(&unrelated, &ctx);
+    assert!(
+        store
+            .apply_to_decision(&unrelated, &ctx, &mut d_unk)
+            .is_none()
+    );
+}
+
+#[test]
+fn learning_store_roundtrips_json_undoes_and_suggests_yaml_improvements() {
+    let dir = std::env::temp_dir().join(format!("fastocr-learn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gauge_learning.json");
+
+    let mut store = LearningStore::default();
+    for (ts, raw) in [(1, "M6×1.0"), (2, "M8×1.25"), (3, "M10×1.5")] {
+        store.record_sample(FeedbackSample {
+            timestamp_ms: ts,
+            normalized_text: Some(raw.to_owned()),
+            kind: Kind::Thread,
+            nominal: Some(8.0),
+            has_explicit_tolerance: false,
+            applied_tolerance_plus_minus: None,
+            is_boxed_critical: false,
+            base_gauge: Some("V.C".to_owned()),
+            chosen_gauge: "나사게이지".to_owned(),
+        });
+    }
+
+    store.save_file(&path).unwrap();
+    let mut loaded = LearningStore::load_file(&path);
+    assert_eq!(loaded, store);
+
+    let suggestions = loaded.suggest_yaml_improvements(&RuleConfig::default_preset());
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0].kind, Kind::Thread);
+    assert_eq!(suggestions[0].current_gauge.as_deref(), Some("V.C"));
+    assert_eq!(suggestions[0].suggested_gauge, "나사게이지");
+    assert_eq!(suggestions[0].support, 3);
+
+    // pop_recent removes newest sample cleanly, and enabled=false bypasses prediction.
+    assert_eq!(loaded.pop_recent(1), 1);
+    assert_eq!(loaded.samples.len(), 2);
+
+    let patterns = loaded.summarize_patterns();
+    assert!(!patterns.is_empty());
+    let first_key = patterns[0].pattern_key.clone();
+    assert!(loaded.remove_pattern(&first_key) > 0);
+
+    loaded.config.enabled = false;
+    let engine = draft_engine();
+    let thread_dim = parse_ok("M12×1.75");
+    let mut d = engine.evaluate(&thread_dim, &RuleContext::default());
+    assert!(
+        loaded
+            .apply_to_decision(&thread_dim, &RuleContext::default(), &mut d)
+            .is_none()
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
