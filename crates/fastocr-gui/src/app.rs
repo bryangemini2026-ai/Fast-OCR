@@ -22,13 +22,13 @@ use eframe::{
         StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
     },
 };
-use fastocr_ocr::{OarEngine, OcrEngine, REQUIRED_ASSET_FILES};
+use fastocr_ocr::{OarEngine, OcrEngine};
 use fastocr_parse::{Kind, Tolerance};
 use fastocr_render::{
     ADVISORY_NOTICE, AnnotationItem, FontFace, InspectionStatus, PageAnnotation, RenderOptions,
     font::read_font_bytes, read_system_malgun_bytes, render_page_overlay,
 };
-use fastocr_rules::RuleEngine;
+use fastocr_rules::{KindRuleConfig, RuleConfig, RuleEngine, RuleError, ToleranceRuleConfig};
 use image::ImageFormat;
 use rfd::FileDialog;
 use tiff::encoder::{TiffEncoder, colortype};
@@ -48,8 +48,9 @@ use crate::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_WHEEL_ZOOM_STEP_PCT: f32 = 1.0;
-const WHEEL_ZOOM_PRESETS: [f32; 5] = [1.0, 2.0, 5.0, 10.0, 20.0];
+const DEFAULT_WHEEL_ZOOM_STEP_PCT: f32 = 25.0;
+const MAX_WHEEL_ZOOM_STEP_PCT: f32 = 50.0;
+const WHEEL_ZOOM_PRESETS: [f32; 5] = [1.0, 5.0, 10.0, 25.0, 50.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightPanelTab {
@@ -59,7 +60,7 @@ enum RightPanelTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
-    RulesAndModels,
+    Rules,
     Shortcuts,
     Display,
     Logs,
@@ -132,7 +133,9 @@ pub struct FastOcrApp {
     font_path: Option<PathBuf>,
     render_font: Option<FontFace>,
     cached_rules_preview: Result<Vec<String>, String>,
-    cached_missing_assets: Vec<&'static str>,
+    rule_editor_draft: RuleConfig,
+    rule_editor_dirty: bool,
+    rule_editor_error: Option<String>,
     recent_log_lines: Vec<String>,
     theme_mode: ThemeMode,
     show_right_panel: bool,
@@ -164,6 +167,7 @@ pub struct FastOcrApp {
     show_loupe_preview: bool,
     enable_marking_animation: bool,
     filter_non_dimensions: bool,
+    hidden_gauges: HashSet<Option<String>>,
     hovered_list_item_id: Option<usize>,
     scroll_list_to_selected: bool,
     allow_overwrite: bool,
@@ -185,6 +189,7 @@ pub struct FastOcrApp {
     default_general_tol: f64,
     wheel_point_accum_y: f32,
     wheel_zoom_step_pct: f32,
+    default_wheel_zoom_step_pct: f32,
     marquee_drag: Option<(Pos2, Pos2, bool)>,
     add_marking_drag: Option<(Pos2, Pos2)>,
     gauge_shortcuts: BTreeMap<String, char>,
@@ -219,6 +224,8 @@ impl FastOcrApp {
         apply_theme(&cc.egui_ctx, theme_mode);
 
         let initial_shortcuts = load_gauge_shortcuts(&shortcuts_config_path(&args.rules_path));
+        let initial_wheel_default =
+            load_default_wheel_zoom_step_pct(&gui_settings_path(&args.rules_path));
 
         let mut app = Self {
             rules_path: args.rules_path,
@@ -227,13 +234,15 @@ impl FastOcrApp {
             font_path: args.font_path,
             render_font,
             cached_rules_preview: Err("초기화 중".to_owned()),
-            cached_missing_assets: Vec::new(),
+            rule_editor_draft: RuleConfig::default_preset(),
+            rule_editor_dirty: false,
+            rule_editor_error: None,
             recent_log_lines: Vec::new(),
             theme_mode,
             show_right_panel: true,
             right_panel_tab: RightPanelTab::Dimensions,
             show_settings_modal: false,
-            settings_tab: SettingsTab::RulesAndModels,
+            settings_tab: SettingsTab::Rules,
             show_print_modal: false,
             print_all_pages: false,
             print_include_markings: true,
@@ -259,6 +268,7 @@ impl FastOcrApp {
             show_loupe_preview: true,
             enable_marking_animation: true,
             filter_non_dimensions: true,
+            hidden_gauges: HashSet::new(),
             hovered_list_item_id: None,
             scroll_list_to_selected: false,
             allow_overwrite: true,
@@ -283,7 +293,8 @@ impl FastOcrApp {
             general_tolerance_override: None,
             default_general_tol: 0.5,
             wheel_point_accum_y: 0.0,
-            wheel_zoom_step_pct: DEFAULT_WHEEL_ZOOM_STEP_PCT,
+            wheel_zoom_step_pct: initial_wheel_default,
+            default_wheel_zoom_step_pct: initial_wheel_default,
             marquee_drag: None,
             add_marking_drag: None,
             gauge_shortcuts: initial_shortcuts,
@@ -300,15 +311,26 @@ impl FastOcrApp {
     }
 
     fn refresh_settings_cache(&mut self) {
-        self.cached_missing_assets = OarEngine::missing_assets(&self.assets_dir);
         let loaded_rules = RuleEngine::from_yaml_file(&self.rules_path);
         if let Ok(r) = &loaded_rules {
             self.default_general_tol = r.default_general_tolerance_plus_minus();
+            if !self.rule_editor_dirty {
+                self.rule_editor_draft = r.to_config();
+                self.rule_editor_error = None;
+            }
         }
         self.cached_rules_preview = loaded_rules
             .map(|r| r.configured_gauges())
             .map_err(|e| e.to_string());
         self.recent_log_lines = logger::read_recent_lines(40);
+    }
+
+    fn open_settings_modal(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        self.show_settings_modal = true;
+        if !self.rule_editor_dirty {
+            self.refresh_settings_cache();
+        }
     }
 
     fn palette(&self) -> Palette {
@@ -396,33 +418,6 @@ impl FastOcrApp {
             .pick_file()
         {
             self.reload_rules_from_path(path);
-        }
-    }
-
-    fn pick_assets_dir(&mut self) {
-        if let Some(dir) = FileDialog::new().pick_folder() {
-            if self.assets_dir != dir {
-                self.cached_engine = None;
-                self.assets_dir = dir;
-            }
-            self.refresh_settings_cache();
-            if self.cached_missing_assets.is_empty() {
-                self.last_error = None;
-                logger::log_info(&format!(
-                    "오프라인 OCR 모델 폴더 변경 확인 완료: {}",
-                    self.assets_dir.display()
-                ));
-                self.status_message = format!(
-                    "오프라인 OCR 모델 폴더 확인 완료: {}",
-                    self.assets_dir.display()
-                );
-            } else {
-                self.set_error(format!(
-                    "모델 폴더에 필수 자산 {}개 누락: {}",
-                    self.cached_missing_assets.len(),
-                    self.cached_missing_assets.join(", ")
-                ));
-            }
         }
     }
 
@@ -565,6 +560,7 @@ impl FastOcrApp {
         let now = ctx.input(|i| i.time);
         self.scan_hud = Some((0, ScanHudState::new(now)));
         self.item_arrivals.clear();
+        self.hidden_gauges.clear();
         self.marquee_drag = None;
         self.add_marking_drag = None;
         self.canvas_badge_menu = None;
@@ -998,6 +994,7 @@ impl FastOcrApp {
         self.loupe_cache = None;
         self.scan_hud = None;
         self.item_arrivals.clear();
+        self.hidden_gauges.clear();
         self.marquee_drag = None;
         self.add_marking_drag = None;
         self.canvas_badge_menu = None;
@@ -1097,6 +1094,9 @@ impl FastOcrApp {
         match RuleEngine::from_yaml_file(&new_rules_path) {
             Ok(rules) => {
                 self.rules_path = new_rules_path.clone();
+                self.rule_editor_draft = rules.to_config();
+                self.rule_editor_dirty = false;
+                self.rule_editor_error = None;
                 self.refresh_settings_cache();
                 if let Some(session) = self.session.as_mut() {
                     let res = session.reload_rules_with_general_tolerance(
@@ -1483,6 +1483,78 @@ impl FastOcrApp {
         out
     }
 
+    fn is_gauge_visible(&self, gauge: Option<&str>) -> bool {
+        gauge_is_visible(&self.hidden_gauges, gauge)
+    }
+
+    fn is_item_gauge_visible(&self, page_idx: usize, item_id: usize) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return true;
+        };
+        let Some(page) = session.document.pages.get(page_idx) else {
+            return true;
+        };
+        page.items
+            .iter()
+            .find(|it| it.id == item_id)
+            .is_some_and(|it| self.is_gauge_visible(it.gauge.as_deref()))
+    }
+
+    fn gauge_filter_keys(&self) -> Vec<Option<String>> {
+        let mut keys: Vec<Option<String>> =
+            self.configured_gauge_list().into_iter().map(Some).collect();
+        if let Some(session) = self.session.as_ref()
+            && let Some(page) = session.current_page()
+        {
+            for item in &page.items {
+                if let Some(g) = item.gauge.as_ref()
+                    && !keys.iter().any(|k| k.as_ref() == Some(g))
+                {
+                    keys.push(Some(g.clone()));
+                }
+            }
+        }
+        keys.push(None);
+        keys
+    }
+
+    fn save_and_apply_rule_draft(&mut self) {
+        if self.pending_marking.is_some() {
+            self.rule_editor_error =
+                Some("마킹 진행 중에는 판정 규칙을 저장할 수 없습니다.".to_owned());
+            return;
+        }
+        match self.rule_editor_draft.save_yaml_file(&self.rules_path) {
+            Ok(_) => {
+                let target = self.rules_path.clone();
+                self.rule_editor_dirty = false;
+                self.rule_editor_error = None;
+                logger::log_info(&format!("GUI 판정 규칙 저장: {}", target.display()));
+                self.reload_rules_from_path(target);
+            }
+            Err(err) => {
+                let msg = format_rule_error_korean(&err);
+                logger::log_warn(&format!("GUI 판정 규칙 검증 실패: {msg}"));
+                self.rule_editor_error = Some(msg);
+            }
+        }
+    }
+
+    fn save_wheel_default_step_pct(&mut self, step_pct: f32) {
+        let clamped = step_pct.clamp(1.0, MAX_WHEEL_ZOOM_STEP_PCT);
+        let path = gui_settings_path(&self.rules_path);
+        match save_default_wheel_zoom_step_pct(&path, clamped) {
+            Ok(()) => {
+                self.default_wheel_zoom_step_pct = clamped;
+                self.wheel_zoom_step_pct = clamped;
+                self.last_error = None;
+                self.status_message =
+                    format!("마우스 휠 줌 기본값을 {clamped:.0}%로 저장했습니다.");
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
     fn format_gauge_with_shortcut(&self, gauge: &str) -> String {
         match self.gauge_shortcuts.get(gauge) {
             Some(ch) => format!("{gauge} ({ch})"),
@@ -1573,12 +1645,14 @@ impl FastOcrApp {
     }
 
     fn step_visible_selection(&mut self, delta: isize) {
+        let hidden = &self.hidden_gauges;
         let Some(session) = self.session.as_mut() else {
             return;
         };
         let visible_ids: Vec<usize> = session
             .visible_items_filtered(session.current_page_idx, &self.search_query)
             .into_iter()
+            .filter(|it| gauge_is_visible(hidden, it.gauge.as_deref()))
             .map(|it| it.id)
             .collect();
         if visible_ids.is_empty() {
@@ -1704,7 +1778,7 @@ impl FastOcrApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
-            self.show_settings_modal = true;
+            self.open_settings_modal(self.settings_tab);
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::F1)) {
@@ -1878,7 +1952,6 @@ impl FastOcrApp {
         let mut act_next_review = false;
         let mut act_pick_rules = false;
         let mut act_reapply_rules = false;
-        let mut act_pick_assets = false;
         let mut act_open_logs = false;
         let mut act_open_settings: Option<SettingsTab> = None;
         let mut act_toggle_theme = false;
@@ -2066,7 +2139,10 @@ impl FastOcrApp {
                             .add(Button::new("환경 설정...").shortcut_text("Ctrl+,"))
                             .clicked()
                         {
-                            act_open_settings = Some(SettingsTab::RulesAndModels);
+                            act_open_settings = Some(SettingsTab::Rules);
+                        }
+                        if ui.button("판정 규칙 편집...").clicked() {
+                            act_open_settings = Some(SettingsTab::Rules);
                         }
                         if ui.button("계측기 단축키 설정...").clicked() {
                             act_open_settings = Some(SettingsTab::Shortcuts);
@@ -2075,11 +2151,8 @@ impl FastOcrApp {
                             act_open_settings = Some(SettingsTab::Display);
                         }
                         ui.separator();
-                        if ui.button("판정 규칙 YAML 선택...").clicked() {
+                        if ui.button("다른 규칙 YAML 불러오기...").clicked() {
                             act_pick_rules = true;
-                        }
-                        if ui.button("오프라인 OCR 모델 폴더...").clicked() {
-                            act_pick_assets = true;
                         }
                     });
 
@@ -2148,15 +2221,12 @@ impl FastOcrApp {
         } else if act_reapply_rules {
             let current = self.rules_path.clone();
             self.reload_rules_from_path(current);
-        } else if act_pick_assets {
-            self.pick_assets_dir();
         } else if act_open_logs {
             if let Err(err) = open_directory_in_explorer(&self.log_dir) {
                 self.set_error(err);
             }
         } else if let Some(tab) = act_open_settings {
-            self.settings_tab = tab;
-            self.show_settings_modal = true;
+            self.open_settings_modal(tab);
         } else if act_toggle_theme {
             self.toggle_theme(ui.ctx());
         } else if act_open_help {
@@ -2339,15 +2409,19 @@ impl FastOcrApp {
                             self.fit_next_frame = true;
                         }
                         ui.label(RichText::new("휠").size(11.0).color(pal.muted))
-                            .on_hover_text("마우스 휠 한 칸당 확대/축소 비율 (1~25%)");
+                            .on_hover_text(format!(
+                                "마우스 휠 한 칸당 확대/축소 비율 (1~50%, 기본 {:.0}%)",
+                                self.default_wheel_zoom_step_pct
+                            ));
                         ui.add(
                             DragValue::new(&mut self.wheel_zoom_step_pct)
-                                .range(1.0..=25.0)
+                                .range(1.0..=MAX_WHEEL_ZOOM_STEP_PCT)
                                 .speed(0.5)
                                 .fixed_decimals(0)
                                 .suffix("%"),
                         );
-                        self.wheel_zoom_step_pct = self.wheel_zoom_step_pct.clamp(1.0, 25.0);
+                        self.wheel_zoom_step_pct =
+                            self.wheel_zoom_step_pct.clamp(1.0, MAX_WHEEL_ZOOM_STEP_PCT);
 
                         ui.separator();
                         for (flag, label, tip) in [
@@ -2415,7 +2489,7 @@ impl FastOcrApp {
             let target = (cur as isize + delta).max(0) as usize;
             self.switch_page(target);
         } else if open_settings {
-            self.show_settings_modal = true;
+            self.open_settings_modal(self.settings_tab);
         }
     }
 
@@ -2736,9 +2810,13 @@ impl FastOcrApp {
 
         ui.separator();
 
+        self.render_gauge_visibility_strip(ui, pal);
+        ui.separator();
+
         // 3. Flat tabular list
         let now = ui.ctx().input(|i| i.time);
         let ctrl_click = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let hidden = &self.hidden_gauges;
         let (page_idx, selected_set, primary_selected_id, list_rows) = {
             let Some(session) = self.session.as_ref() else {
                 return;
@@ -2749,6 +2827,7 @@ impl FastOcrApp {
             let rows: Vec<ListRow> = session
                 .visible_items_filtered(pidx, &self.search_query)
                 .into_iter()
+                .filter(|it| gauge_is_visible(hidden, it.gauge.as_deref()))
                 .filter(|it| live_reveal_progress(&self.item_arrivals, pidx, it.id, now).is_some())
                 .map(|it| {
                     let min_conf = match (it.detection_confidence, it.recognition_confidence) {
@@ -3078,6 +3157,77 @@ impl FastOcrApp {
 
         // 4. Selected Item Editor + Embedded Magnifier Loupe
         self.render_selected_item_editor(ui, page_idx, pal);
+    }
+
+    fn render_gauge_visibility_strip(&mut self, ui: &mut Ui, pal: Palette) {
+        let keys = self.gauge_filter_keys();
+        let filtering = !self.hidden_gauges.is_empty();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("표시 계측기").strong().size(11.5));
+            if filtering {
+                ui.label(RichText::new("(필터 적용 중)").size(10.5).color(pal.accent));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("해제").clicked() {
+                    for k in &keys {
+                        self.hidden_gauges.insert(k.clone());
+                    }
+                    self.canvas_badge_menu = None;
+                }
+                if ui
+                    .add_enabled(filtering, Button::new(RichText::new("전체").size(11.0)))
+                    .clicked()
+                {
+                    self.hidden_gauges.clear();
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+            for key in &keys {
+                let mut visible = !self.hidden_gauges.contains(key);
+                let g_color = pal.gauge_color(key.as_deref());
+                let label = key.as_deref().unwrap_or("미할당");
+                let changed = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let resp = ui.checkbox(&mut visible, "");
+                        let (swatch, _) =
+                            ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(swatch, CornerRadius::same(1), g_color);
+                        let lbl_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(label).size(11.0).color(if visible {
+                                        pal.text
+                                    } else {
+                                        pal.muted
+                                    }),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .clicked();
+                        if lbl_resp {
+                            visible = !visible;
+                        }
+                        resp.changed() || lbl_resp
+                    })
+                    .inner;
+                if changed {
+                    if visible {
+                        self.hidden_gauges.remove(key);
+                    } else {
+                        self.hidden_gauges.insert(key.clone());
+                        if let Some((menu_page, menu_id)) = self.canvas_badge_menu
+                            && !self.is_item_gauge_visible(menu_page, menu_id)
+                        {
+                            self.canvas_badge_menu = None;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn render_selected_item_editor(&mut self, ui: &mut Ui, page_idx: usize, pal: Palette) {
@@ -3811,20 +3961,18 @@ impl FastOcrApp {
     }
 
     fn render_settings_body(&mut self, ui: &mut Ui, pal: Palette) {
-        let missing_assets = self.cached_missing_assets.clone();
-        let rules_preview = self.cached_rules_preview.clone();
         let active_log_file = logger::active_log_file();
 
         let mut pick_rules = false;
-        let mut reapply_rules = false;
-        let mut pick_assets = false;
-        let mut refresh_cache = false;
+        let mut save_rules = false;
+        let mut revert_rules = false;
+        let mut reset_rules_default = false;
         let mut open_log_dir = false;
         let mut refresh_logs = false;
 
         ui.horizontal(|ui| {
             for (tab, label) in [
-                (SettingsTab::RulesAndModels, "규칙 · 모델"),
+                (SettingsTab::Rules, "판정 규칙"),
                 (SettingsTab::Shortcuts, "계측기 단축키"),
                 (SettingsTab::Display, "화면 · 마킹"),
                 (SettingsTab::Logs, "진단 로그 · 보안"),
@@ -3849,84 +3997,354 @@ impl FastOcrApp {
 
         ScrollArea::vertical()
             .id_salt("settings_modal_scroll")
-            .max_height(390.0)
+            .max_height(460.0)
             .show(ui, |ui| match self.settings_tab {
-                SettingsTab::RulesAndModels => {
-                    ui.label(RichText::new("계측기 판정 규칙 (YAML)").strong().size(13.0));
-                    ui.add_space(2.0);
-                    match &rules_preview {
-                        Ok(gauges) => {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} ({}종: {})",
-                                    file_label(&self.rules_path),
-                                    gauges.len(),
-                                    gauges.join(", ")
-                                ))
-                                .size(12.0)
-                                .color(pal.confirmed),
-                            );
-                        }
-                        Err(_) => {
-                            ui.label(
-                                RichText::new("규칙 YAML 파일을 불러올 수 없습니다.")
-                                    .size(12.0)
-                                    .color(pal.danger),
-                            );
+                SettingsTab::Rules => {
+                    let mut presets = vec![
+                        "R.G".to_owned(),
+                        "C.G".to_owned(),
+                        "3차원".to_owned(),
+                        "V.C".to_owned(),
+                        "M.M".to_owned(),
+                        "줄자".to_owned(),
+                    ];
+                    for kr in &self.rule_editor_draft.kind_rules {
+                        let g = kr.gauge.trim();
+                        if !g.is_empty() && !presets.iter().any(|p| p == g) {
+                            presets.push(g.to_owned());
                         }
                     }
+                    if let Some(g) = &self.rule_editor_draft.general_tolerance.large_nominal_gauge {
+                        let g = g.trim();
+                        if !g.is_empty() && !presets.iter().any(|p| p == g) {
+                            presets.push(g.to_owned());
+                        }
+                    }
+                    for tr in self
+                        .rule_editor_draft
+                        .tolerance_rules
+                        .iter()
+                        .chain(&self.rule_editor_draft.explicit_tolerance_rules)
+                        .chain(&self.rule_editor_draft.boxed_tolerance_rules)
+                    {
+                        let g = tr.gauge.trim();
+                        if !g.is_empty() && !presets.iter().any(|p| p == g) {
+                            presets.push(g.to_owned());
+                        }
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("계측기 판정 규칙 (YAML 직접 편집)")
+                                .strong()
+                                .size(13.0),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("다른 YAML 열기...").clicked() {
+                                pick_rules = true;
+                            }
+                            if self.rule_editor_dirty {
+                                ui.label(
+                                    RichText::new("변경됨 (저장 필요)")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(pal.review),
+                                );
+                            }
+                        });
+                    });
                     ui.label(
-                        RichText::new(self.rules_path.display().to_string())
+                        RichText::new(format!("적용 파일: {}", self.rules_path.display()))
                             .size(11.0)
                             .color(pal.muted),
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("규칙 YAML 변경...").clicked() {
-                            pick_rules = true;
+                    ui.label(
+                        RichText::new(
+                            "아래 값을 수정하고 '저장 및 적용'을 누르면 YAML 파일과 도면 마킹에 즉시 반영됩니다.",
+                        )
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                    if let Some(err) = &self.rule_editor_error {
+                        ui.add_space(4.0);
+                        Frame::NONE
+                            .fill(pal.danger_bg)
+                            .stroke(Stroke::new(1.0, pal.danger))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(err).size(11.5).color(pal.danger));
+                            });
+                    }
+                    ui.separator();
+
+                    let mut edited = false;
+
+                    // 1) Kind Rules
+                    ui.label(
+                        RichText::new("1. 치수 유형별 우선 규칙 (공차 구간보다 우선)")
+                            .strong()
+                            .size(12.5),
+                    );
+                    ui.add_space(3.0);
+                    let mut all_kinds = vec![
+                        Kind::Radius,
+                        Kind::Chamfer,
+                        Kind::Angle,
+                        Kind::GdtFrame,
+                        Kind::Thread,
+                    ];
+                    for kr in &self.rule_editor_draft.kind_rules {
+                        if !all_kinds.contains(&kr.kind) {
+                            all_kinds.push(kr.kind);
                         }
-                        if ui.button("규칙 다시 적용").clicked() {
-                            reapply_rules = true;
+                    }
+                    Grid::new("rule_editor_kind_grid")
+                        .num_columns(4)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("사용").size(11.0).color(pal.muted));
+                            ui.label(RichText::new("치수 유형").size(11.0).color(pal.muted));
+                            ui.label(RichText::new("계측기").size(11.0).color(pal.muted));
+                            ui.label(RichText::new("상태").size(11.0).color(pal.muted));
+                            ui.end_row();
+
+                            for kind in all_kinds {
+                                let pos = self
+                                    .rule_editor_draft
+                                    .kind_rules
+                                    .iter()
+                                    .position(|kr| kr.kind == kind);
+                                let mut enabled = pos.is_some();
+                                if ui.checkbox(&mut enabled, "").changed() {
+                                    edited = true;
+                                    if enabled {
+                                        let (def_g, def_rev) = match kind {
+                                            Kind::Radius => ("R.G", false),
+                                            Kind::Chamfer => ("C.G", false),
+                                            Kind::Angle => ("3차원", false),
+                                            Kind::GdtFrame => ("3차원", true),
+                                            Kind::Thread => ("V.C", true),
+                                            _ => ("V.C", false),
+                                        };
+                                        self.rule_editor_draft.kind_rules.push(KindRuleConfig {
+                                            kind,
+                                            gauge: def_g.to_owned(),
+                                            requires_review: def_rev,
+                                            note: None,
+                                        });
+                                    } else if let Some(idx) = pos {
+                                        self.rule_editor_draft.kind_rules.remove(idx);
+                                    }
+                                }
+                                ui.label(RichText::new(kind_korean(kind)).size(12.0));
+                                if let Some(idx) = self
+                                    .rule_editor_draft
+                                    .kind_rules
+                                    .iter()
+                                    .position(|kr| kr.kind == kind)
+                                {
+                                    let kr = &mut self.rule_editor_draft.kind_rules[idx];
+                                    if render_gauge_input_with_presets(
+                                        ui,
+                                        ("kind_g", format!("{kind:?}")),
+                                        &mut kr.gauge,
+                                        &presets,
+                                    ) {
+                                        edited = true;
+                                    }
+                                    if ui.checkbox(&mut kr.requires_review, "검토필요").changed()
+                                    {
+                                        edited = true;
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new("공차 규칙 따름")
+                                            .size(11.0)
+                                            .color(pal.muted),
+                                    );
+                                    ui.label("");
+                                }
+                                ui.end_row();
+                            }
+                        });
+
+                    ui.separator();
+
+                    // 2) General tolerance & large nominal
+                    ui.label(
+                        RichText::new("2. 일반공차 기본값 · 대형 치수 기준")
+                            .strong()
+                            .size(12.5),
+                    );
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("기본 공통공차: ±").size(12.0));
+                        if ui
+                            .add(
+                                DragValue::new(
+                                    &mut self
+                                        .rule_editor_draft
+                                        .general_tolerance
+                                        .default_plus_minus,
+                                )
+                                .range(0.001..=10.0)
+                                .speed(0.01)
+                                .fixed_decimals(3)
+                                .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            edited = true;
+                        }
+                        for preset in [0.3_f64, 0.5, 2.0] {
+                            let active = (self
+                                .rule_editor_draft
+                                .general_tolerance
+                                .default_plus_minus
+                                - preset)
+                                .abs()
+                                < 1e-6;
+                            let btn = Button::new(RichText::new(format!("{preset}")).size(11.0).color(
+                                if active { pal.accent_text } else { pal.text },
+                            ))
+                            .fill(if active {
+                                pal.accent
+                            } else {
+                                pal.surface_subtle
+                            });
+                            if ui.add(btn).clicked() {
+                                self.rule_editor_draft
+                                    .general_tolerance
+                                    .default_plus_minus = preset;
+                                edited = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut large_enabled = self
+                            .rule_editor_draft
+                            .general_tolerance
+                            .large_nominal_mm
+                            .is_some();
+                        if ui
+                            .checkbox(&mut large_enabled, "대형 공칭치수 별도 계측기 적용")
+                            .changed()
+                        {
+                            edited = true;
+                            if large_enabled {
+                                self.rule_editor_draft.general_tolerance.large_nominal_mm =
+                                    Some(300.0);
+                                self.rule_editor_draft
+                                    .general_tolerance
+                                    .large_nominal_gauge = Some("줄자".to_owned());
+                            } else {
+                                self.rule_editor_draft.general_tolerance.large_nominal_mm = None;
+                                self.rule_editor_draft
+                                    .general_tolerance
+                                    .large_nominal_gauge = None;
+                            }
+                        }
+                        if let Some(mm) = self
+                            .rule_editor_draft
+                            .general_tolerance
+                            .large_nominal_mm
+                            .as_mut()
+                        {
+                            if ui
+                                .add(
+                                    DragValue::new(mm)
+                                        .range(1.0..=10000.0)
+                                        .speed(1.0)
+                                        .fixed_decimals(1)
+                                        .suffix(" mm 이상"),
+                                )
+                                .changed()
+                            {
+                                edited = true;
+                            }
+                            ui.label("→");
+                            let gauge_buf = self
+                                .rule_editor_draft
+                                .general_tolerance
+                                .large_nominal_gauge
+                                .get_or_insert_with(|| "줄자".to_owned());
+                            if render_gauge_input_with_presets(
+                                ui,
+                                "large_nominal_g",
+                                gauge_buf,
+                                &presets,
+                            ) {
+                                edited = true;
+                            }
                         }
                     });
 
                     ui.separator();
 
-                    ui.label(RichText::new("오프라인 OCR 모델 폴더").strong().size(13.0));
-                    ui.add_space(2.0);
-                    if missing_assets.is_empty() {
-                        ui.label(
-                            RichText::new(format!(
-                                "준비 완료 ({}/{} 필수 자산)",
-                                REQUIRED_ASSET_FILES.len(),
-                                REQUIRED_ASSET_FILES.len()
-                            ))
-                            .size(12.0)
-                            .color(pal.confirmed),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "누락 {}개: {}",
-                                missing_assets.len(),
-                                missing_assets.join(", ")
-                            ))
-                            .size(12.0)
-                            .color(pal.review),
-                        );
-                    }
+                    // 3) Tolerance rule tables
                     ui.label(
-                        RichText::new(self.assets_dir.display().to_string())
-                            .size(11.0)
-                            .color(pal.muted),
+                        RichText::new("3. 공차 폭 구간 규칙 (상한 오름차순)")
+                            .strong()
+                            .size(12.5),
                     );
                     ui.add_space(4.0);
+                    if render_tolerance_rule_table(
+                        ui,
+                        "tol_general",
+                        "일반 치수 공차 구간 (tolerance_rules)",
+                        "개별 공차가 없는 일반 치수 적용 (예: ±0.03 이하 M.M / ±2.0 미만 V.C / ±2.0 이상 줄자)",
+                        &mut self.rule_editor_draft.tolerance_rules,
+                        &presets,
+                        pal,
+                    ) {
+                        edited = true;
+                    }
+                    ui.add_space(6.0);
+                    if render_tolerance_rule_table(
+                        ui,
+                        "tol_explicit",
+                        "개별 공차 치수 전용 구간 (explicit_tolerance_rules)",
+                        "도면에 개별 공차(±0.05 등)가 직접 표기된 치수에 적용",
+                        &mut self.rule_editor_draft.explicit_tolerance_rules,
+                        &presets,
+                        pal,
+                    ) {
+                        edited = true;
+                    }
+                    ui.add_space(6.0);
+                    if render_tolerance_rule_table(
+                        ui,
+                        "tol_boxed",
+                        "사각 박스 중요치수 전용 구간 (boxed_tolerance_rules)",
+                        "[310.0]처럼 사각 테두리로 감싸진 중요치수에 적용",
+                        &mut self.rule_editor_draft.boxed_tolerance_rules,
+                        &presets,
+                        pal,
+                    ) {
+                        edited = true;
+                    }
+
+                    if edited {
+                        self.rule_editor_dirty = true;
+                        self.rule_editor_error = None;
+                    }
+
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("모델 폴더 변경...").clicked() {
-                            pick_assets = true;
+                        let save_btn = Button::new(
+                            RichText::new("저장 및 적용")
+                                .strong()
+                                .color(pal.accent_text),
+                        )
+                        .fill(pal.accent);
+                        if ui.add(save_btn).clicked() {
+                            save_rules = true;
                         }
-                        if ui.button("상태 새로고침").clicked() {
-                            refresh_cache = true;
+                        if ui.button("파일 값으로 되돌리기").clicked() {
+                            revert_rules = true;
+                        }
+                        if ui.button("초기 기본 규칙").clicked() {
+                            reset_rules_default = true;
                         }
                     });
                 }
@@ -4048,12 +4466,12 @@ impl FastOcrApp {
                     );
                     ui.separator();
                     ui.label(
-                        RichText::new("마우스 휠 줌 감도 (1~25% / 칸)")
+                        RichText::new("마우스 휠 줌 감도 (1~50% / 칸)")
                             .strong()
                             .size(12.0),
                     );
                     ui.add(
-                        Slider::new(&mut self.wheel_zoom_step_pct, 1.0..=25.0)
+                        Slider::new(&mut self.wheel_zoom_step_pct, 1.0..=MAX_WHEEL_ZOOM_STEP_PCT)
                             .step_by(1.0)
                             .suffix("%"),
                     );
@@ -4075,7 +4493,35 @@ impl FastOcrApp {
                             }
                         }
                     });
-                    self.wheel_zoom_step_pct = self.wheel_zoom_step_pct.clamp(1.0, 25.0);
+                    self.wheel_zoom_step_pct =
+                        self.wheel_zoom_step_pct.clamp(1.0, MAX_WHEEL_ZOOM_STEP_PCT);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "시작 기본값: {:.0}% (저장 파일: gui_settings.json)",
+                            self.default_wheel_zoom_step_pct
+                        ))
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                    ui.horizontal(|ui| {
+                        let cur = self.wheel_zoom_step_pct;
+                        if ui
+                            .button(format!("현재 값({cur:.0}%)을 기본값으로 저장"))
+                            .clicked()
+                        {
+                            self.save_wheel_default_step_pct(cur);
+                        }
+                        let differs =
+                            (self.wheel_zoom_step_pct - self.default_wheel_zoom_step_pct).abs()
+                                > 0.05;
+                        if ui.add_enabled(differs, Button::new("기본값 적용")).clicked() {
+                            self.wheel_zoom_step_pct = self.default_wheel_zoom_step_pct;
+                        }
+                        if ui.button("초기값 복원 (25%)").clicked() {
+                            self.save_wheel_default_step_pct(DEFAULT_WHEEL_ZOOM_STEP_PCT);
+                        }
+                    });
                 }
                 SettingsTab::Logs => {
                     ui.label(RichText::new("진단 로그 (logs/)").strong().size(13.0));
@@ -4155,14 +4601,16 @@ impl FastOcrApp {
 
         if pick_rules {
             self.pick_and_load_rules();
-        } else if reapply_rules {
-            let current = self.rules_path.clone();
-            self.reload_rules_from_path(current);
-        } else if pick_assets {
-            self.pick_assets_dir();
-        } else if refresh_cache {
+        } else if save_rules {
+            self.save_and_apply_rule_draft();
+        } else if revert_rules {
+            self.rule_editor_dirty = false;
+            self.rule_editor_error = None;
             self.refresh_settings_cache();
-            self.status_message = "규칙·모델·로그 상태를 새로고침했습니다.".to_owned();
+        } else if reset_rules_default {
+            self.rule_editor_draft = RuleConfig::default_preset();
+            self.rule_editor_dirty = true;
+            self.rule_editor_error = None;
         } else if open_log_dir {
             if let Err(err) = open_directory_in_explorer(&self.log_dir) {
                 self.set_error(err);
@@ -4331,7 +4779,7 @@ impl FastOcrApp {
                     self.zoom = step_zoom_pct(
                         self.zoom,
                         wheel_steps,
-                        f64::from(self.wheel_zoom_step_pct.clamp(1.0, 25.0)),
+                        f64::from(self.wheel_zoom_step_pct.clamp(1.0, MAX_WHEEL_ZOOM_STEP_PCT)),
                     );
                     if let Some(pointer) = response.hover_pos() {
                         let center = avail_rect.center() + self.pan;
@@ -4401,6 +4849,9 @@ impl FastOcrApp {
                         .items
                         .iter()
                         .map(|it| {
+                            if !self.is_gauge_visible(it.gauge.as_deref()) {
+                                return None;
+                            }
                             live_reveal_progress(&self.item_arrivals, page_idx, it.id, now)?;
                             finite_bbox(&it.polygon).map(|(x0, y0, x1, y1)| {
                                 Rect::from_min_max(to_screen(x0, y0), to_screen(x1, y1)).expand(4.0)
@@ -4417,6 +4868,9 @@ impl FastOcrApp {
 
                     // Compute deterministic badge positions for all revealed visible items BEFORE pointer hit-testing.
                     for (idx, item) in page.items.iter().enumerate() {
+                        if !self.is_gauge_visible(item.gauge.as_deref()) {
+                            continue;
+                        }
                         let Some(reveal) =
                             live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
                         else {
@@ -4570,6 +5024,7 @@ impl FastOcrApp {
                                 )
                             {
                                 self.show_overlay = true;
+                                self.hidden_gauges.remove(&outcome.assigned_gauge);
                                 if self.pending_marking.is_none() {
                                     self.scan_hud = None;
                                 }
@@ -4655,7 +5110,10 @@ impl FastOcrApp {
                             let hit_id = hit_test_screen_markings(cur, &hit_entries).or_else(|| {
                                 let ix = (cur.x - img_rect.min.x) / self.zoom;
                                 let iy = (cur.y - img_rect.min.y) / self.zoom;
-                                self.session.as_ref()?.hit_test_item(page_idx, ix, iy)
+                                self.session
+                                    .as_ref()?
+                                    .hit_test_item(page_idx, ix, iy)
+                                    .filter(|&id| self.is_item_gauge_visible(page_idx, id))
                             });
                             if let Some(hit_id) = hit_id
                                 && let Some(session) = self.session.as_mut()
@@ -4676,7 +5134,10 @@ impl FastOcrApp {
                     let hit_id = hit_test_screen_markings(pos, &hit_entries).or_else(|| {
                         let ix = (pos.x - img_rect.min.x) / self.zoom;
                         let iy = (pos.y - img_rect.min.y) / self.zoom;
-                        self.session.as_ref()?.hit_test_item(page_idx, ix, iy)
+                        self.session
+                            .as_ref()?
+                            .hit_test_item(page_idx, ix, iy)
+                            .filter(|&id| self.is_item_gauge_visible(page_idx, id))
                     });
                     if let Some(hit_id) = hit_id {
                         if ctrl_down {
@@ -4714,7 +5175,10 @@ impl FastOcrApp {
                     let hit_id = hit_test_screen_markings(pos, &hit_entries).or_else(|| {
                         let ix = (pos.x - img_rect.min.x) / self.zoom;
                         let iy = (pos.y - img_rect.min.y) / self.zoom;
-                        self.session.as_ref()?.hit_test_item(page_idx, ix, iy)
+                        self.session
+                            .as_ref()?
+                            .hit_test_item(page_idx, ix, iy)
+                            .filter(|&id| self.is_item_gauge_visible(page_idx, id))
                     });
                     if let Some(hit_id) = hit_id {
                         if let Some(session) = self.session.as_mut()
@@ -4735,14 +5199,17 @@ impl FastOcrApp {
                     if self.marquee_drag.is_some() || self.add_marking_drag.is_some() {
                         None
                     } else {
-                    response.hover_pos().and_then(|pos| {
-                        hit_test_screen_markings(pos, &hit_entries).or_else(|| {
-                            let ix = (pos.x - img_rect.min.x) / self.zoom;
-                            let iy = (pos.y - img_rect.min.y) / self.zoom;
-                            self.session.as_ref()?.hit_test_item(page_idx, ix, iy)
+                        response.hover_pos().and_then(|pos| {
+                            hit_test_screen_markings(pos, &hit_entries).or_else(|| {
+                                let ix = (pos.x - img_rect.min.x) / self.zoom;
+                                let iy = (pos.y - img_rect.min.y) / self.zoom;
+                                self.session
+                                    .as_ref()?
+                                    .hit_test_item(page_idx, ix, iy)
+                                    .filter(|&id| self.is_item_gauge_visible(page_idx, id))
+                            })
                         })
-                    })
-                };
+                    };
                 let effective_hovered_id = hovered_canvas_item_id.or(self.hovered_list_item_id);
                 let mut hovered_tooltip: Option<(String, String, Option<f32>)> = None;
 
@@ -4775,6 +5242,7 @@ impl FastOcrApp {
                         && self.add_marking_drag.is_none()
                         && selected_ids_now.len() == 1
                         && let Some(sel_item) = session.selected_item()
+                        && self.is_gauge_visible(sel_item.gauge.as_deref())
                         && live_reveal_progress(&self.item_arrivals, page_idx, sel_item.id, now)
                             .is_some()
                         && let Some((bx0, by0, bx1, by1)) = finite_bbox(&sel_item.polygon)
@@ -4805,6 +5273,9 @@ impl FastOcrApp {
                     // Layer 1: Polygons (dimmed items + normal non-selected/non-hovered items).
                     for pass_dimmed in [true, false] {
                         for item in &page.items {
+                            if !self.is_gauge_visible(item.gauge.as_deref()) {
+                                continue;
+                            }
                             let Some(reveal) =
                                 live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
                             else {
@@ -5245,7 +5716,7 @@ impl FastOcrApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(540.0)
+                .default_width(640.0)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     self.render_settings_body(ui, pal);
@@ -5441,7 +5912,10 @@ impl FastOcrApp {
                                 ("Alt + 드래그", "도면 영역 지정해 수동 마킹 추가 (단건 OCR)"),
                                 ("Delete / Backspace", "선택된 마킹 즉시 삭제 (팝업 없음)"),
                                 ("Ctrl + Z", "마지막 마킹 삭제/수정 되돌리기 (롤백)"),
-                                ("마우스 휠 / 드래그 / 0", "줌(1~25% 조절) / 팬 / 화면 맞춤"),
+                                (
+                                    "마우스 휠 / 드래그 / 0",
+                                    "줌(1~50% 조절, 기본 25%) / 팬 / 화면 맞춤",
+                                ),
                             ] {
                                 ui.label(RichText::new(key).strong().monospace().color(pal.accent));
                                 ui.label(desc);
@@ -6092,6 +6566,239 @@ fn shortcuts_config_path(rules_path: &Path) -> PathBuf {
     }
 }
 
+fn gui_settings_path(rules_path: &Path) -> PathBuf {
+    let candidate = rules_path.with_file_name("gui_settings.json");
+    if candidate.as_os_str().is_empty() {
+        PathBuf::from("gui_settings.json")
+    } else {
+        candidate
+    }
+}
+
+fn gauge_is_visible(hidden: &HashSet<Option<String>>, gauge: Option<&str>) -> bool {
+    !hidden.iter().any(|h| h.as_deref() == gauge)
+}
+
+fn load_default_wheel_zoom_step_pct(path: &Path) -> f32 {
+    let Ok(file) = fs::File::open(path) else {
+        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
+    };
+    let mut bytes = Vec::new();
+    if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
+        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
+    };
+    let Some(map) = decode_shortcuts_json(&text) else {
+        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
+    };
+    map.get("default_wheel_zoom_step_pct")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map_or(DEFAULT_WHEEL_ZOOM_STEP_PCT, |v| {
+            v.clamp(1.0, MAX_WHEEL_ZOOM_STEP_PCT)
+        })
+}
+
+fn save_default_wheel_zoom_step_pct(path: &Path, step_pct: f32) -> Result<(), String> {
+    let clamped = if step_pct.is_finite() {
+        step_pct.clamp(1.0, MAX_WHEEL_ZOOM_STEP_PCT)
+    } else {
+        DEFAULT_WHEEL_ZOOM_STEP_PCT
+    };
+    let mut entries = fs::File::open(path)
+        .ok()
+        .and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(64 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .ok()
+                .filter(|_| bytes.len() <= 64 * 1024)?;
+            String::from_utf8(bytes)
+                .ok()
+                .and_then(|text| decode_shortcuts_json(&text))
+        })
+        .unwrap_or_default();
+    entries.insert(
+        "default_wheel_zoom_step_pct".to_owned(),
+        format!("{:.0}", clamped.round()),
+    );
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("화면 설정 폴더 생성 실패 ({}): {err}", parent.display()))?;
+    }
+    let json = encode_shortcuts_json(&entries);
+    fs::write(path, json.as_bytes())
+        .map_err(|err| format!("화면 설정 저장 실패 ({}): {err}", path.display()))
+}
+
+fn render_gauge_input_with_presets(
+    ui: &mut Ui,
+    id_salt: impl egui::AsIdSalt,
+    gauge: &mut String,
+    presets: &[String],
+) -> bool {
+    let mut changed = false;
+    ui.push_id(id_salt, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if ui
+                .add(TextEdit::singleline(gauge).desired_width(74.0))
+                .changed()
+            {
+                changed = true;
+            }
+            ui.menu_button("▼", |ui| {
+                for preset in presets {
+                    if ui.button(preset).clicked() {
+                        *gauge = preset.clone();
+                        changed = true;
+                    }
+                }
+            });
+        });
+    });
+    changed
+}
+
+fn render_tolerance_rule_table(
+    ui: &mut Ui,
+    id_salt: &'static str,
+    title: &str,
+    subtitle: &str,
+    rules: &mut Vec<ToleranceRuleConfig>,
+    presets: &[String],
+    pal: Palette,
+) -> bool {
+    let mut changed = false;
+    Frame::NONE
+        .fill(pal.surface_subtle)
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).strong().size(12.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("+ 구간 추가").clicked() {
+                        let prev_limit = rules.iter().filter_map(|r| r.max_plus_minus).next_back();
+                        let next_limit = match prev_limit {
+                            Some(v) if v < 1.0 => (v * 2.0 * 1000.0).round() / 1000.0,
+                            Some(v) => v + 0.5,
+                            None => 0.03,
+                        };
+                        let insert_at = rules
+                            .iter()
+                            .position(|r| r.max_plus_minus.is_none())
+                            .unwrap_or(rules.len());
+                        rules.insert(
+                            insert_at,
+                            ToleranceRuleConfig {
+                                max_plus_minus: Some(next_limit),
+                                exclusive: false,
+                                gauge: "V.C".to_owned(),
+                                requires_review: false,
+                                note: None,
+                            },
+                        );
+                        if !rules.iter().any(|r| r.max_plus_minus.is_none()) {
+                            rules.push(ToleranceRuleConfig {
+                                max_plus_minus: None,
+                                exclusive: false,
+                                gauge: "V.C".to_owned(),
+                                requires_review: false,
+                                note: None,
+                            });
+                        }
+                        changed = true;
+                    }
+                });
+            });
+            ui.label(RichText::new(subtitle).size(11.0).color(pal.muted));
+            ui.add_space(4.0);
+
+            let mut remove_idx: Option<usize> = None;
+            let total = rules.len();
+            for (idx, tr) in rules.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if let Some(limit) = tr.max_plus_minus.as_mut() {
+                        ui.label(RichText::new("±").size(11.5).color(pal.muted));
+                        if ui
+                            .add(
+                                DragValue::new(limit)
+                                    .range(0.001..=100.0)
+                                    .speed(0.01)
+                                    .fixed_decimals(3)
+                                    .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        let cmp_label = if tr.exclusive {
+                            "미만 (<)"
+                        } else {
+                            "이하 (≤)"
+                        };
+                        if ui.small_button(cmp_label).clicked() {
+                            tr.exclusive = !tr.exclusive;
+                            changed = true;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("그 외 (상한 없음)")
+                                .size(11.5)
+                                .color(pal.muted),
+                        );
+                    }
+                    ui.label("→");
+                    if render_gauge_input_with_presets(ui, (id_salt, idx), &mut tr.gauge, presets) {
+                        changed = true;
+                    }
+                    if ui.checkbox(&mut tr.requires_review, "검토").changed() {
+                        changed = true;
+                    }
+                    if tr.max_plus_minus.is_some()
+                        && total > 1
+                        && ui.small_button("×").on_hover_text("이 구간 삭제").clicked()
+                    {
+                        remove_idx = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = remove_idx {
+                rules.remove(idx);
+                changed = true;
+            }
+        });
+    changed
+}
+
+fn format_rule_error_korean(err: &RuleError) -> String {
+    match err {
+        RuleError::EmptyGauge => {
+            "계측기 이름이 비어 있거나 대형 치수 계측기가 지정되지 않았습니다.".to_owned()
+        }
+        RuleError::EmptyToleranceRules => "공차 구간 규칙이 최소 1개 이상 필요합니다.".to_owned(),
+        RuleError::InvalidThreshold(_) => {
+            "공차 또는 대형 치수 기준(mm)은 0보다 큰 유한한 숫자여야 합니다.".to_owned()
+        }
+        RuleError::InvalidToleranceOrder => {
+            "공차 구간 상한(mm)은 위에서 아래로 오름차순이어야 하며 마지막은 '그 외'여야 합니다."
+                .to_owned()
+        }
+        RuleError::DuplicateKind(k) => format!("유형 규칙이 중복되었습니다: {k:?}"),
+        RuleError::UnsupportedRuleKind(k) => format!("지원하지 않는 치수 유형입니다: {k:?}"),
+        RuleError::UnsupportedVersion(v) => format!("지원하지 않는 규칙 버전입니다: {v}"),
+        RuleError::Parse(msg) => format!("YAML 형식 오류: {msg}"),
+        RuleError::Io(io_err) => format!("파일 저장/읽기 오류: {io_err}"),
+        RuleError::TooLarge(max) => format!("YAML 파일 크기가 제한({max}B)을 초과했습니다."),
+    }
+}
+
 fn escape_json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -6293,9 +7000,43 @@ mod tests {
         assert_eq!(step_zoom_pct(1.0, 1, 2.0), 1.02);
         assert_eq!(step_zoom_pct(1.0, 1, 5.0), 1.05);
         assert_eq!(step_zoom_pct(1.0, 1, 10.0), 1.1);
-        assert_eq!(step_zoom_pct(1.0, 1, 20.0), 1.2);
+        assert_eq!(step_zoom_pct(1.0, 1, 25.0), 1.25);
+        assert_eq!(step_zoom_pct(1.0, 1, 50.0), 1.5);
         assert_eq!(step_zoom_pct(1.0, 1, 0.0), 1.01);
         assert_eq!(step_zoom_pct(1.0, 1, f64::NAN), 1.01);
+    }
+
+    #[test]
+    fn default_wheel_zoom_is_25_pct_and_persists_custom_default() {
+        assert_eq!(DEFAULT_WHEEL_ZOOM_STEP_PCT, 25.0);
+        let dir = std::env::temp_dir().join(format!("fastocr-guiset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui_settings.json");
+
+        assert_eq!(load_default_wheel_zoom_step_pct(&path), 25.0);
+        save_default_wheel_zoom_step_pct(&path, 15.0).unwrap();
+        assert_eq!(load_default_wheel_zoom_step_pct(&path), 15.0);
+        save_default_wheel_zoom_step_pct(&path, 99.0).unwrap();
+        assert_eq!(load_default_wheel_zoom_step_pct(&path), 50.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gauge_visibility_filter_shows_only_checked_gauges() {
+        let mut hidden = HashSet::new();
+        assert!(gauge_is_visible(&hidden, Some("V.C")));
+        assert!(gauge_is_visible(&hidden, None));
+
+        hidden.insert(Some("V.C".to_owned()));
+        assert!(!gauge_is_visible(&hidden, Some("V.C")));
+        assert!(gauge_is_visible(&hidden, Some("M.M")));
+        assert!(gauge_is_visible(&hidden, None));
+
+        hidden.insert(None);
+        assert!(!gauge_is_visible(&hidden, None));
+        assert!(gauge_is_visible(&hidden, Some("3차원")));
     }
 
     #[test]

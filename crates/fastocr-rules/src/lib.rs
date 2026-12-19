@@ -1,5 +1,10 @@
 //! Conservative YAML gauge selection rules for parsed drawing dimensions.
-use std::{collections::HashSet, fs::File, io::Read, path::Path};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::Read,
+    path::Path,
+};
 
 use fastocr_parse::{Kind, ParsedDimension, ReviewReason, Status, Tolerance};
 use serde::{Deserialize, Serialize};
@@ -88,6 +93,7 @@ struct KindRule {
     kind: Kind,
     gauge: String,
     requires_review: bool,
+    note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +108,234 @@ struct ToleranceRule {
     exclusive: bool,
     gauge: String,
     requires_review: bool,
+    note: Option<String>,
+}
+
+/// Editable gauge rule config synchronized 1:1 with `config/gauge_rules.yaml`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleConfig {
+    pub version: u32,
+    pub kind_rules: Vec<KindRuleConfig>,
+    pub general_tolerance: GeneralToleranceRuleConfig,
+    pub tolerance_rules: Vec<ToleranceRuleConfig>,
+    pub explicit_tolerance_rules: Vec<ToleranceRuleConfig>,
+    pub boxed_tolerance_rules: Vec<ToleranceRuleConfig>,
+}
+
+/// Editable dimension-kind override rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KindRuleConfig {
+    pub kind: Kind,
+    pub gauge: String,
+    pub requires_review: bool,
+    pub note: Option<String>,
+}
+
+/// Editable general-tolerance and optional large-nominal override configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneralToleranceRuleConfig {
+    pub default_plus_minus: f64,
+    pub large_nominal_mm: Option<f64>,
+    pub large_nominal_gauge: Option<String>,
+}
+
+/// Editable tolerance half-width bucket (`max_plus_minus: None` is the catch-all last row).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToleranceRuleConfig {
+    pub max_plus_minus: Option<f64>,
+    pub exclusive: bool,
+    pub gauge: String,
+    pub requires_review: bool,
+    pub note: Option<String>,
+}
+
+impl RuleConfig {
+    /// Standard default preset matching `config/gauge_rules.yaml`.
+    pub fn default_preset() -> Self {
+        Self {
+            version: 1,
+            kind_rules: vec![
+                KindRuleConfig {
+                    kind: Kind::Radius,
+                    gauge: "R.G".to_owned(),
+                    requires_review: false,
+                    note: Some("반지름(R) 치수".to_owned()),
+                },
+                KindRuleConfig {
+                    kind: Kind::Chamfer,
+                    gauge: "C.G".to_owned(),
+                    requires_review: false,
+                    note: Some("모따기(C) 치수".to_owned()),
+                },
+                KindRuleConfig {
+                    kind: Kind::Angle,
+                    gauge: "3차원".to_owned(),
+                    requires_review: false,
+                    note: Some("각도 치수".to_owned()),
+                },
+                KindRuleConfig {
+                    kind: Kind::GdtFrame,
+                    gauge: "3차원".to_owned(),
+                    requires_review: true,
+                    note: Some("기하공차 프레임 (단일 영역 문맥 부족)".to_owned()),
+                },
+                KindRuleConfig {
+                    kind: Kind::Thread,
+                    gauge: "V.C".to_owned(),
+                    requires_review: true,
+                    note: Some("나사 치수 초안 (나사 게이지 별도 확인 필요)".to_owned()),
+                },
+            ],
+            general_tolerance: GeneralToleranceRuleConfig {
+                default_plus_minus: 0.5,
+                large_nominal_mm: None,
+                large_nominal_gauge: None,
+            },
+            tolerance_rules: vec![
+                ToleranceRuleConfig {
+                    max_plus_minus: Some(0.03),
+                    exclusive: false,
+                    gauge: "M.M".to_owned(),
+                    requires_review: false,
+                    note: Some("정밀 공차 (±0.03 이하)".to_owned()),
+                },
+                ToleranceRuleConfig {
+                    max_plus_minus: Some(2.0),
+                    exclusive: true,
+                    gauge: "V.C".to_owned(),
+                    requires_review: false,
+                    note: Some("일반 공차 (±0.03 초과 ~ ±2.0 미만)".to_owned()),
+                },
+                ToleranceRuleConfig {
+                    max_plus_minus: None,
+                    exclusive: false,
+                    gauge: "줄자".to_owned(),
+                    requires_review: false,
+                    note: Some("±2.0 이상 공통공차 (사각 박스 중요치수 제외)".to_owned()),
+                },
+            ],
+            explicit_tolerance_rules: vec![
+                ToleranceRuleConfig {
+                    max_plus_minus: Some(0.03),
+                    exclusive: false,
+                    gauge: "M.M".to_owned(),
+                    requires_review: false,
+                    note: Some("정밀 개별 공차 (±0.03 이하)".to_owned()),
+                },
+                ToleranceRuleConfig {
+                    max_plus_minus: None,
+                    exclusive: false,
+                    gauge: "V.C".to_owned(),
+                    requires_review: false,
+                    note: Some("개별 공차 명시 (줄자 제외)".to_owned()),
+                },
+            ],
+            boxed_tolerance_rules: vec![
+                ToleranceRuleConfig {
+                    max_plus_minus: Some(0.03),
+                    exclusive: false,
+                    gauge: "M.M".to_owned(),
+                    requires_review: false,
+                    note: Some("사각 박스 중요치수 (±0.03 이하)".to_owned()),
+                },
+                ToleranceRuleConfig {
+                    max_plus_minus: None,
+                    exclusive: false,
+                    gauge: "V.C".to_owned(),
+                    requires_review: false,
+                    note: Some("사각 박스 중요치수 (±0.03 초과, 줄자 제외)".to_owned()),
+                },
+            ],
+        }
+    }
+
+    /// Validate and render this config as readable UTF-8 YAML verified by `RuleEngine::from_yaml_str`.
+    pub fn to_yaml_string(&self) -> Result<String, RuleError> {
+        let engine = RuleEngine::from_config(self)?;
+        let normalized = engine.to_config();
+        let mut out = String::from(
+            "# 사내 계측기 선정 기준서 (YAML 수정 또는 GUI 환경 설정에서 편집 가능)\n",
+        );
+        out.push_str(&format!("version: {}\n\n", normalized.version));
+
+        out.push_str("# 우선순위 1: 치수 유형 규칙 (공차폭 규칙보다 우선)\n");
+        if normalized.kind_rules.is_empty() {
+            out.push_str("kind_rules: []\n\n");
+        } else {
+            out.push_str("kind_rules:\n");
+            for kr in &normalized.kind_rules {
+                out.push_str(&format!("  - kind: {}\n", yaml_kind_name(kr.kind)));
+                out.push_str(&format!("    gauge: {}\n", format_yaml_scalar(&kr.gauge)));
+                if kr.requires_review {
+                    out.push_str("    requires_review: true\n");
+                }
+                if let Some(note) = &kr.note {
+                    out.push_str(&format!("    note: {}\n", format_yaml_scalar(note)));
+                }
+            }
+            out.push('\n');
+        }
+
+        out.push_str("# 일반공차 기준 (개별 공차 미기재 Length/Diameter 적용)\n");
+        out.push_str("general_tolerance:\n");
+        out.push_str(&format!(
+            "  default_plus_minus: {}\n",
+            format_yaml_f64(normalized.general_tolerance.default_plus_minus)
+        ));
+        match (
+            normalized.general_tolerance.large_nominal_mm,
+            &normalized.general_tolerance.large_nominal_gauge,
+        ) {
+            (Some(mm), Some(gauge)) => {
+                out.push_str(&format!("  large_nominal_mm: {}\n", format_yaml_f64(mm)));
+                out.push_str(&format!(
+                    "  large_nominal_gauge: {}\n\n",
+                    format_yaml_scalar(gauge)
+                ));
+            }
+            _ => {
+                out.push_str("  large_nominal_mm: null\n");
+                out.push_str("  large_nominal_gauge: null\n\n");
+            }
+        }
+
+        write_tolerance_section(
+            &mut out,
+            "# 우선순위 2/3: 공차 반폭((upper - lower) / 2) 기준 오름차순 구간",
+            "tolerance_rules",
+            &normalized.tolerance_rules,
+        );
+        out.push('\n');
+        write_tolerance_section(
+            &mut out,
+            "# 개별 공차가 도면에 명시된 치수 전용 구간 (줄자 제외)",
+            "explicit_tolerance_rules",
+            &normalized.explicit_tolerance_rules,
+        );
+        out.push('\n');
+        write_tolerance_section(
+            &mut out,
+            "# 사각 박스 중요치수 전용 구간 (줄자 제외)",
+            "boxed_tolerance_rules",
+            &normalized.boxed_tolerance_rules,
+        );
+
+        let _ = RuleEngine::from_yaml_str(&out)?;
+        Ok(out)
+    }
+
+    /// Validate, serialize to YAML, write to `path`, and return the reloaded `RuleEngine`.
+    pub fn save_yaml_file(&self, path: impl AsRef<Path>) -> Result<RuleEngine, RuleError> {
+        let yaml = self.to_yaml_string()?;
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path_ref, yaml.as_bytes())?;
+        RuleEngine::from_yaml_str(&yaml)
+    }
 }
 
 /// Page-level context supplied when evaluating individual parsed dimensions.
@@ -181,6 +415,77 @@ impl RuleEngine {
         }
         let text = String::from_utf8(bytes).map_err(|err| RuleError::Parse(err.to_string()))?;
         Self::from_yaml_str(&text)
+    }
+
+    /// Parse and validate YAML gauge rules from an editable `RuleConfig`.
+    pub fn from_config(config: &RuleConfig) -> Result<Self, RuleError> {
+        let raw = RawRuleConfig {
+            version: config.version,
+            kind_rules: config
+                .kind_rules
+                .iter()
+                .map(|kr| RawKindRule {
+                    kind: kr.kind,
+                    gauge: kr.gauge.clone(),
+                    requires_review: kr.requires_review,
+                    note: kr.note.clone(),
+                })
+                .collect(),
+            general_tolerance: RawGeneralToleranceConfig {
+                default_plus_minus: config.general_tolerance.default_plus_minus,
+                large_nominal_mm: config.general_tolerance.large_nominal_mm,
+                large_nominal_gauge: config.general_tolerance.large_nominal_gauge.clone(),
+            },
+            tolerance_rules: config
+                .tolerance_rules
+                .iter()
+                .map(raw_tolerance_from_config)
+                .collect(),
+            explicit_tolerance_rules: Some(
+                config
+                    .explicit_tolerance_rules
+                    .iter()
+                    .map(raw_tolerance_from_config)
+                    .collect(),
+            ),
+            boxed_tolerance_rules: Some(
+                config
+                    .boxed_tolerance_rules
+                    .iter()
+                    .map(raw_tolerance_from_config)
+                    .collect(),
+            ),
+        };
+        validate_config(raw)
+    }
+
+    /// Export validated engine rules into an editable `RuleConfig`.
+    pub fn to_config(&self) -> RuleConfig {
+        let (large_nominal_mm, large_nominal_gauge) = match &self.general_tolerance.large_nominal {
+            Some((mm, gauge)) => (Some(*mm), Some(gauge.clone())),
+            None => (None, None),
+        };
+        RuleConfig {
+            version: 1,
+            kind_rules: self
+                .kind_rules
+                .iter()
+                .map(|kr| KindRuleConfig {
+                    kind: kr.kind,
+                    gauge: kr.gauge.clone(),
+                    requires_review: kr.requires_review,
+                    note: kr.note.clone(),
+                })
+                .collect(),
+            general_tolerance: GeneralToleranceRuleConfig {
+                default_plus_minus: self.general_tolerance.default_plus_minus,
+                large_nominal_mm,
+                large_nominal_gauge,
+            },
+            tolerance_rules: tolerance_configs_from_rules(&self.tolerance_rules),
+            explicit_tolerance_rules: tolerance_configs_from_rules(&self.explicit_tolerance_rules),
+            boxed_tolerance_rules: tolerance_configs_from_rules(&self.boxed_tolerance_rules),
+        }
     }
 
     /// Evaluate a single parsed dimension using explicit context.
@@ -416,6 +721,146 @@ fn positive_finite(value: f64, field: &'static str) -> Result<f64, RuleError> {
     Ok(value)
 }
 
+fn clean_note(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn raw_tolerance_from_config(tr: &ToleranceRuleConfig) -> RawToleranceRule {
+    RawToleranceRule {
+        max_plus_minus: tr.max_plus_minus,
+        exclusive: tr.exclusive,
+        gauge: tr.gauge.clone(),
+        requires_review: tr.requires_review,
+        note: tr.note.clone(),
+    }
+}
+
+fn tolerance_configs_from_rules(rules: &[ToleranceRule]) -> Vec<ToleranceRuleConfig> {
+    rules
+        .iter()
+        .map(|tr| ToleranceRuleConfig {
+            max_plus_minus: tr.max_plus_minus,
+            exclusive: tr.exclusive,
+            gauge: tr.gauge.clone(),
+            requires_review: tr.requires_review,
+            note: tr.note.clone(),
+        })
+        .collect()
+}
+
+fn yaml_kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Length => "Length",
+        Kind::Diameter => "Diameter",
+        Kind::Radius => "Radius",
+        Kind::Chamfer => "Chamfer",
+        Kind::Angle => "Angle",
+        Kind::Thread => "Thread",
+        Kind::GdtFrame => "GdtFrame",
+        Kind::GeneralTolerance => "GeneralTolerance",
+        Kind::Unknown => "Unknown",
+    }
+}
+
+fn format_yaml_f64(value: f64) -> String {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    let text = format!("{normalized}");
+    if text.contains('.') || text.contains('e') || text.contains('E') {
+        text
+    } else {
+        format!("{text}.0")
+    }
+}
+
+fn format_yaml_scalar(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    let is_reserved = matches!(
+        lower.as_str(),
+        "null"
+            | "~"
+            | "true"
+            | "false"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | "y"
+            | "n"
+            | ".inf"
+            | "+.inf"
+            | "-.inf"
+            | ".nan"
+    );
+    let has_control = value.chars().any(char::is_control);
+    if has_control {
+        let mut out = String::from("\"");
+        for ch in value.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        return out;
+    }
+    let starts_special = value.starts_with([
+        '-', '?', ':', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', '{', '}', '[', ']', ' ',
+        '\t', '#',
+    ]);
+    let ends_ws = value.ends_with([' ', '\t']);
+    let needs_quotes = value.is_empty()
+        || is_reserved
+        || starts_special
+        || ends_ws
+        || value.contains('#')
+        || value.contains(": ")
+        || value.ends_with(':')
+        || value.parse::<f64>().is_ok();
+    if needs_quotes {
+        format!("'{}'", value.replace('\'', "''"))
+    } else {
+        value.to_owned()
+    }
+}
+
+fn write_tolerance_section(
+    out: &mut String,
+    comment: &str,
+    key: &str,
+    rules: &[ToleranceRuleConfig],
+) {
+    out.push_str(comment);
+    out.push('\n');
+    out.push_str(key);
+    out.push_str(":\n");
+    for tr in rules {
+        match tr.max_plus_minus {
+            Some(limit) => {
+                out.push_str(&format!("  - max_plus_minus: {}\n", format_yaml_f64(limit)))
+            }
+            None => out.push_str("  - max_plus_minus: null\n"),
+        }
+        if tr.exclusive {
+            out.push_str("    exclusive: true\n");
+        }
+        out.push_str(&format!("    gauge: {}\n", format_yaml_scalar(&tr.gauge)));
+        if tr.requires_review {
+            out.push_str("    requires_review: true\n");
+        }
+        if let Some(note) = &tr.note {
+            out.push_str(&format!("    note: {}\n", format_yaml_scalar(note)));
+        }
+    }
+}
+
 fn validate_config(raw: RawRuleConfig) -> Result<RuleEngine, RuleError> {
     if raw.version != 1 {
         return Err(RuleError::UnsupportedVersion(raw.version));
@@ -424,7 +869,6 @@ fn validate_config(raw: RawRuleConfig) -> Result<RuleEngine, RuleError> {
     let mut seen_kinds = HashSet::new();
     let mut kind_rules = Vec::with_capacity(raw.kind_rules.len());
     for kr in raw.kind_rules {
-        let _ = kr.note;
         if matches!(kr.kind, Kind::Unknown | Kind::GeneralTolerance) {
             return Err(RuleError::UnsupportedRuleKind(kr.kind));
         }
@@ -435,6 +879,7 @@ fn validate_config(raw: RawRuleConfig) -> Result<RuleEngine, RuleError> {
             kind: kr.kind,
             gauge: clean_gauge(kr.gauge)?,
             requires_review: kr.requires_review,
+            note: clean_note(kr.note),
         });
     }
 
@@ -491,7 +936,7 @@ fn validate_tolerance_rules(raw: Vec<RawToleranceRule>) -> Result<Vec<ToleranceR
     let mut prev_limit: Option<f64> = None;
     let mut tolerance_rules = Vec::with_capacity(raw.len());
     for (idx, tr) in raw.into_iter().enumerate() {
-        let _ = tr.note;
+        let note = clean_note(tr.note);
         let gauge = clean_gauge(tr.gauge)?;
         match (idx == last_idx, tr.max_plus_minus) {
             (false, Some(limit)) => {
@@ -507,6 +952,7 @@ fn validate_tolerance_rules(raw: Vec<RawToleranceRule>) -> Result<Vec<ToleranceR
                     exclusive: tr.exclusive,
                     gauge,
                     requires_review: tr.requires_review,
+                    note,
                 });
             }
             (true, None) => {
@@ -515,6 +961,7 @@ fn validate_tolerance_rules(raw: Vec<RawToleranceRule>) -> Result<Vec<ToleranceR
                     exclusive: false,
                     gauge,
                     requires_review: tr.requires_review,
+                    note,
                 });
             }
             _ => return Err(RuleError::InvalidToleranceOrder),

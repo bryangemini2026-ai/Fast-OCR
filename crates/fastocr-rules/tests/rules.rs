@@ -1,7 +1,10 @@
 use std::path::Path;
 
-use fastocr_parse::{ParsedDimension, parse_dimension};
-use fastocr_rules::{DecisionReason, MatchedBy, ReviewStatus, RuleContext, RuleEngine, RuleError};
+use fastocr_parse::{Kind, ParsedDimension, parse_dimension};
+use fastocr_rules::{
+    DecisionReason, MatchedBy, ReviewStatus, RuleConfig, RuleContext, RuleEngine, RuleError,
+    ToleranceRuleConfig,
+};
 
 fn draft_engine() -> RuleEngine {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -445,4 +448,118 @@ fn explicit_rules_default_to_tolerance_rules_when_omitted() {
     let engine = RuleEngine::from_yaml_str(yaml).unwrap();
     let d = engine.evaluate_page(&[parse_ok("50±5")]);
     assert_eq!(d[0].gauge.as_deref(), Some("줄자"));
+}
+
+#[test]
+fn rule_config_roundtrips_repo_draft_yaml_and_evaluates_identically() {
+    let engine = draft_engine();
+    let config = engine.to_config();
+    assert_eq!(config, RuleConfig::default_preset());
+
+    let yaml = config.to_yaml_string().unwrap();
+    let reloaded = RuleEngine::from_yaml_str(&yaml).unwrap();
+    assert_eq!(reloaded.to_config(), config);
+
+    let samples = [
+        parse_ok("R12"),
+        parse_ok("C3"),
+        parse_ok("45°"),
+        parse_ok("M10×1.5"),
+        parse_ok("50±0.02"),
+        parse_ok("50±0.2"),
+        parse_ok("310.0"),
+        parse_ok("967.0"),
+    ];
+    let boxed = [false, false, false, false, false, false, true, false];
+    for tol_override in [None, Some(0.5), Some(2.0)] {
+        assert_eq!(
+            engine.evaluate_page_with_options(&samples, tol_override, Some(&boxed)),
+            reloaded.evaluate_page_with_options(&samples, tol_override, Some(&boxed))
+        );
+    }
+}
+
+#[test]
+fn rule_config_saves_edits_with_special_scalars_and_reloads_from_disk() {
+    let dir = std::env::temp_dir().join(format!("fastocr-rules-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nested").join("custom_rules.yaml");
+
+    let mut cfg = draft_engine().to_config();
+    cfg.general_tolerance.default_plus_minus = 0.25;
+    cfg.general_tolerance.large_nominal_mm = Some(300.0);
+    cfg.general_tolerance.large_nominal_gauge = Some("A:B #1".to_owned());
+    cfg.kind_rules
+        .iter_mut()
+        .find(|kr| kr.kind == Kind::Radius)
+        .unwrap()
+        .gauge = "true".to_owned();
+    cfg.tolerance_rules.insert(
+        1,
+        ToleranceRuleConfig {
+            max_plus_minus: Some(0.5),
+            exclusive: false,
+            gauge: "D.G".to_owned(),
+            requires_review: true,
+            note: Some("중간: 구간 #2".to_owned()),
+        },
+    );
+
+    let saved_engine = cfg.save_yaml_file(&path).unwrap();
+    let disk_engine = RuleEngine::from_yaml_file(&path).unwrap();
+    assert_eq!(saved_engine.to_config(), disk_engine.to_config());
+    assert_eq!(
+        disk_engine
+            .evaluate(&parse_ok("R10"), &RuleContext::default())
+            .gauge
+            .as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        disk_engine
+            .evaluate(&parse_ok("350"), &RuleContext::default())
+            .gauge
+            .as_deref(),
+        Some("A:B #1")
+    );
+    let d_mid = disk_engine.evaluate_page_with_general_tolerance(&[parse_ok("50")], Some(0.4));
+    assert_eq!(d_mid[0].gauge.as_deref(), Some("D.G"));
+    assert_eq!(d_mid[0].status, ReviewStatus::NeedsReview);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rule_config_rejects_invalid_edits_without_overwriting_disk() {
+    let dir = std::env::temp_dir().join(format!("fastocr-rules-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rules.yaml");
+    std::fs::write(&path, "sentinel: keep").unwrap();
+
+    let mut bad_empty = RuleConfig::default_preset();
+    bad_empty.tolerance_rules[0].gauge = "   ".to_owned();
+    assert!(matches!(
+        bad_empty.save_yaml_file(&path),
+        Err(RuleError::EmptyGauge)
+    ));
+
+    let mut bad_order = RuleConfig::default_preset();
+    bad_order.tolerance_rules[0].max_plus_minus = Some(3.0);
+    assert!(matches!(
+        bad_order.save_yaml_file(&path),
+        Err(RuleError::InvalidToleranceOrder)
+    ));
+
+    let mut bad_large = RuleConfig::default_preset();
+    bad_large.general_tolerance.large_nominal_mm = Some(300.0);
+    bad_large.general_tolerance.large_nominal_gauge = None;
+    assert!(matches!(
+        bad_large.save_yaml_file(&path),
+        Err(RuleError::EmptyGauge)
+    ));
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel: keep");
+    let _ = std::fs::remove_dir_all(&dir);
 }
