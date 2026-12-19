@@ -39,7 +39,7 @@ fn run() -> Result<()> {
         Command::Run(args) => args,
     };
 
-    let rules = RuleEngine::from_yaml_file(&args.rules_path).with_context(|| {
+    let rules = RuleEngine::from_approved_file(&args.rules_path).with_context(|| {
         format!(
             "규칙 파일을 읽을 수 없습니다: {}",
             args.rules_path.display()

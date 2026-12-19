@@ -1170,7 +1170,7 @@ fn unconfirm_item_reverts_confirmed_status_while_preserving_gauge() {
     assert!(session.unconfirm_item(0, 1));
     assert!(!session.unconfirm_item(0, 1)); // already reverted
     let it1 = &session.document.pages[0].items[0];
-    assert_eq!(it1.status, InspectionStatus::Auto);
+    assert_eq!(it1.status, InspectionStatus::NeedsReview);
     assert_eq!(it1.gauge.as_deref(), Some("3차원"));
     assert!(it1.manual_override);
 
@@ -1423,14 +1423,14 @@ fn undo_rolls_back_deletes_multi_edits_manual_add_and_respects_cap() {
 }
 
 #[test]
-fn learning_loop_applies_learned_overrides_to_streaming_and_reload() {
+fn learning_is_advisory_in_streaming_and_reload() {
     struct LearningMockEngine;
     impl OcrEngine for LearningMockEngine {
         fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
             Ok(vec![
                 Region {
                     polygon: box_poly(40.0, 40.0, 140.0, 70.0),
-                    text: Some("50±0.05".to_owned()),
+                    text: Some("50.0".to_owned()),
                     detection_confidence: Some(0.95),
                     recognition_confidence: Some(0.96),
                 },
@@ -1451,7 +1451,7 @@ fn learning_loop_applies_learned_overrides_to_streaming_and_reload() {
     let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
     let engine = LearningMockEngine;
 
-    // Baseline session without learning: 50±0.05 -> V.C, M10×1.5 -> V.C.
+    // Baseline session without learning: 50 -> V.C, M10×1.5 -> V.C.
     let mut session =
         ReviewSession::from_tiff(&tiff_path, rules_path.clone(), &rules, &engine).unwrap();
     assert_eq!(
@@ -1463,52 +1463,41 @@ fn learning_loop_applies_learned_overrides_to_streaming_and_reload() {
         Some("V.C")
     );
 
-    // User confirms item #2 as-is, and overrides an exact pattern in LearningStore for 50±0.05 -> M.M.
     session.set_item_status(0, 2, InspectionStatus::Confirmed);
     let mut store = LearningStore::default();
-    store.record_sample(FeedbackSample {
-        timestamp_ms: 1,
-        normalized_text: Some("50±0.05".to_owned()),
-        kind: Kind::Length,
-        nominal: Some(50.0),
-        has_explicit_tolerance: true,
-        applied_tolerance_plus_minus: Some(0.05),
-        is_boxed_critical: false,
-        base_gauge: Some("V.C".to_owned()),
-        chosen_gauge: "M.M".to_owned(),
-    });
-    for ts in [2, 3] {
-        store.record_sample(FeedbackSample {
-            timestamp_ms: ts,
-            normalized_text: Some("M8×1.25".to_owned()),
-            kind: Kind::Thread,
-            nominal: Some(8.0),
+    store.config.enabled = true;
+    for id in 1..=3 {
+        assert!(store.record_sample(FeedbackSample {
+            source_id: format!("{id:064x}"),
+            timestamp_ms: id,
+            normalized_text: Some("50.0".into()),
+            kind: Kind::Length,
+            nominal: Some(50.0),
             has_explicit_tolerance: false,
-            applied_tolerance_plus_minus: None,
+            applied_tolerance_plus_minus: Some(0.5),
             is_boxed_critical: false,
-            base_gauge: Some("V.C".to_owned()),
-            chosen_gauge: "나사게이지".to_owned(),
-        });
+            base_gauge: Some("V.C".into()),
+            chosen_gauge: "M.M".into(),
+        }));
     }
 
     // 1) Reloading with learning updates all 3 unconfirmed items across 2 pages while preserving Confirmed #2 on page 1.
     let summary = session.reload_rules_with_learning(rules_path, &rules, None, Some(&store));
     assert_eq!(summary.updated_items, 3);
     assert_eq!(summary.preserved_items, 1);
-    assert_eq!(
-        session.document.pages[0].items[0].gauge.as_deref(),
-        Some("M.M")
+    let item = &session.document.pages[0].items[0];
+    assert_eq!(item.gauge.as_deref(), Some("V.C"));
+    assert_eq!(item.matched_by, MatchedBy::DefaultGeneralToleranceRule);
+    assert_eq!(item.status, InspectionStatus::NeedsReview);
+    assert!(
+        item.review_reasons
+            .contains(&DecisionReason::LearningSuggestion)
     );
     assert_eq!(
-        session.document.pages[0].items[0].matched_by,
-        MatchedBy::LearnedFeedback
-    );
-    assert_eq!(
-        session.document.pages[0].items[1].gauge.as_deref(),
-        Some("V.C")
+        session.document.pages[0].items[1].status,
+        InspectionStatus::Confirmed
     );
 
-    // 2) Streaming recognition on a fresh marking applies both learned overrides automatically.
     let loaded_page = &session.raw_pages[0];
     let (stream_ann, _) = ReviewSession::recognize_page_streaming_with_learning(
         loaded_page,
@@ -1521,11 +1510,93 @@ fn learning_loop_applies_learned_overrides_to_streaming_and_reload() {
         |_| {},
     )
     .unwrap();
-    assert_eq!(stream_ann.items[0].gauge.as_deref(), Some("M.M"));
-    assert_eq!(stream_ann.items[0].matched_by, MatchedBy::LearnedFeedback);
-    assert_eq!(stream_ann.items[1].gauge.as_deref(), Some("나사게이지"));
-    assert_eq!(stream_ann.items[1].matched_by, MatchedBy::LearnedFeedback);
+    assert_eq!(stream_ann.items[0].gauge.as_deref(), Some("V.C"));
+    assert_eq!(stream_ann.items[0].status, InspectionStatus::NeedsReview);
+    assert_eq!(stream_ann.items[1].gauge.as_deref(), Some("V.C"));
     assert_eq!(stream_ann.items[1].status, InspectionStatus::NeedsReview);
-
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_clean_individually_confirmed_edits_can_be_submitted_once() {
+    let dir = fresh_temp_dir("quality-feedback");
+    let path = dir.join("quality.tif");
+    write_two_page_tiff(&path);
+    let rules = RuleEngine::from_approved_file(repo_rules_path()).unwrap();
+    let mut s =
+        ReviewSession::from_tiff(&path, repo_rules_path(), &rules, &MockEngine::new()).unwrap();
+    let mut store = LearningStore::default();
+    store.config.enabled = true;
+    assert!(s.set_item_gauge(0, 1, Some("3차원".into())));
+    assert!(s.feedback_sample(0, 1, 0).is_none());
+    assert!(!s.set_item_status(0, 1, InspectionStatus::Auto));
+    assert_eq!(
+        s.set_items_status(0, &[1, 3], InspectionStatus::Confirmed),
+        0
+    );
+    assert!(s.set_item_status(0, 1, InspectionStatus::Confirmed));
+    assert!(store.record_sample(s.feedback_sample(0, 1, 1).unwrap()));
+    assert!(!store.record_sample(s.feedback_sample(0, 1, 2).unwrap()));
+    assert!(s.reset_item_to_auto(0, 1));
+    assert!(s.feedback_sample(0, 1, 3).is_none());
+    assert!(s.set_item_status(0, 2, InspectionStatus::Confirmed));
+    assert!(s.feedback_sample(0, 2, 4).is_none());
+    assert_eq!(store.samples.len(), 1);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn legacy_learned_box_is_rechecked_and_mixed_edits_are_atomic() {
+    let dir = fresh_temp_dir("quality-box");
+    let path = dir.join("quality.tif");
+    write_two_page_tiff(&path);
+    let rules = RuleEngine::from_approved_file(repo_rules_path()).unwrap();
+    let mut s =
+        ReviewSession::from_tiff(&path, repo_rules_path(), &rules, &MockEngine::new()).unwrap();
+    let item = &mut s.document.pages[0].items[2];
+    item.raw_text = Some("[100.0]".into());
+    item.matched_by = MatchedBy::LearnedFeedback;
+    item.gauge = Some("줄자".into());
+    item.auto_gauge = item.gauge.clone();
+    item.status = InspectionStatus::Confirmed;
+    let json = dir.join("results.json");
+    let promoted = &mut s.document.pages[1].items[0];
+    promoted.kind = Kind::GdtFrame;
+    promoted.raw_text = Some("0.05".to_owned());
+    promoted.gauge = Some("줄자".to_owned());
+    promoted.auto_gauge = promoted.gauge.clone();
+    s.document.write_json_file(&json).unwrap();
+    let mut s = ReviewSession::from_results_json(&json, repo_rules_path(), &rules).unwrap();
+    let item = &s.document.pages[0].items[2];
+    assert_eq!(item.status, InspectionStatus::NeedsReview);
+    assert_ne!(item.gauge.as_deref(), Some("줄자"));
+    assert!(item.review_reasons.contains(&DecisionReason::BoxedCritical));
+    assert_eq!(s.set_items_gauge(0, &[1, 3], Some("줄자".into())), 0);
+    assert_eq!(s.document.pages[0].items[0].gauge.as_deref(), Some("R.G"));
+    assert_eq!(s.undo_len(), 0);
+    assert!(!s.set_item_gauge(0, 3, Some(" 줄 자 ".into())));
+    assert!(!s.set_item_status(0, 3, InspectionStatus::Auto));
+    assert_eq!(
+        s.set_items_status(0, &[1, 3], InspectionStatus::Confirmed),
+        0
+    );
+    assert_eq!(s.confirm_current_page_auto(), 1);
+    assert_eq!(
+        s.document.pages[0].items[2].status,
+        InspectionStatus::NeedsReview
+    );
+    s.reload_rules(repo_rules_path(), &rules);
+    let promoted = &s.document.pages[1].items[0];
+    assert_eq!(promoted.kind, Kind::GdtFrame);
+    assert_eq!(promoted.gauge.as_deref(), Some("3차원"));
+    assert_eq!(promoted.status, InspectionStatus::NeedsReview);
+    assert!(s.set_item_gauge(0, 3, Some("M.M".into())));
+    assert!(s.set_item_status(0, 3, InspectionStatus::Confirmed));
+    assert!(s.feedback_sample(0, 3, 0).is_none());
+    assert!(s.reset_item_to_auto(0, 3));
+    assert_eq!(
+        s.document.pages[0].items[2].status,
+        InspectionStatus::NeedsReview
+    );
+    let _ = fs::remove_dir_all(dir);
 }

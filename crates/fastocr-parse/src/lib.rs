@@ -48,6 +48,8 @@ pub enum ReviewReason {
     InvalidTolerance,
     #[error("drawing context required")]
     RequiresContext,
+    #[error("square-bracketed critical dimension")]
+    BoxedCritical,
 }
 
 /// Parsed values are candidates, never inspection approval. Always check status.
@@ -69,7 +71,13 @@ pub fn parse_dimension(
     detection_confidence: Option<f32>,
     recognition_confidence: Option<f32>,
 ) -> ParsedDimension<'_> {
-    let mut result = match parse_notation(text) {
+    let raw = text.map(str::trim).unwrap_or_default();
+    let inner = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| raw.strip_prefix('［').and_then(|s| s.strip_suffix('］')))
+        .filter(|s| s.bytes().any(|b| b.is_ascii_digit()));
+    let mut result = match parse_notation(inner.or(text)) {
         Ok(value) => value,
         Err(reason) => {
             let mut value = empty(text);
@@ -77,6 +85,14 @@ pub fn parse_dimension(
             value
         }
     };
+    if inner.is_some() {
+        // A framed value cannot establish a tolerance for the entire sheet.
+        if result.kind == Kind::GeneralTolerance {
+            result = empty(text);
+        }
+        result.raw_text = text;
+        result.review_reasons.push(ReviewReason::BoxedCritical);
+    }
     if matches!(result.kind, Kind::GdtFrame | Kind::GeneralTolerance) {
         result.review_reasons.push(ReviewReason::RequiresContext);
     }

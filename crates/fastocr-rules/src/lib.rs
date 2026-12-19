@@ -1,5 +1,6 @@
 //! Conservative YAML gauge selection rules and offline self-learning feedback store.
 pub mod learning;
+pub mod quality;
 
 use std::{
     collections::HashSet,
@@ -18,6 +19,8 @@ const TOLERANCE_EPSILON: f64 = 1e-9;
 
 #[derive(Debug, Error)]
 pub enum RuleError {
+    #[error("{0}")]
+    Quality(String),
     #[error("failed to read rules file: {0}")]
     Io(#[from] std::io::Error),
     #[error("rules file exceeds {0} byte limit")]
@@ -372,6 +375,12 @@ pub enum ReviewStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Error)]
 pub enum DecisionReason {
+    #[error("boxed critical dimension requires individual review")]
+    BoxedCritical,
+    #[error("gauge conflicts with protected dimension policy")]
+    UnsafeGauge,
+    #[error("learning candidate differs from approved rules")]
+    LearningSuggestion,
     #[error(transparent)]
     Parse(#[from] ReviewReason),
     #[error("matched rule requires manual review")]
@@ -414,6 +423,10 @@ impl RuleEngine {
 
     /// Read, bound-check (1 MiB max), parse, and validate YAML gauge rules from disk.
     pub fn from_yaml_file(path: impl AsRef<Path>) -> Result<Self, RuleError> {
+        Self::from_yaml_str(&Self::read_yaml(path.as_ref())?)
+    }
+
+    fn read_yaml(path: &Path) -> Result<String, RuleError> {
         let mut bytes = Vec::new();
         File::open(path)?
             .take(MAX_YAML_BYTES + 1)
@@ -422,7 +435,7 @@ impl RuleEngine {
             return Err(RuleError::TooLarge(MAX_YAML_BYTES));
         }
         let text = String::from_utf8(bytes).map_err(|err| RuleError::Parse(err.to_string()))?;
-        Self::from_yaml_str(&text)
+        Ok(text)
     }
 
     /// Parse and validate YAML gauge rules from an editable `RuleConfig`.
@@ -498,13 +511,25 @@ impl RuleEngine {
 
     /// Evaluate a single parsed dimension using explicit context.
     pub fn evaluate(&self, dim: &ParsedDimension<'_>, ctx: &RuleContext) -> Decision {
+        let ctx = RuleContext {
+            is_boxed_critical: ctx.is_boxed_critical
+                || dim.review_reasons.contains(&ReviewReason::BoxedCritical),
+            ..*ctx
+        };
         let mut review_reasons: Vec<DecisionReason> = dim
             .review_reasons
             .iter()
             .copied()
+            .filter(|reason| *reason != ReviewReason::BoxedCritical)
             .map(DecisionReason::Parse)
             .collect();
 
+        if ctx.is_boxed_critical {
+            review_reasons.push(DecisionReason::BoxedCritical);
+        }
+        if matches!(dim.kind, Kind::GdtFrame | Kind::Thread) {
+            push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
+        }
         if matches!(dim.kind, Kind::Unknown | Kind::GeneralTolerance) {
             if dim.kind == Kind::Unknown && review_reasons.is_empty() {
                 review_reasons.push(DecisionReason::UnmatchedDimension);
@@ -518,62 +543,82 @@ impl RuleEngine {
             };
         }
 
-        let (gauge, matched_by, applied_tolerance_plus_minus) =
-            if let Some(kind_rule) = self.kind_rules.iter().find(|r| r.kind == dim.kind) {
-                if kind_rule.requires_review {
-                    push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
-                }
-                (Some(kind_rule.gauge.clone()), MatchedBy::KindRule, None)
-            } else if let Some(tol) = dim.tolerance {
-                let half_width = (tol.upper - tol.lower) * 0.5;
-                let rule = match_rule_in(&self.explicit_tolerance_rules, half_width);
+        let (gauge, matched_by, applied_tolerance_plus_minus) = if let Some(kind_rule) =
+            self.kind_rules.iter().find(|r| r.kind == dim.kind)
+            && !((ctx.is_boxed_critical || dim.tolerance.is_some())
+                && matches!(dim.kind, Kind::Length | Kind::Diameter))
+        {
+            if kind_rule.requires_review {
+                push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
+            }
+            (Some(kind_rule.gauge.clone()), MatchedBy::KindRule, None)
+        } else if let Some(tol) = dim.tolerance {
+            let half_width = (tol.upper - tol.lower) * 0.5;
+            let table = if ctx.is_boxed_critical {
+                &self.boxed_tolerance_rules
+            } else {
+                &self.explicit_tolerance_rules
+            };
+            let rule = match_rule_in(table, half_width);
+            if rule.requires_review {
+                push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
+            }
+            (
+                Some(rule.gauge.clone()),
+                MatchedBy::ToleranceRule,
+                Some(half_width),
+            )
+        } else {
+            if ctx.conflicting_general_tolerance {
+                push_unique(
+                    &mut review_reasons,
+                    DecisionReason::ConflictingGeneralTolerance,
+                );
+            }
+            if !ctx.is_boxed_critical
+                && let Some((limit_mm, gauge)) = &self.general_tolerance.large_nominal
+                && dim
+                    .nominal
+                    .is_some_and(|n| n + TOLERANCE_EPSILON >= *limit_mm)
+            {
+                (Some(gauge.clone()), MatchedBy::LargeGeneralTolerance, None)
+            } else {
+                let (half_width, matched_by) = if let Some(tol) = ctx.general_tolerance {
+                    (
+                        (tol.upper - tol.lower) * 0.5,
+                        MatchedBy::PageGeneralToleranceRule,
+                    )
+                } else {
+                    (
+                        self.general_tolerance.default_plus_minus,
+                        MatchedBy::DefaultGeneralToleranceRule,
+                    )
+                };
+                let rules_table = if ctx.is_boxed_critical {
+                    &self.boxed_tolerance_rules
+                } else {
+                    &self.tolerance_rules
+                };
+                let rule = match_rule_in(rules_table, half_width);
                 if rule.requires_review {
                     push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
                 }
-                (
-                    Some(rule.gauge.clone()),
-                    MatchedBy::ToleranceRule,
-                    Some(half_width),
-                )
-            } else {
-                if ctx.conflicting_general_tolerance {
-                    push_unique(
-                        &mut review_reasons,
-                        DecisionReason::ConflictingGeneralTolerance,
-                    );
-                }
-                if !ctx.is_boxed_critical
-                    && let Some((limit_mm, gauge)) = &self.general_tolerance.large_nominal
-                    && dim
-                        .nominal
-                        .is_some_and(|n| n + TOLERANCE_EPSILON >= *limit_mm)
-                {
-                    (Some(gauge.clone()), MatchedBy::LargeGeneralTolerance, None)
-                } else {
-                    let (half_width, matched_by) = if let Some(tol) = ctx.general_tolerance {
-                        (
-                            (tol.upper - tol.lower) * 0.5,
-                            MatchedBy::PageGeneralToleranceRule,
-                        )
-                    } else {
-                        (
-                            self.general_tolerance.default_plus_minus,
-                            MatchedBy::DefaultGeneralToleranceRule,
-                        )
-                    };
-                    let rules_table = if ctx.is_boxed_critical {
-                        &self.boxed_tolerance_rules
-                    } else {
-                        &self.tolerance_rules
-                    };
-                    let rule = match_rule_in(rules_table, half_width);
-                    if rule.requires_review {
-                        push_unique(&mut review_reasons, DecisionReason::RuleRequiresReview);
-                    }
-                    (Some(rule.gauge.clone()), matched_by, Some(half_width))
-                }
-            };
+                (Some(rule.gauge.clone()), matched_by, Some(half_width))
+            }
+        };
 
+        let gauge = gauge.filter(|name| {
+            let allowed = quality::gauge_allowed(
+                dim.kind,
+                ctx.is_boxed_critical,
+                dim.tolerance.is_some(),
+                name,
+            );
+            if !allowed {
+                review_reasons.push(DecisionReason::UnsafeGauge);
+            }
+            allowed
+        });
         let status = if dim.status == Status::NeedsReview || !review_reasons.is_empty() {
             ReviewStatus::NeedsReview
         } else {

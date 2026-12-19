@@ -1,8 +1,14 @@
 # Fast-OCR
 
+## v0.2.19 품질 관리
+
+학습은 기본 꺼짐이다. 개별 확정한 수정값을 등록해도 추천 계측기는 자동으로 바뀌지 않는다. 사각 박스 중요치수는 한 건씩 검토한다.
+
+기본 제공 규칙은 바로 사용할 수 있다. **기존 사내 YAML을 쓰는 PC**는 이전 파일을 백업하고 [품질 승인과 복구](docs/quality-approval.md)에 따라 Windows 품질 담당자 권한과 변경 규칙 승인을 준비한다. [품질 보완 작업과 검증](docs/quality-report.md)에 재현 절차와 적용 범위를 기록했다.
+
 ## Windows 포터블 데스크톱 앱 (`Fast-OCR.exe`)
 
-[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.1.0-win64/`)와 ZIP을 생성한다.
+[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.2.19-win64/`)와 ZIP을 생성한다.
 
 - **포함 구성**: `Fast-OCR.exe`(GUI), `fastocr.exe`(CLI), `config/gauge_rules.yaml`, SHA-256 검증된 `assets/`(PP-OCRv6/v5 모델·사전·`onnxruntime.dll`), `사용설명서.txt`, `THIRD_PARTY_LICENSES.md`, `SHA256SUMS.txt`.
 - **주요 GUI 기능**: 좌측 단일 사이드바(모든 메뉴·줌/페이지/표시 제어·`▶ 계측기 마킹 시작`·`검토`/`페이지`/`설정` 탭·확대 미리보기·원클릭 계측기/상태 편집) + 우측 100% 도면 작업 캔버스(스캔선 및 실시간 팝인 마킹 애니메이션·선택 영역 집중 강조 `H`·겹침 방지 배지·원문 병기 `T`), 드래그 앤 드롭(또는 탐색기에서 `Fast-OCR.exe`로 도면 끌어다 놓기), `다음 검토 항목(N)`, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.
