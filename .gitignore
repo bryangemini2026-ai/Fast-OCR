@@ -4,6 +4,8 @@
 /local-samples/
 /local-assets/
 /local-results/
+/config/gauge_learning*.json
+*.yaml.approving
 *.onnx
 *.onnx.data
 *.tif

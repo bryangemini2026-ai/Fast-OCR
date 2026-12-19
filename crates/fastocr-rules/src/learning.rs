@@ -14,7 +14,9 @@ use crate::{Decision, KindRuleConfig, ReviewStatus, RuleConfig, RuleContext, Rul
 
 const MAX_LEARNING_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LEARNING_SAMPLES: usize = 2000;
-const LEARNING_SCHEMA_VERSION: u32 = 1;
+const LEARNING_SCHEMA_VERSION: u32 = 2;
+const MIN_SUPPORT: usize = 3;
+const MIN_CONFIDENCE: f64 = 0.75;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LearningConfig {
@@ -26,15 +28,17 @@ pub struct LearningConfig {
 impl Default for LearningConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            min_samples: 2,
-            min_confidence: 0.70,
+            enabled: false,
+            min_samples: MIN_SUPPORT,
+            min_confidence: MIN_CONFIDENCE,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeedbackSample {
+    /// Digest of the source page and region. A repeated confirmation gets no extra vote.
+    pub source_id: String,
     pub timestamp_ms: u64,
     pub normalized_text: Option<String>,
     pub kind: Kind,
@@ -102,6 +106,8 @@ impl Default for LearningStore {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ExactKey {
+    kind: &'static str,
+    base_gauge: String,
     norm_text: String,
     has_explicit_tolerance: bool,
     tol_bucket: &'static str,
@@ -127,7 +133,25 @@ struct CoarseKey {
     base_gauge: String,
 }
 
+fn eligible_kind(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Length | Kind::Diameter | Kind::Radius | Kind::Chamfer | Kind::Angle
+    )
+}
+
 impl LearningStore {
+    pub fn source_id(pixels: &[u8], region: &[(u32, u32)]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(pixels);
+        for (x, y) in region {
+            hash.update(x.to_le_bytes());
+            hash.update(y.to_le_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+
     /// Normalize dimension OCR text into a canonical key (collapsed spaces, ASCII uppercase).
     pub fn normalize_text(raw: Option<&str>) -> Option<String> {
         let raw = raw?;
@@ -190,10 +214,23 @@ impl LearningStore {
     }
 
     /// Append one user feedback correction, keeping at most `MAX_LEARNING_SAMPLES`.
-    pub fn record_sample(&mut self, mut sample: FeedbackSample) {
+    pub fn record_sample(&mut self, sample: FeedbackSample) -> bool {
+        self.config.enabled && self.insert_validated(sample)
+    }
+
+    fn insert_validated(&mut self, mut sample: FeedbackSample) -> bool {
         let chosen = sample.chosen_gauge.trim().to_owned();
-        if chosen.is_empty() {
-            return;
+        if chosen.is_empty()
+            || chosen.len() > 128
+            || chosen.chars().any(char::is_control)
+            || !eligible_kind(sample.kind)
+            || sample.has_explicit_tolerance
+            || sample.is_boxed_critical
+            || sample.source_id.len() != 64
+            || !sample.source_id.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.samples.iter().any(|s| s.source_id == sample.source_id)
+        {
+            return false;
         }
         sample.chosen_gauge = chosen;
         sample.normalized_text = Self::normalize_text(sample.normalized_text.as_deref());
@@ -208,11 +245,28 @@ impl LearningStore {
             .applied_tolerance_plus_minus
             .filter(|v| v.is_finite() && *v > 0.0);
 
+        let Some(base) = sample.base_gauge.as_deref() else {
+            return false;
+        };
+        let Some(text) = sample.normalized_text.as_deref() else {
+            return false;
+        };
+        let parsed = fastocr_parse::parse_dimension(Some(text), Some(1.0), Some(1.0));
+        if base == sample.chosen_gauge
+            || text.len() > 256
+            || parsed.kind != sample.kind
+            || parsed.status != fastocr_parse::Status::Parsed
+            || parsed.tolerance.is_some()
+        {
+            return false;
+        }
+        sample.nominal = parsed.nominal;
         self.samples.push(sample);
         if self.samples.len() > MAX_LEARNING_SAMPLES {
             let excess = self.samples.len() - MAX_LEARNING_SAMPLES;
             self.samples.drain(0..excess);
         }
+        true
     }
 
     /// Remove up to `count` most-recent feedback samples (used when rolling back actions).
@@ -247,7 +301,7 @@ impl LearningStore {
         before.saturating_sub(self.samples.len())
     }
 
-    /// Predict a learned gauge override for one evaluated dimension, or `None` when no active
+    /// Predict an advisory candidate for one evaluated dimension, or `None` when no active
     /// pattern strongly disagrees with `base_gauge`.
     pub fn predict(
         &self,
@@ -256,20 +310,30 @@ impl LearningStore {
         base_gauge: Option<&str>,
         applied_tolerance_plus_minus: Option<f64>,
     ) -> Option<LearnedPrediction> {
-        if !self.config.enabled || self.samples.is_empty() {
+        if !self.config.enabled
+            || self.samples.is_empty()
+            || ctx.is_boxed_critical
+            || ctx.conflicting_general_tolerance
+            || parsed.tolerance.is_some()
+            || !eligible_kind(parsed.kind)
+            || parsed.status != fastocr_parse::Status::Parsed
+            || base_gauge.is_none()
+        {
             return None;
         }
         let min_conf = clamp_confidence(self.config.min_confidence);
-        let min_samples = self.config.min_samples.max(1);
+        let min_samples = self.config.min_samples.max(MIN_SUPPORT);
         let has_explicit_tol = parsed.tolerance.is_some();
         let tol_hw = effective_tolerance_half_width(parsed, ctx, applied_tolerance_plus_minus);
         let tb = tol_bucket(tol_hw);
         let nb = nominal_bucket(parsed.nominal);
         let base_str = base_gauge.map(str::trim).filter(|s| !s.is_empty());
 
-        // Tier 1: Exact normalized callout + tolerance/box context (learns immediately from 1 fix).
+        // Tier 1: Exact normalized callout + tolerance/box context.
         if let Some(norm_text) = Self::normalize_text(parsed.raw_text) {
             let target_key = ExactKey {
+                kind: kind_tag(parsed.kind),
+                base_gauge: base_str?.to_owned(),
                 norm_text,
                 has_explicit_tolerance: has_explicit_tol,
                 tol_bucket: tb,
@@ -282,7 +346,7 @@ impl LearningStore {
                 .collect();
             if let Some(pred) = evaluate_group_prediction(
                 &matches,
-                1,
+                min_samples,
                 min_conf,
                 base_str,
                 LearnedTier::ExactText,
@@ -290,10 +354,6 @@ impl LearningStore {
             ) {
                 return Some(pred);
             }
-        }
-
-        if parsed.kind == Kind::Unknown || parsed.kind == Kind::GeneralTolerance {
-            return None;
         }
 
         let base_key = base_str.unwrap_or("").to_owned();
@@ -347,26 +407,26 @@ impl LearningStore {
         )
     }
 
-    /// Apply learned recommendation to a base YAML `Decision`, never relaxing `NeedsReview`.
+    /// Report disagreement for individual review. Never replace an approved gauge or its provenance.
     pub fn apply_to_decision(
         &self,
         parsed: &ParsedDimension<'_>,
         ctx: &RuleContext,
         decision: &mut Decision,
     ) -> Option<LearnedPrediction> {
+        if decision.status != ReviewStatus::Auto || !decision.review_reasons.is_empty() {
+            return None;
+        }
         let pred = self.predict(
             parsed,
             ctx,
             decision.gauge.as_deref(),
             decision.applied_tolerance_plus_minus,
         )?;
-        decision.gauge = Some(pred.gauge.clone());
-        decision.matched_by = crate::MatchedBy::LearnedFeedback;
-        if parsed.status == fastocr_parse::Status::NeedsReview
-            || !decision.review_reasons.is_empty()
-        {
-            decision.status = ReviewStatus::NeedsReview;
-        }
+        decision
+            .review_reasons
+            .push(crate::DecisionReason::LearningSuggestion);
+        decision.status = ReviewStatus::NeedsReview;
         Some(pred)
     }
 
@@ -376,7 +436,7 @@ impl LearningStore {
             return Vec::new();
         }
         let min_conf = clamp_confidence(self.config.min_confidence);
-        let min_samples = self.config.min_samples.max(1);
+        let min_samples = self.config.min_samples.max(MIN_SUPPORT);
         let mut out = Vec::new();
 
         let mut exact_groups: BTreeMap<ExactKey, Vec<&FeedbackSample>> = BTreeMap::new();
@@ -398,7 +458,7 @@ impl LearningStore {
         for (key, group) in exact_groups {
             let latest_base = group.last().and_then(|s| s.base_gauge.clone());
             if let Some((gauge, support, conf)) =
-                compute_group_winner(&group, 1, min_conf, latest_base.as_deref())
+                compute_group_winner(&group, min_samples, min_conf, latest_base.as_deref())
             {
                 let ctx = format_context_tags(
                     key.has_explicit_tolerance,
@@ -486,29 +546,29 @@ impl LearningStore {
     /// Suggest durable `kind_rules` updates in `config` when user feedback strongly favors a
     /// different default gauge (`support >= 3` and `confidence >= 0.75`).
     pub fn suggest_yaml_improvements(&self, config: &RuleConfig) -> Vec<RuleImprovementSuggestion> {
-        let candidate_kinds = [
-            Kind::Radius,
-            Kind::Chamfer,
-            Kind::Angle,
-            Kind::GdtFrame,
-            Kind::Thread,
-        ];
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let candidate_kinds = [Kind::Radius, Kind::Chamfer, Kind::Angle];
         let mut suggestions = Vec::new();
 
         for kind in candidate_kinds {
-            let group: Vec<&FeedbackSample> =
-                self.samples.iter().filter(|s| s.kind == kind).collect();
-            if group.len() < 3 {
-                continue;
-            }
             let current_gauge = config
                 .kind_rules
                 .iter()
                 .find(|kr: &&KindRuleConfig| kr.kind == kind)
                 .map(|kr| kr.gauge.clone());
-            if let Some((suggested_gauge, support, confidence)) =
-                compute_group_winner(&group, 3, 0.75, current_gauge.as_deref())
-            {
+            let group: Vec<_> = self
+                .samples
+                .iter()
+                .filter(|s| s.kind == kind && s.base_gauge == current_gauge)
+                .collect();
+            if let Some((suggested_gauge, support, confidence)) = compute_group_winner(
+                &group,
+                self.config.min_samples.max(MIN_SUPPORT),
+                clamp_confidence(self.config.min_confidence),
+                current_gauge.as_deref(),
+            ) {
                 suggestions.push(RuleImprovementSuggestion {
                     kind,
                     current_gauge,
@@ -522,31 +582,19 @@ impl LearningStore {
     }
 
     fn sanitize(&mut self) {
-        self.config.min_samples = self.config.min_samples.clamp(1, 20);
+        self.config.min_samples = self.config.min_samples.clamp(MIN_SUPPORT, 20);
         self.config.min_confidence = clamp_confidence(self.config.min_confidence);
-        self.samples.retain(|s| !s.chosen_gauge.trim().is_empty());
-        for s in &mut self.samples {
-            s.chosen_gauge = s.chosen_gauge.trim().to_owned();
-            s.normalized_text = Self::normalize_text(s.normalized_text.as_deref());
-            s.base_gauge = s
-                .base_gauge
-                .as_deref()
-                .map(str::trim)
-                .filter(|g| !g.is_empty())
-                .map(str::to_owned);
-        }
-        if self.samples.len() > MAX_LEARNING_SAMPLES {
-            let excess = self.samples.len() - MAX_LEARNING_SAMPLES;
-            self.samples.drain(0..excess);
+        for sample in std::mem::take(&mut self.samples) {
+            self.insert_validated(sample);
         }
     }
 }
 
 fn clamp_confidence(value: f64) -> f64 {
     if value.is_finite() {
-        value.clamp(0.5, 1.0)
+        value.clamp(MIN_CONFIDENCE, 1.0)
     } else {
-        0.70
+        MIN_CONFIDENCE
     }
 }
 
@@ -646,6 +694,8 @@ fn kind_korean_label(kind_str: &str) -> &'static str {
 fn exact_key_for_sample(sample: &FeedbackSample) -> Option<ExactKey> {
     let norm_text = LearningStore::normalize_text(sample.normalized_text.as_deref())?;
     Some(ExactKey {
+        kind: kind_tag(sample.kind),
+        base_gauge: sample.base_gauge.clone()?,
         norm_text,
         has_explicit_tolerance: sample.has_explicit_tolerance,
         tol_bucket: tol_bucket(sample.applied_tolerance_plus_minus),
@@ -692,8 +742,13 @@ fn coarse_key_for_sample(sample: &FeedbackSample) -> Option<CoarseKey> {
 
 fn encode_exact_key(k: &ExactKey) -> String {
     format!(
-        "exact|{}|{}|{}|{}",
-        k.norm_text, k.has_explicit_tolerance, k.tol_bucket, k.is_boxed_critical
+        "exact|{}|{}|{}|{}|{}|{}",
+        k.kind,
+        k.base_gauge,
+        k.norm_text,
+        k.has_explicit_tolerance,
+        k.tol_bucket,
+        k.is_boxed_critical
     )
 }
 
@@ -749,28 +804,12 @@ fn compute_group_winner(
         return None;
     }
     let total_samples = matches.len();
-    let mut weighted_votes: BTreeMap<&str, f64> = BTreeMap::new();
-    let mut raw_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut total_weight = 0.0_f64;
-
-    for (idx, sample) in matches.iter().enumerate() {
-        let age = total_samples.saturating_sub(1).saturating_sub(idx);
-        let weight = 0.90_f64.powi(age.min(200) as i32).max(0.15);
-        let gauge = sample.chosen_gauge.as_str();
-        *weighted_votes.entry(gauge).or_insert(0.0) += weight;
-        *raw_counts.entry(gauge).or_insert(0) += 1;
-        total_weight += weight;
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for sample in matches {
+        *counts.entry(sample.chosen_gauge.as_str()).or_default() += 1;
     }
-
-    if total_weight <= 0.0 {
-        return None;
-    }
-
-    let (best_gauge, best_weight) = weighted_votes
-        .into_iter()
-        .max_by(|(ga, wa), (gb, wb)| wa.total_cmp(wb).then_with(|| ga.cmp(gb)))?;
-    let support = raw_counts.get(best_gauge).copied().unwrap_or(0);
-    let confidence = best_weight / total_weight;
+    let (best_gauge, support) = counts.into_iter().max_by_key(|(_, n)| *n)?;
+    let confidence = support as f64 / total_samples as f64;
 
     if support < min_support || confidence + 1e-9 < min_confidence {
         return None;

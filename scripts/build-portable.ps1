@@ -57,6 +57,7 @@ try {
     Copy-Item -LiteralPath $cliExe -Destination (Join-Path $bundleDir 'fastocr.exe') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'config\gauge_rules.yaml') -Destination (Join-Path $bundleDir 'config\gauge_rules.yaml') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'CHANGELOG.md') -Destination (Join-Path $bundleDir 'CHANGELOG.md') -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'docs\quality-approval.md') -Destination (Join-Path $bundleDir 'quality-approval.md') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_LICENSES.md') -Destination (Join-Path $bundleDir 'THIRD_PARTY_LICENSES.md') -Force
 
     if (-not $WithoutAssets) {
@@ -102,7 +103,8 @@ Fast-OCR Portable v$Version (Windows x64 오프라인 전용)
 2. 폴더 구성
    - Fast-OCR.exe                 데스크톱 도면 계측기 검토 GUI
    - fastocr.exe                  배치 처리(`--pdf-password <암호>` 지원) 및 오프라인 업데이트용 CLI
-   - config\gauge_rules.yaml      사내 계측기 판정 규칙 (상단 `설정 → 판정 규칙 편집...`에서 GUI로 직접 편집·저장 가능)
+   - config\gauge_rules.yaml      기본 제공 규칙 또는 이 PC에서 품질 담당자가 승인한 규칙
+   - quality-approval.md          품질 승인 권한 설정, 이력 관리 및 복구 방법
    - assets\                      오프라인 OCR 모델(PP-OCRv6/v5)·사전·ONNX Runtime DLL
    - logs\                        실행·디코드·OCR·오류/패닉 일별 누적 진단 로그 (`fastocr-YYYY-MM-DD.log`)
    - THIRD_PARTY_LICENSES.md      포함된 오픈소스 라이선스 고지
@@ -123,7 +125,10 @@ Fast-OCR Portable v$Version (Windows x64 오프라인 전용)
    - Ctrl + S          수정된 PNG / CSV / JSON 내보내기
    - 우측 패널 `표시 계측기` 체크박스로 원하는 계측기만 화면과 목록에 표시할 수 있습니다.
    - 마우스 휠 기본 확대/축소 감도는 25%이며 `설정 → 화면 · 마킹 옵션`에서 기본값을 1~50%로 저장할 수 있습니다.
-   - 사용자가 계측기를 수정하면 `config\gauge_learning.json`에 학습되어 다음 마킹에 자동 반영되며 `설정 → 자가 학습`에서 관리할 수 있습니다.
+   - 학습은 기본 꺼짐입니다. 설정 → 자가 학습에서 켠 뒤 수정한 일반치수를 개별 확정하고 '확정값을 학습 후보로 등록'을 누릅니다.
+   - 3건 이상, 일치율 75% 이상인 후보와 기준서가 다르면 검토 대상으로 표시합니다. 배정값은 그대로 유지됩니다.
+   - 사각 박스 중요치수는 하나씩 확인합니다. 보호 기준에 맞지 않는 계측기는 지정할 수 없습니다.
+   - 규칙 변경은 설정 → 판정 규칙 → 품질 승인 검토에서 전후 비교와 사유 입력 후 승인합니다.
 
 4. 주의
    - 자동 추천 계측기는 참고용이며, 최종 확정은 검사 담당자 승인을 기준으로 합니다.
