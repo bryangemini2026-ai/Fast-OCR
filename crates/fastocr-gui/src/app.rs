@@ -3160,74 +3160,158 @@ impl FastOcrApp {
     }
 
     fn render_gauge_visibility_strip(&mut self, ui: &mut Ui, pal: Palette) {
+        let now = ui.ctx().input(|i| i.time);
+        let counts = self
+            .session
+            .as_ref()
+            .and_then(|s| {
+                let pidx = s.current_page_idx;
+                s.current_page().map(|page| {
+                    count_gauges_from_iter(
+                        page.items
+                            .iter()
+                            .filter(|it| {
+                                live_reveal_progress(&self.item_arrivals, pidx, it.id, now)
+                                    .is_some()
+                            })
+                            .map(|it| it.gauge.as_deref()),
+                    )
+                })
+            })
+            .unwrap_or_default();
+
         let keys = self.gauge_filter_keys();
+        let page_total: usize = counts.values().sum();
+        let visible_total: usize = counts
+            .iter()
+            .filter(|(g, _)| self.is_gauge_visible(g.as_deref()))
+            .map(|(_, c)| *c)
+            .sum();
         let filtering = !self.hidden_gauges.is_empty();
+
         ui.horizontal(|ui| {
-            ui.label(RichText::new("표시 계측기").strong().size(11.5));
-            if filtering {
-                ui.label(RichText::new("(필터 적용 중)").size(10.5).color(pal.accent));
-            }
+            ui.label(RichText::new("표시 계측기").strong().size(13.0));
+            ui.label(
+                RichText::new(format!("{visible_total}/{page_total}개"))
+                    .monospace()
+                    .strong()
+                    .size(12.0)
+                    .color(if filtering { pal.accent } else { pal.muted }),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("해제").clicked() {
+                if ui
+                    .add(
+                        Button::new(RichText::new("해제").size(12.0))
+                            .min_size(Vec2::new(42.0, 24.0)),
+                    )
+                    .clicked()
+                {
                     for k in &keys {
                         self.hidden_gauges.insert(k.clone());
                     }
                     self.canvas_badge_menu = None;
                 }
                 if ui
-                    .add_enabled(filtering, Button::new(RichText::new("전체").size(11.0)))
+                    .add_enabled(
+                        filtering,
+                        Button::new(RichText::new("전체").size(12.0))
+                            .min_size(Vec2::new(42.0, 24.0)),
+                    )
                     .clicked()
                 {
                     self.hidden_gauges.clear();
                 }
             });
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
-            for key in &keys {
-                let mut visible = !self.hidden_gauges.contains(key);
-                let g_color = pal.gauge_color(key.as_deref());
-                let label = key.as_deref().unwrap_or("미할당");
-                let changed = ui
-                    .horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        let resp = ui.checkbox(&mut visible, "");
-                        let (swatch, _) =
-                            ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(swatch, CornerRadius::same(1), g_color);
-                        let lbl_resp = ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(label).size(11.0).color(if visible {
-                                        pal.text
-                                    } else {
-                                        pal.muted
-                                    }),
-                                )
-                                .sense(Sense::click()),
-                            )
-                            .clicked();
-                        if lbl_resp {
-                            visible = !visible;
-                        }
-                        resp.changed() || lbl_resp
-                    })
-                    .inner;
-                if changed {
-                    if visible {
-                        self.hidden_gauges.remove(key);
+        ui.add_space(4.0);
+
+        for pair in keys.chunks(2) {
+            ui.columns(2, |cols| {
+                for (col_idx, key) in pair.iter().enumerate() {
+                    let cell_ui = &mut cols[col_idx];
+                    let count = counts.get(key).copied().unwrap_or(0);
+                    let mut visible = !self.hidden_gauges.contains(key);
+                    let g_color = pal.gauge_color(key.as_deref());
+                    let label = key.as_deref().unwrap_or("미할당");
+                    let bg = if visible {
+                        pal.card_bg
                     } else {
-                        self.hidden_gauges.insert(key.clone());
-                        if let Some((menu_page, menu_id)) = self.canvas_badge_menu
-                            && !self.is_item_gauge_visible(menu_page, menu_id)
-                        {
-                            self.canvas_badge_menu = None;
+                        pal.surface_subtle
+                    };
+                    let border = if visible { g_color } else { pal.border };
+
+                    let toggled = Frame::NONE
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(cell_ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_min_height(22.0);
+                            ui.spacing_mut().icon_width = 16.0;
+                            ui.spacing_mut().icon_width_inner = 10.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let cb_resp = ui.checkbox(&mut visible, "");
+                                let (swatch, _) =
+                                    ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                                ui.painter()
+                                    .rect_filled(swatch, CornerRadius::same(2), g_color);
+                                let lbl_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(label)
+                                            .strong()
+                                            .size(13.0)
+                                            .color(if visible { pal.text } else { pal.muted }),
+                                    )
+                                    .sense(Sense::click()),
+                                );
+                                let cnt_clicked = ui
+                                    .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{count}개"))
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(12.5)
+                                                    .color(if visible && count > 0 {
+                                                        g_color
+                                                    } else {
+                                                        pal.muted
+                                                    }),
+                                            )
+                                            .sense(Sense::click()),
+                                        )
+                                        .clicked()
+                                    })
+                                    .inner;
+                                if lbl_resp.clicked() || cnt_clicked {
+                                    visible = !visible;
+                                    true
+                                } else {
+                                    cb_resp.changed()
+                                }
+                            })
+                            .inner
+                        })
+                        .inner;
+
+                    if toggled {
+                        if visible {
+                            self.hidden_gauges.remove(key);
+                        } else {
+                            self.hidden_gauges.insert(key.clone());
+                            if let Some((menu_page, menu_id)) = self.canvas_badge_menu
+                                && !self.is_item_gauge_visible(menu_page, menu_id)
+                            {
+                                self.canvas_badge_menu = None;
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+            ui.add_space(3.0);
+        }
     }
 
     fn render_selected_item_editor(&mut self, ui: &mut Ui, page_idx: usize, pal: Palette) {
@@ -6579,6 +6663,16 @@ fn gauge_is_visible(hidden: &HashSet<Option<String>>, gauge: Option<&str>) -> bo
     !hidden.iter().any(|h| h.as_deref() == gauge)
 }
 
+fn count_gauges_from_iter<'a>(
+    gauges: impl IntoIterator<Item = Option<&'a str>>,
+) -> HashMap<Option<String>, usize> {
+    let mut counts = HashMap::new();
+    for g in gauges {
+        *counts.entry(g.map(str::to_owned)).or_insert(0) += 1;
+    }
+    counts
+}
+
 fn load_default_wheel_zoom_step_pct(path: &Path) -> f32 {
     let Ok(file) = fs::File::open(path) else {
         return DEFAULT_WHEEL_ZOOM_STEP_PCT;
@@ -7037,6 +7131,35 @@ mod tests {
         hidden.insert(None);
         assert!(!gauge_is_visible(&hidden, None));
         assert!(gauge_is_visible(&hidden, Some("3차원")));
+    }
+
+    #[test]
+    fn gauge_counts_track_live_changes_and_unassigned_items() {
+        let counts = count_gauges_from_iter([
+            Some("V.C"),
+            Some("V.C"),
+            Some("M.M"),
+            None,
+            Some("줄자"),
+            Some("M.M"),
+        ]);
+        assert_eq!(counts.get(&Some("V.C".to_owned())), Some(&2));
+        assert_eq!(counts.get(&Some("M.M".to_owned())), Some(&2));
+        assert_eq!(counts.get(&Some("줄자".to_owned())), Some(&1));
+        assert_eq!(counts.get(&None), Some(&1));
+        assert_eq!(counts.get(&Some("R.G".to_owned())), None);
+
+        // Simulating live reassignment from V.C -> 3차원 and deletion of None
+        let updated = count_gauges_from_iter([
+            Some("V.C"),
+            Some("3차원"),
+            Some("M.M"),
+            Some("줄자"),
+            Some("M.M"),
+        ]);
+        assert_eq!(updated.get(&Some("V.C".to_owned())), Some(&1));
+        assert_eq!(updated.get(&Some("3차원".to_owned())), Some(&1));
+        assert_eq!(updated.get(&None), None);
     }
 
     #[test]
