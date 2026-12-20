@@ -1,5 +1,5 @@
 //! Pure domain logic for user-defined exclusion rectangles and inspection numbering.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use eframe::egui::{Pos2, Rect, Vec2};
 use fastocr_parse::ExclusionZone;
@@ -204,10 +204,17 @@ pub struct NumberingItem {
     pub anchor: Option<(f32, f32)>,
     pub number: Option<u32>,
     pub style: NumberingStyle,
+    pub custom_color: Option<[u8; 3]>,
+    pub group: Option<String>,
 }
 
 impl NumberingItem {
-    pub fn to_overlay_item(&self, is_duplicate: bool) -> NumberingOverlayItem {
+    pub fn to_overlay_item(
+        &self,
+        is_duplicate: bool,
+        resolved_text_rgb: [u8; 3],
+        resolved_border_rgb: [u8; 3],
+    ) -> NumberingOverlayItem {
         NumberingOverlayItem {
             x: self.x,
             y: self.y,
@@ -216,8 +223,84 @@ impl NumberingItem {
             number: self.number,
             style: self.style,
             is_duplicate,
+            text_rgb: Some(resolved_text_rgb),
+            border_rgb: Some(resolved_border_rgb),
+            group: self.group.clone(),
         }
     }
+}
+
+/// Default numbering group presets with distinct high-contrast colors.
+pub fn default_numbering_groups() -> BTreeMap<String, [u8; 3]> {
+    let mut map = BTreeMap::new();
+    map.insert("그룹 A".to_owned(), [29, 78, 216]);
+    map.insert("그룹 B".to_owned(), [21, 128, 61]);
+    map.insert("그룹 C".to_owned(), [217, 119, 6]);
+    map.insert("그룹 D".to_owned(), [126, 34, 206]);
+    map
+}
+
+/// Resolve display/export RGB color: item custom color > group color > default color.
+pub fn resolve_numbering_color(
+    item: &NumberingItem,
+    groups: &BTreeMap<String, [u8; 3]>,
+    default_rgb: [u8; 3],
+) -> [u8; 3] {
+    if let Some(rgb) = item.custom_color {
+        return rgb;
+    }
+    if let Some(group_name) = item.group.as_deref()
+        && let Some(&rgb) = groups.get(group_name)
+    {
+        return rgb;
+    }
+    default_rgb
+}
+
+pub fn apply_numbering_color_to_ids(
+    items: &mut [NumberingItem],
+    ids: &HashSet<usize>,
+    color: Option<[u8; 3]>,
+) -> usize {
+    let mut changed = 0usize;
+    for item in items {
+        if ids.contains(&item.id) && item.custom_color != color {
+            item.custom_color = color;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+pub fn apply_numbering_group_to_ids(
+    items: &mut [NumberingItem],
+    ids: &HashSet<usize>,
+    group: Option<String>,
+) -> usize {
+    let normalized = group.map(|g| g.trim().to_owned()).filter(|g| !g.is_empty());
+    let mut changed = 0usize;
+    for item in items {
+        if ids.contains(&item.id) && item.group != normalized {
+            item.group = normalized.clone();
+            changed += 1;
+        }
+    }
+    changed
+}
+
+pub fn apply_numbering_style_to_ids(
+    items: &mut [NumberingItem],
+    ids: &HashSet<usize>,
+    style: NumberingStyle,
+) -> usize {
+    let mut changed = 0usize;
+    for item in items {
+        if ids.contains(&item.id) && item.style != style {
+            item.style = style;
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// Validation report for a page's numbering sequence (duplicates, missing gaps, empty slots).
@@ -448,6 +531,8 @@ mod tests {
             anchor: None,
             number,
             style: NumberingStyle::BoxedTransparent,
+            custom_color: None,
+            group: None,
         };
         let mut items = vec![
             mk(1, 500.0, 500.0, None),
@@ -484,6 +569,8 @@ mod tests {
             anchor: None,
             number,
             style: NumberingStyle::PlainNoBackground,
+            custom_color: None,
+            group: None,
         };
         let ok = verify_numbering(&[mk(1, Some(1)), mk(2, Some(2)), mk(3, Some(3))], 1);
         assert!(ok.is_ok());
@@ -497,5 +584,75 @@ mod tests {
         assert_eq!(bad.missing, vec![1, 3, 4]);
         assert_eq!(bad.empty_count, 1);
         assert_eq!(bad.numbered_count, 3);
+    }
+
+    #[test]
+    fn color_precedence_and_batch_group_style_helpers_work() {
+        let groups = default_numbering_groups();
+        let default_rgb = [10, 20, 30];
+        let mut items = vec![
+            NumberingItem {
+                id: 1,
+                x: 10.0,
+                y: 20.0,
+                box_rect: None,
+                anchor: None,
+                number: Some(1),
+                style: NumberingStyle::PlainNoBackground,
+                custom_color: None,
+                group: None,
+            },
+            NumberingItem {
+                id: 2,
+                x: 30.0,
+                y: 40.0,
+                box_rect: None,
+                anchor: None,
+                number: Some(2),
+                style: NumberingStyle::BoxedTransparent,
+                custom_color: None,
+                group: None,
+            },
+        ];
+
+        assert_eq!(
+            resolve_numbering_color(&items[0], &groups, default_rgb),
+            default_rgb
+        );
+
+        let ids: HashSet<usize> = [1, 2].into_iter().collect();
+        assert_eq!(
+            apply_numbering_group_to_ids(&mut items, &ids, Some("그룹 A".to_owned())),
+            2
+        );
+        assert_eq!(
+            resolve_numbering_color(&items[0], &groups, default_rgb),
+            groups["그룹 A"]
+        );
+
+        let only_one: HashSet<usize> = [1].into_iter().collect();
+        assert_eq!(
+            apply_numbering_color_to_ids(&mut items, &only_one, Some([222, 33, 44])),
+            1
+        );
+        // Custom color overrides group color; item 2 keeps group color.
+        assert_eq!(
+            resolve_numbering_color(&items[0], &groups, default_rgb),
+            [222, 33, 44]
+        );
+        assert_eq!(
+            resolve_numbering_color(&items[1], &groups, default_rgb),
+            groups["그룹 A"]
+        );
+
+        assert_eq!(
+            apply_numbering_style_to_ids(&mut items, &ids, NumberingStyle::CircleTransparent),
+            2
+        );
+        let overlay = items[0].to_overlay_item(false, [222, 33, 44], [0, 0, 0]);
+        assert_eq!(overlay.style, NumberingStyle::CircleTransparent);
+        assert_eq!(overlay.text_rgb, Some([222, 33, 44]));
+        assert_eq!(overlay.border_rgb, Some([0, 0, 0]));
+        assert_eq!(overlay.group.as_deref(), Some("그룹 A"));
     }
 }

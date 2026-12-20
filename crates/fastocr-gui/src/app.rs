@@ -50,8 +50,10 @@ use crate::{
     logger,
     numbering::{
         NumberingItem, NumberingValidation, RectDragHandle, UserExclusionRect,
-        apply_exclusion_drag, assign_sequential_nearest_from_top_left, hit_test_exclusion_handle,
-        numbering_image_font_px, verify_numbering,
+        apply_exclusion_drag, apply_numbering_color_to_ids, apply_numbering_group_to_ids,
+        apply_numbering_style_to_ids, assign_sequential_nearest_from_top_left,
+        default_numbering_groups, hit_test_exclusion_handle, numbering_image_font_px,
+        resolve_numbering_color, verify_numbering,
     },
     session::{PageStreamUpdate, ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
     theme::{Palette, ThemeMode, apply_theme},
@@ -249,11 +251,22 @@ pub struct FastOcrApp {
     numbering_undo: Vec<(usize, Vec<NumberingItem>)>,
     next_numbering_id: usize,
     selected_numbering_id: Option<usize>,
+    checked_numbering_ids: HashSet<usize>,
     numbering_drag: Option<NumberingDrag>,
     numbering_start_num: u32,
     numbering_next_num: u32,
     numbering_font_size: f32,
     numbering_color: [u8; 3],
+    numbering_per_item_color_enabled: bool,
+    numbering_item_color_draft: [u8; 3],
+    numbering_groups: BTreeMap<String, [u8; 3]>,
+    numbering_active_group: Option<String>,
+    numbering_assign_group_on_create: bool,
+    numbering_new_group_name: String,
+    numbering_new_group_color: [u8; 3],
+    numbering_create_style: NumberingStyle,
+    numbering_border_color: [u8; 3],
+    numbering_border_match_text: bool,
     numbering_validation_banner: Option<NumberingValidation>,
     marquee_drag: Option<(Pos2, Pos2, bool)>,
     add_marking_drag: Option<(Pos2, Pos2)>,
@@ -386,11 +399,22 @@ impl FastOcrApp {
             numbering_undo: Vec::new(),
             next_numbering_id: 1,
             selected_numbering_id: None,
+            checked_numbering_ids: HashSet::new(),
             numbering_drag: None,
             numbering_start_num: 1,
             numbering_next_num: 1,
             numbering_font_size: initial_num_font,
             numbering_color: initial_num_color,
+            numbering_per_item_color_enabled: false,
+            numbering_item_color_draft: [220, 38, 38],
+            numbering_groups: default_numbering_groups(),
+            numbering_active_group: None,
+            numbering_assign_group_on_create: false,
+            numbering_new_group_name: String::new(),
+            numbering_new_group_color: [14, 116, 144],
+            numbering_create_style: NumberingStyle::PlainNoBackground,
+            numbering_border_color: [0, 0, 0],
+            numbering_border_match_text: false,
             numbering_validation_banner: None,
             marquee_drag: None,
             add_marking_drag: None,
@@ -1118,6 +1142,7 @@ impl FastOcrApp {
         self.numbering_pages.clear();
         self.numbering_undo.clear();
         self.selected_numbering_id = None;
+        self.checked_numbering_ids.clear();
         self.numbering_drag = None;
         self.numbering_validation_banner = None;
         self.numbering_next_num = self.numbering_start_num.max(1);
@@ -1545,13 +1570,29 @@ impl FastOcrApp {
     }
 
     fn focus_selected_item_with_zoom(&mut self, auto_zoom: bool) {
+        let Some((page_idx, item_id)) = self
+            .session
+            .as_ref()
+            .and_then(|s| Some((s.current_page_idx, s.selected_item_id?)))
+        else {
+            return;
+        };
+        self.focus_item_by_id(page_idx, item_id, auto_zoom);
+    }
+
+    fn focus_item_by_id(&mut self, page_idx: usize, item_id: usize, auto_zoom: bool) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let Some(raw) = session.current_raw_page() else {
+        let Some(raw) = session.raw_pages.get(page_idx) else {
             return;
         };
-        let Some(item) = session.selected_item() else {
+        let Some(item) = session
+            .document
+            .pages
+            .get(page_idx)
+            .and_then(|p| p.items.iter().find(|it| it.id == item_id))
+        else {
             return;
         };
         let Some(bbox) = finite_bbox(&item.polygon) else {
@@ -1609,6 +1650,7 @@ impl FastOcrApp {
             self.marquee_drag = None;
             self.add_marking_drag = None;
             self.canvas_badge_menu = None;
+            self.checked_numbering_ids.clear();
             self.fit_next_frame = true;
             self.draft_key = None;
             self.scroll_list_to_selected = true;
@@ -1952,6 +1994,7 @@ impl FastOcrApp {
                 self.loupe_cache = None;
             }
             session.select_single_item(Some(item_id));
+            self.canvas_badge_menu = None;
             self.right_panel_tab = RightPanelTab::Dimensions;
             self.draft_key = None;
             self.scroll_list_to_selected = true;
@@ -1987,6 +2030,7 @@ impl FastOcrApp {
             None => 0,
         };
         session.select_single_item(Some(visible_ids[next_idx]));
+        self.canvas_badge_menu = None;
         self.draft_key = None;
         self.scroll_list_to_selected = true;
         self.focus_selected_item();
@@ -2561,6 +2605,7 @@ impl FastOcrApp {
             self.delete_selected_immediately();
         } else if act_clear_sel && let Some(session) = self.session.as_mut() {
             session.clear_selection();
+            self.canvas_badge_menu = None;
             self.draft_key = None;
             self.loupe_cache = None;
         } else if act_confirm_page && let Some(session) = self.session.as_mut() {
@@ -3528,9 +3573,11 @@ impl FastOcrApp {
         }
 
         if let Some(new_gauge) = inline_picked_gauge {
+            self.canvas_badge_menu = None;
             self.apply_gauge_to_selected(new_gauge);
         }
         if inline_confirm && let Some(session) = self.session.as_mut() {
+            self.canvas_badge_menu = None;
             let ids = session.selected_ids_sorted();
             let pidx = session.current_page_idx;
             let changed = session.set_items_status(pidx, &ids, InspectionStatus::Confirmed);
@@ -3542,6 +3589,7 @@ impl FastOcrApp {
                 String::new()
             };
         } else if inline_unconfirm && let Some(session) = self.session.as_mut() {
+            self.canvas_badge_menu = None;
             let ids = session.selected_ids_sorted();
             let pidx = session.current_page_idx;
             let reverted = session.unconfirm_items(pidx, &ids);
@@ -3557,6 +3605,7 @@ impl FastOcrApp {
             self.delete_selected_immediately();
         } else if inline_clear && let Some(session) = self.session.as_mut() {
             session.clear_selection();
+            self.canvas_badge_menu = None;
             self.draft_key = None;
             self.loupe_cache = None;
         }
@@ -3564,6 +3613,7 @@ impl FastOcrApp {
         if let Some(clicked_id) = clicked_row_id
             && let Some(session) = self.session.as_mut()
         {
+            self.canvas_badge_menu = None;
             if ctrl_click {
                 session.toggle_item_selection(clicked_id);
             } else {
@@ -3903,6 +3953,7 @@ impl FastOcrApp {
                 self.delete_selected_immediately();
             } else if request_clear && let Some(session) = self.session.as_mut() {
                 session.clear_selection();
+                self.canvas_badge_menu = None;
                 self.draft_key = None;
                 self.loupe_cache = None;
             }
@@ -4659,6 +4710,7 @@ impl FastOcrApp {
         };
         self.numbering_pages.insert(pidx, prev);
         self.selected_numbering_id = None;
+        self.checked_numbering_ids.clear();
         self.numbering_drag = None;
         self.numbering_validation_banner = None;
         self.status_message = format!("{}쪽 넘버링 직전 상태로 되돌렸습니다.", pidx + 1);
@@ -4673,6 +4725,7 @@ impl FastOcrApp {
         if let Some(list) = self.numbering_pages.get_mut(&pidx) {
             list.retain(|it| it.id != sel_id);
         }
+        self.checked_numbering_ids.remove(&sel_id);
         self.selected_numbering_id = None;
         self.numbering_drag = None;
         self.status_message = format!("넘버링 항목 #{sel_id} 삭제됨 (Ctrl+Z 복구)");
@@ -4722,6 +4775,8 @@ impl FastOcrApp {
                         anchor,
                         number: None,
                         style: NumberingStyle::BoxedTransparent,
+                        custom_color: None,
+                        group: None,
                     });
                 }
                 if !items.is_empty() {
@@ -4736,6 +4791,8 @@ impl FastOcrApp {
             self.numbering_pages.insert(pidx, items);
         }
         self.selected_numbering_id = None;
+        self.checked_numbering_ids.clear();
+        self.canvas_badge_menu = None;
         self.numbering_validation_banner = None;
         self.right_panel_tab = RightPanelTab::Numbering;
         self.status_message = format!(
@@ -4786,12 +4843,23 @@ impl FastOcrApp {
             let dup_set: HashSet<u32> = report.duplicates.iter().copied().collect();
             let overlay_items: Vec<_> = items
                 .iter()
-                .map(|it| it.to_overlay_item(it.number.is_some_and(|n| dup_set.contains(&n))))
+                .map(|it| {
+                    let is_dup = it.number.is_some_and(|n| dup_set.contains(&n));
+                    let eff_rgb =
+                        resolve_numbering_color(it, &self.numbering_groups, self.numbering_color);
+                    let border_rgb = if self.numbering_border_match_text {
+                        eff_rgb
+                    } else {
+                        self.numbering_border_color
+                    };
+                    it.to_overlay_item(is_dup, eff_rgb, border_rgb)
+                })
                 .collect();
             let img_h = raw.raw_image.height().max(1) as f32;
             let opts = fastocr_render::NumberingRenderOptions {
                 font_size_px: numbering_image_font_px(self.numbering_font_size, img_h),
                 text_rgb: self.numbering_color,
+                border_rgb: self.numbering_border_color,
             };
             let rendered = render_numbering_overlay(&raw.raw_image, &overlay_items, &font, &opts);
             let img_path = out_dir.join(format!("numbering-page-{:04}.png", raw.page));
@@ -4847,136 +4915,14 @@ impl FastOcrApp {
             });
         ui.add_space(6.0);
 
-        // Sequential numbering controls (5-1, 5-3, 6-3)
-        Frame::NONE
-            .fill(pal.card_bg)
-            .stroke(Stroke::new(1.0, pal.border))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("순차 생성 · 변환").strong().size(12.0));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("시작 번호").size(11.5));
-                    let prev_start = self.numbering_start_num;
-                    ui.add(DragValue::new(&mut self.numbering_start_num).range(1..=9999));
-                    if self.numbering_start_num != prev_start
-                        && self
-                            .numbering_pages
-                            .get(&page_idx)
-                            .is_none_or(Vec::is_empty)
-                    {
-                        self.numbering_next_num = self.numbering_start_num;
-                    }
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("다음 클릭 번호").size(11.5));
-                    ui.add(DragValue::new(&mut self.numbering_next_num).range(1..=9999));
-                });
-                ui.add_space(4.0);
-                let has_gauge_items = self.session.as_ref().is_some_and(|s| s.is_marked);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            has_gauge_items,
-                            Button::new("계측기 칸 가져오기 (빈 테두리)").small(),
-                        )
-                        .clicked()
-                    {
-                        self.convert_gauge_boxes_to_cleared_numbering();
-                    }
-                    if ui
-                        .small_button("빈 칸 순차 생성")
-                        .on_hover_text("좌/상단부터 가장 가까운 빈 칸 순서대로 번호 채우기")
-                        .clicked()
-                    {
-                        self.push_numbering_undo(page_idx);
-                        let start = self.numbering_start_num;
-                        let list = self.numbering_pages.entry(page_idx).or_default();
-                        if let Some(last) =
-                            assign_sequential_nearest_from_top_left(list, start, true)
-                        {
-                            self.numbering_next_num = last.saturating_add(1);
-                            self.status_message =
-                                format!("좌/상단 기준 빈 칸 순차 생성 완료 ({start}~{last})");
-                        } else {
-                            self.status_message = "채울 빈 칸이 없습니다.".to_owned();
-                        }
-                    }
-                    if ui
-                        .small_button("전체 재번호")
-                        .on_hover_text("모든 넘버링 항목을 좌/상단부터 시작 번호로 다시 부여")
-                        .clicked()
-                    {
-                        self.push_numbering_undo(page_idx);
-                        let start = self.numbering_start_num;
-                        let list = self.numbering_pages.entry(page_idx).or_default();
-                        if let Some(last) =
-                            assign_sequential_nearest_from_top_left(list, start, false)
-                        {
-                            self.numbering_next_num = last.saturating_add(1);
-                            self.status_message = format!("전체 재번호 완료 ({start}~{last})");
-                        }
-                    }
-                    if ui.small_button("모두 지우기").clicked() {
-                        self.push_numbering_undo(page_idx);
-                        self.numbering_pages.remove(&page_idx);
-                        self.selected_numbering_id = None;
-                        self.numbering_next_num = self.numbering_start_num;
-                        self.numbering_validation_banner = None;
-                        self.status_message = "현재 페이지 넘버링을 모두 지웠습니다.".to_owned();
-                    }
-                });
-            });
-        ui.add_space(6.0);
+        // Keep only IDs that still exist on the current page.
+        if let Some(list) = self.numbering_pages.get(&page_idx) {
+            let valid: HashSet<usize> = list.iter().map(|it| it.id).collect();
+            self.checked_numbering_ids.retain(|id| valid.contains(id));
+        } else {
+            self.checked_numbering_ids.clear();
+        }
 
-        // Font size & color options (5-2, 6-5)
-        Frame::NONE
-            .fill(pal.card_bg)
-            .stroke(Stroke::new(1.0, pal.border))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("폰트 크기 · 색상").strong().size(12.0));
-                ui.horizontal(|ui| {
-                    ui.add(
-                        Slider::new(&mut self.numbering_font_size, 8.0..=72.0)
-                            .step_by(1.0)
-                            .fixed_decimals(0),
-                    );
-                    ui.add(
-                        DragValue::new(&mut self.numbering_font_size)
-                            .range(8.0..=72.0)
-                            .speed(0.5)
-                            .fixed_decimals(0),
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for (name, rgb) in NUMBERING_COLOR_PRESETS {
-                        let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                        let active = self.numbering_color == rgb;
-                        let btn = Button::new(RichText::new(name).size(10.5).color(Color32::WHITE))
-                            .fill(c)
-                            .stroke(if active {
-                                Stroke::new(2.0, pal.selected)
-                            } else {
-                                Stroke::NONE
-                            });
-                        if ui.add(btn).clicked() {
-                            self.numbering_color = rgb;
-                        }
-                    }
-                    ui.color_edit_button_srgb(&mut self.numbering_color);
-                    if ui.small_button("기본값 저장").clicked() {
-                        let fs = self.numbering_font_size;
-                        let col = self.numbering_color;
-                        self.save_numbering_style_default(fs, col);
-                    }
-                });
-            });
-        ui.add_space(6.0);
-
-        // Verification panel (6-4, 6-6)
         let current_items = self
             .numbering_pages
             .get(&page_idx)
@@ -4984,126 +4930,660 @@ impl FastOcrApp {
             .unwrap_or_default();
         let validation = verify_numbering(&current_items, self.numbering_start_num);
         let dup_set: HashSet<u32> = validation.duplicates.iter().copied().collect();
-        let mut focus_item_id: Option<usize> = None;
+        let target_ids: HashSet<usize> = if !self.checked_numbering_ids.is_empty() {
+            self.checked_numbering_ids.clone()
+        } else if let Some(sel_id) = self.selected_numbering_id {
+            [sel_id].into_iter().collect()
+        } else {
+            current_items.iter().map(|it| it.id).collect()
+        };
+        let target_label = if !self.checked_numbering_ids.is_empty() {
+            format!("대상: 체크 {}건", self.checked_numbering_ids.len())
+        } else if let Some(sel_id) = self.selected_numbering_id {
+            let num_txt = current_items
+                .iter()
+                .find(|it| it.id == sel_id)
+                .and_then(|it| it.number)
+                .map_or_else(|| "빈칸".to_owned(), |n| format!("#{n}"));
+            format!("대상: 선택 {num_txt}")
+        } else {
+            format!("대상: 전체 {}건", current_items.len())
+        };
 
-        Frame::NONE
-            .fill(pal.card_bg)
-            .stroke(Stroke::new(1.0, pal.border))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::same(8))
+        let mut focus_item_id: Option<usize> = None;
+        let mut del_id: Option<usize> = None;
+        let mut delete_checked = false;
+        let mut edit_num: Option<(usize, Option<u32>)> = None;
+        let mut edit_item_color: Option<(usize, Option<[u8; 3]>)> = None;
+        let mut apply_batch_color: Option<Option<[u8; 3]>> = None;
+        let mut apply_batch_group: Option<Option<String>> = None;
+        let mut apply_batch_style: Option<NumberingStyle> = None;
+        let mut check_group_members: Option<String> = None;
+        let mut delete_group_name: Option<String> = None;
+        let mut add_group: Option<(String, [u8; 3])> = None;
+
+        let scroll_max_h = (ui.available_height() - 40.0).max(160.0);
+        ScrollArea::vertical()
+            .id_salt("numbering_tab_scroll")
+            .max_height(scroll_max_h)
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "검증 ({}건 · 번호 {} / 빈 칸 {})",
-                            validation.total_items,
-                            validation.numbered_count,
-                            validation.empty_count
-                        ))
-                        .strong()
-                        .size(12.0),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("번호 검증 실행").clicked() {
-                            self.numbering_validation_banner = Some(validation.clone());
-                            if validation.is_ok() && validation.total_items > 0 {
+                Frame::NONE
+                    .fill(pal.accent_bg)
+                    .stroke(Stroke::new(1.0, pal.accent))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(
+                                "Shift+클릭: 번호 생성 · Ctrl+클릭: 체크 토글 · 드래그: 이동 · Del: 삭제 · Ctrl+Z: 복구",
+                            )
+                            .size(10.5)
+                            .color(pal.text),
+                        );
+                    });
+                ui.add_space(6.0);
+
+                // 5. Polished Sequential Generation Card (2x2 uniform grid)
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("순차 생성").strong().size(12.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("좌상단 → 최근접")
+                                        .size(10.5)
+                                        .color(pal.muted),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("시작").size(11.0).color(pal.muted));
+                            let prev_start = self.numbering_start_num;
+                            ui.add(
+                                DragValue::new(&mut self.numbering_start_num)
+                                    .range(1..=9999)
+                                    .speed(0.2),
+                            );
+                            if self.numbering_start_num != prev_start
+                                && self
+                                    .numbering_pages
+                                    .get(&page_idx)
+                                    .is_none_or(Vec::is_empty)
+                            {
+                                self.numbering_next_num = self.numbering_start_num;
+                            }
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("다음").size(11.0).color(pal.muted));
+                            ui.add(
+                                DragValue::new(&mut self.numbering_next_num)
+                                    .range(1..=9999)
+                                    .speed(0.2),
+                            );
+                            if ui
+                                .small_button("↺")
+                                .on_hover_text("다음 번호를 시작 번호로 맞춤")
+                                .clicked()
+                            {
+                                self.numbering_next_num = self.numbering_start_num;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        let has_gauge_items = self.session.as_ref().is_some_and(|s| s.is_marked);
+                        let gap = 6.0_f32;
+                        let col_w = ((ui.available_width() - gap) * 0.5).max(90.0);
+                        let btn_h = 26.0_f32;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if ui
+                                .add_sized(
+                                    Vec2::new(col_w, btn_h),
+                                    Button::new(
+                                        RichText::new("빈 칸 순차 채우기")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(pal.accent_text),
+                                    )
+                                    .fill(pal.accent),
+                                )
+                                .on_hover_text("좌/상단부터 가장 가까운 빈 칸 순서대로 번호 채우기")
+                                .clicked()
+                            {
+                                self.push_numbering_undo(page_idx);
+                                let start = self.numbering_start_num;
+                                let list = self.numbering_pages.entry(page_idx).or_default();
+                                if let Some(last) =
+                                    assign_sequential_nearest_from_top_left(list, start, true)
+                                {
+                                    self.numbering_next_num = last.saturating_add(1);
+                                    self.status_message =
+                                        format!("좌/상단 기준 빈 칸 순차 생성 완료 ({start}~{last})");
+                                } else {
+                                    self.status_message = "채울 빈 칸이 없습니다.".to_owned();
+                                }
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(col_w, btn_h),
+                                    Button::new(
+                                        RichText::new("전체 재번호")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(pal.text),
+                                    )
+                                    .fill(pal.surface_subtle)
+                                    .stroke(Stroke::new(1.0, pal.border)),
+                                )
+                                .on_hover_text(
+                                    "모든 넘버링 항목을 좌/상단부터 시작 번호로 다시 부여",
+                                )
+                                .clicked()
+                            {
+                                self.push_numbering_undo(page_idx);
+                                let start = self.numbering_start_num;
+                                let list = self.numbering_pages.entry(page_idx).or_default();
+                                if let Some(last) =
+                                    assign_sequential_nearest_from_top_left(list, start, false)
+                                {
+                                    self.numbering_next_num = last.saturating_add(1);
+                                    self.status_message =
+                                        format!("전체 재번호 완료 ({start}~{last})");
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if ui
+                                .add_enabled(
+                                    has_gauge_items,
+                                    Button::new(RichText::new("계측기 칸 가져오기").size(11.0))
+                                        .min_size(Vec2::new(col_w, btn_h))
+                                        .fill(pal.surface_subtle)
+                                        .stroke(Stroke::new(1.0, pal.border)),
+                                )
+                                .on_hover_text("계측기 마킹을 비워 투명 테두리 빈 칸으로 변환")
+                                .clicked()
+                            {
+                                self.convert_gauge_boxes_to_cleared_numbering();
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(col_w, btn_h),
+                                    Button::new(
+                                        RichText::new("전체 초기화")
+                                            .size(11.0)
+                                            .color(pal.danger),
+                                    )
+                                    .fill(pal.card_bg)
+                                    .stroke(Stroke::new(1.0, pal.danger)),
+                                )
+                                .clicked()
+                            {
+                                self.push_numbering_undo(page_idx);
+                                self.numbering_pages.remove(&page_idx);
+                                self.selected_numbering_id = None;
+                                self.checked_numbering_ids.clear();
+                                self.numbering_next_num = self.numbering_start_num;
+                                self.numbering_validation_banner = None;
                                 self.status_message =
-                                    "넘버링 검증 통과 — 중복·누락 없음".to_owned();
-                            } else {
-                                self.status_message = format!(
-                                    "검증 결과: 중복 {}건, 빈 숫자 {}건, 미입력 칸 {}건",
-                                    validation.duplicates.len(),
-                                    validation.missing.len(),
+                                    "현재 페이지 넘버링을 모두 지웠습니다.".to_owned();
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+
+                // 6. Font & Border Style Card
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("폰트 · 테두리").strong().size(12.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("기본값 저장").clicked() {
+                                    let fs = self.numbering_font_size;
+                                    let col = self.numbering_color;
+                                    self.save_numbering_style_default(fs, col);
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("크기").size(11.0).color(pal.muted));
+                            ui.add(
+                                Slider::new(&mut self.numbering_font_size, 8.0..=72.0)
+                                    .step_by(1.0)
+                                    .fixed_decimals(0),
+                            );
+                            ui.add(
+                                DragValue::new(&mut self.numbering_font_size)
+                                    .range(8.0..=72.0)
+                                    .speed(0.5)
+                                    .fixed_decimals(0),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("기본색").size(11.0).color(pal.muted));
+                            for (name, rgb) in NUMBERING_COLOR_PRESETS {
+                                let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                let active = self.numbering_color == rgb;
+                                let btn =
+                                    Button::new(RichText::new(name).size(10.0).color(Color32::WHITE))
+                                        .fill(c)
+                                        .stroke(if active {
+                                            Stroke::new(2.0, pal.selected)
+                                        } else {
+                                            Stroke::NONE
+                                        });
+                                if ui.add(btn).clicked() {
+                                    self.numbering_color = rgb;
+                                }
+                            }
+                            ui.color_edit_button_srgb(&mut self.numbering_color);
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        let gap = 4.0_f32;
+                        let third_w = ((ui.available_width() - gap * 2.0) / 3.0).max(60.0);
+                        ui.label(
+                            RichText::new("Shift+클릭 생성 테두리")
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (label, style) in [
+                                ("없음", NumberingStyle::PlainNoBackground),
+                                ("사각", NumberingStyle::BoxedTransparent),
+                                ("원형", NumberingStyle::CircleTransparent),
+                            ] {
+                                let active = self.numbering_create_style == style;
+                                let btn = Button::new(RichText::new(label).size(11.0).color(
+                                    if active {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text
+                                    },
+                                ))
+                                .fill(if active {
+                                    pal.accent
+                                } else {
+                                    pal.surface_subtle
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if active { pal.accent } else { pal.border },
+                                ));
+                                if ui.add_sized(Vec2::new(third_w, 22.0), btn).clicked() {
+                                    self.numbering_create_style = style;
+                                }
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("테두리 색상").size(11.0).color(pal.muted));
+                            ui.add_enabled_ui(!self.numbering_border_match_text, |ui| {
+                                ui.color_edit_button_srgb(&mut self.numbering_border_color);
+                            });
+                            ui.checkbox(&mut self.numbering_border_match_text, "글자색과 동일");
+                        });
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("테두리 적용 ({target_label})"))
+                                    .size(10.5)
+                                    .color(pal.muted),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (label, style) in [
+                                ("사각 테두리", NumberingStyle::BoxedTransparent),
+                                ("원형 테두리", NumberingStyle::CircleTransparent),
+                                ("테두리 제거", NumberingStyle::PlainNoBackground),
+                            ] {
+                                if ui
+                                    .add_enabled(
+                                        !target_ids.is_empty(),
+                                        Button::new(RichText::new(label).size(10.5))
+                                            .min_size(Vec2::new(third_w, 22.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_batch_style = Some(style);
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+
+                // 4. Per-item Color Checkbox & Group Assignment Card
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("색상 · 그룹 지정").strong().size(12.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(&target_label).size(10.5).color(pal.muted),
+                                );
+                            });
+                        });
+                        ui.checkbox(
+                            &mut self.numbering_per_item_color_enabled,
+                            "숫자별 개별 색상 지정",
+                        );
+                        if self.numbering_per_item_color_enabled {
+                            ui.horizontal_wrapped(|ui| {
+                                for (name, rgb) in NUMBERING_COLOR_PRESETS {
+                                    let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    let active = self.numbering_item_color_draft == rgb;
+                                    let btn = Button::new(
+                                        RichText::new(name).size(10.0).color(Color32::WHITE),
+                                    )
+                                    .fill(c)
+                                    .stroke(if active {
+                                        Stroke::new(2.0, pal.selected)
+                                    } else {
+                                        Stroke::NONE
+                                    });
+                                    if ui.add(btn).clicked() {
+                                        self.numbering_item_color_draft = rgb;
+                                    }
+                                }
+                                ui.color_edit_button_srgb(&mut self.numbering_item_color_draft);
+                            });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !target_ids.is_empty(),
+                                        Button::new("개별색 적용").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_batch_color = Some(Some(self.numbering_item_color_draft));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !target_ids.is_empty(),
+                                        Button::new("개별색 해제").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_batch_color = Some(None);
+                                }
+                            });
+                        }
+
+                        ui.add_space(3.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("그룹").size(11.0).color(pal.muted));
+                        let group_keys: Vec<(String, [u8; 3])> = self
+                            .numbering_groups
+                            .iter()
+                            .map(|(k, &v)| (k.clone(), v))
+                            .collect();
+                        ui.horizontal_wrapped(|ui| {
+                            let none_active = self.numbering_active_group.is_none();
+                            if ui.selectable_label(none_active, "없음").clicked() {
+                                self.numbering_active_group = None;
+                            }
+                            for (gname, grgb) in &group_keys {
+                                let cnt = current_items
+                                    .iter()
+                                    .filter(|it| it.group.as_deref() == Some(gname.as_str()))
+                                    .count();
+                                let active =
+                                    self.numbering_active_group.as_deref() == Some(gname.as_str());
+                                let gc = Color32::from_rgb(grgb[0], grgb[1], grgb[2]);
+                                let btn = Button::new(
+                                    RichText::new(format!("{gname} ({cnt})"))
+                                        .size(10.5)
+                                        .color(if active { Color32::WHITE } else { gc }),
+                                )
+                                .fill(if active { gc } else { pal.surface_subtle })
+                                .stroke(Stroke::new(if active { 1.8 } else { 1.0 }, gc));
+                                if ui.add(btn).clicked() {
+                                    self.numbering_active_group = Some(gname.clone());
+                                }
+                            }
+                        });
+                        if let Some(active_name) = self.numbering_active_group.clone() {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(rgb) = self.numbering_groups.get_mut(&active_name) {
+                                    ui.label(RichText::new("그룹색").size(10.5).color(pal.muted));
+                                    ui.color_edit_button_srgb(rgb);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !target_ids.is_empty(),
+                                        Button::new("그룹 지정").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_batch_group = Some(Some(active_name.clone()));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !target_ids.is_empty(),
+                                        Button::new("그룹 해제").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_batch_group = Some(None);
+                                }
+                                if ui.small_button("그룹 체크").clicked() {
+                                    check_group_members = Some(active_name.clone());
+                                }
+                                if ui.small_button("그룹 삭제").clicked() {
+                                    delete_group_name = Some(active_name.clone());
+                                }
+                            });
+                            ui.checkbox(
+                                &mut self.numbering_assign_group_on_create,
+                                format!("Shift+클릭 시 '{active_name}' 자동 지정"),
+                            );
+                        } else if !target_ids.is_empty() && ui.small_button("선택 그룹 해제").clicked()
+                        {
+                            apply_batch_group = Some(None);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut self.numbering_new_group_name)
+                                    .hint_text("새 그룹명...")
+                                    .desired_width((ui.available_width() - 90.0).max(80.0)),
+                            );
+                            ui.color_edit_button_srgb(&mut self.numbering_new_group_color);
+                            if ui.small_button("+ 추가").clicked() {
+                                let trimmed = self.numbering_new_group_name.trim().to_owned();
+                                if !trimmed.is_empty() {
+                                    add_group = Some((trimmed, self.numbering_new_group_color));
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+
+                // Verification panel (6-4, 6-6)
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "검증 ({}건 · 번호 {} / 빈 칸 {})",
+                                    validation.total_items,
+                                    validation.numbered_count,
                                     validation.empty_count
+                                ))
+                                .strong()
+                                .size(12.0),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("번호 검증 실행").clicked() {
+                                    self.numbering_validation_banner = Some(validation.clone());
+                                    if validation.is_ok() && validation.total_items > 0 {
+                                        self.status_message =
+                                            "넘버링 검증 통과 — 중복·누락 없음".to_owned();
+                                    } else {
+                                        self.status_message = format!(
+                                            "검증 결과: 중복 {}건, 빈 숫자 {}건, 미입력 칸 {}건",
+                                            validation.duplicates.len(),
+                                            validation.missing.len(),
+                                            validation.empty_count
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                        if validation.total_items == 0 {
+                            ui.label(
+                                RichText::new("아직 넘버링 항목이 없습니다.")
+                                    .size(11.0)
+                                    .color(pal.muted),
+                            );
+                        } else if validation.is_ok() {
+                            ui.label(
+                                RichText::new("검증 통과 — 중복 및 중간 빈 숫자 없음")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(pal.confirmed),
+                            );
+                        } else {
+                            if !validation.duplicates.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("중복:")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(pal.danger),
+                                    );
+                                    for &dup in &validation.duplicates {
+                                        let btn = Button::new(
+                                            RichText::new(format!("{dup}"))
+                                                .strong()
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(255, 235, 59)),
+                                        )
+                                        .fill(Color32::from_rgb(220, 38, 38));
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_text("클릭하여 중복 위치로 이동")
+                                            .clicked()
+                                        {
+                                            focus_item_id = current_items
+                                                .iter()
+                                                .find(|it| it.number == Some(dup))
+                                                .map(|it| it.id);
+                                        }
+                                    }
+                                });
+                            }
+                            if !validation.missing.is_empty() {
+                                let sample: Vec<String> = validation
+                                    .missing
+                                    .iter()
+                                    .take(20)
+                                    .map(u32::to_string)
+                                    .collect();
+                                let suffix = if validation.missing.len() > 20 {
+                                    format!(" 외 {}개", validation.missing.len() - 20)
+                                } else {
+                                    String::new()
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "중간 빈 숫자: {}{suffix}",
+                                        sample.join(", ")
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.review),
+                                );
+                            }
+                            if validation.empty_count > 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "미입력 빈 칸: {}개",
+                                        validation.empty_count
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.review),
                                 );
                             }
                         }
                     });
-                });
-                if validation.total_items == 0 {
-                    ui.label(
-                        RichText::new("아직 넘버링 항목이 없습니다.")
-                            .size(11.0)
-                            .color(pal.muted),
-                    );
-                } else if validation.is_ok() {
-                    ui.label(
-                        RichText::new("검증 통과 — 중복 및 중간 빈 숫자 없음")
-                            .strong()
-                            .size(11.5)
-                            .color(pal.confirmed),
-                    );
-                } else {
-                    if !validation.duplicates.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("중복:").strong().size(11.0).color(pal.danger));
-                            for &dup in &validation.duplicates {
-                                let btn = Button::new(
-                                    RichText::new(format!("{dup}"))
-                                        .strong()
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(255, 235, 59)),
-                                )
-                                .fill(Color32::from_rgb(220, 38, 38));
-                                if ui
-                                    .add(btn)
-                                    .on_hover_text("클릭하여 중복 위치로 이동")
-                                    .clicked()
-                                {
-                                    focus_item_id = current_items
-                                        .iter()
-                                        .find(|it| it.number == Some(dup))
-                                        .map(|it| it.id);
-                                }
-                            }
-                        });
-                    }
-                    if !validation.missing.is_empty() {
-                        let sample: Vec<String> = validation
-                            .missing
-                            .iter()
-                            .take(20)
-                            .map(u32::to_string)
-                            .collect();
-                        let suffix = if validation.missing.len() > 20 {
-                            format!(" 외 {}개", validation.missing.len() - 20)
-                        } else {
-                            String::new()
-                        };
-                        ui.label(
-                            RichText::new(format!("중간 빈 숫자: {}{suffix}", sample.join(", ")))
-                                .size(11.0)
-                                .color(pal.review),
-                        );
-                    }
-                    if validation.empty_count > 0 {
-                        ui.label(
-                            RichText::new(format!("미입력 빈 칸: {}개", validation.empty_count))
-                                .size(11.0)
-                                .color(pal.review),
-                        );
-                    }
-                }
-            });
-        ui.add_space(6.0);
+                ui.add_space(6.0);
 
-        // Numbering list with inline edit & delete
-        let mut del_id: Option<usize> = None;
-        let mut edit_num: Option<(usize, Option<u32>)> = None;
-        let list_h = (ui.available_height() - 42.0).clamp(110.0, 340.0);
-        Frame::NONE
-            .fill(pal.card_bg)
-            .stroke(Stroke::new(1.0, pal.border))
-            .corner_radius(CornerRadius::ZERO)
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("numbering_items_scroll")
-                    .max_height(list_h)
+                // Selection bar above numbering list
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!current_items.is_empty(), Button::new("전체 체크").small())
+                        .clicked()
+                    {
+                        self.checked_numbering_ids = current_items.iter().map(|it| it.id).collect();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.checked_numbering_ids.is_empty(),
+                            Button::new("체크 해제").small(),
+                        )
+                        .clicked()
+                    {
+                        self.checked_numbering_ids.clear();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.checked_numbering_ids.is_empty(),
+                            Button::new(RichText::new("체크 삭제").color(pal.danger)).small(),
+                        )
+                        .clicked()
+                    {
+                        delete_checked = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("체크 {}건", self.checked_numbering_ids.len()))
+                                .size(10.5)
+                                .color(pal.muted),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+
+                // Numbering list with checkbox, color swatch, inline color/group, edit & delete
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::ZERO)
                     .show(ui, |ui| {
                         for item in &current_items {
                             let is_sel = self.selected_numbering_id == Some(item.id);
                             let is_dup = item.number.is_some_and(|n| dup_set.contains(&n));
+                            let eff_rgb = resolve_numbering_color(
+                                item,
+                                &self.numbering_groups,
+                                self.numbering_color,
+                            );
+                            let eff_color = Color32::from_rgb(eff_rgb[0], eff_rgb[1], eff_rgb[2]);
                             let row_bg = if is_dup {
                                 Color32::from_rgb(220, 38, 38)
                             } else if is_sel {
@@ -5123,9 +5603,24 @@ impl FastOcrApp {
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
+                                            let mut checked =
+                                                self.checked_numbering_ids.contains(&item.id);
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    self.checked_numbering_ids.insert(item.id);
+                                                } else {
+                                                    self.checked_numbering_ids.remove(&item.id);
+                                                }
+                                            }
+                                            let (dot_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(10.0, 10.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(dot_rect, 2.0, eff_color);
                                             let tag = match item.style {
-                                                NumberingStyle::BoxedTransparent => "박스",
-                                                NumberingStyle::PlainNoBackground => "숫자",
+                                                NumberingStyle::BoxedTransparent => "사각",
+                                                NumberingStyle::CircleTransparent => "원형",
+                                                NumberingStyle::PlainNoBackground => "없음",
                                             };
                                             let num_label = item.number.map_or_else(
                                                 || "빈칸".to_owned(),
@@ -5136,12 +5631,31 @@ impl FastOcrApp {
                                                     is_sel,
                                                     RichText::new(format!("{num_label} ({tag})"))
                                                         .strong()
-                                                        .size(11.5)
+                                                        .size(11.0)
                                                         .color(fg),
                                                 )
                                                 .clicked()
                                             {
                                                 focus_item_id = Some(item.id);
+                                            }
+                                            if let Some(gname) = item.group.as_deref() {
+                                                let g_col = self
+                                                    .numbering_groups
+                                                    .get(gname)
+                                                    .map_or(eff_color, |rgb| {
+                                                        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                                    });
+                                                Frame::NONE
+                                                    .fill(g_col)
+                                                    .corner_radius(CornerRadius::same(2))
+                                                    .inner_margin(Margin::symmetric(4, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(gname)
+                                                                .size(9.5)
+                                                                .color(Color32::WHITE),
+                                                        );
+                                                    });
                                             }
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
@@ -5164,6 +5678,26 @@ impl FastOcrApp {
                                                             (val > 0).then_some(val),
                                                         ));
                                                     }
+                                                    if self.numbering_per_item_color_enabled {
+                                                        if item.custom_color.is_some()
+                                                            && ui
+                                                                .small_button("↺")
+                                                                .on_hover_text(
+                                                                    "개별 색상 해제 (그룹/기본색 복귀)",
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            edit_item_color = Some((item.id, None));
+                                                        }
+                                                        let mut c = eff_rgb;
+                                                        if ui
+                                                            .color_edit_button_srgb(&mut c)
+                                                            .changed()
+                                                        {
+                                                            edit_item_color =
+                                                                Some((item.id, Some(c)));
+                                                        }
+                                                    }
                                                 },
                                             );
                                         });
@@ -5181,6 +5715,94 @@ impl FastOcrApp {
                     });
             });
 
+        if let Some((gname, grgb)) = add_group {
+            self.numbering_groups.insert(gname.clone(), grgb);
+            self.numbering_active_group = Some(gname.clone());
+            self.numbering_new_group_name.clear();
+            self.status_message = format!("넘버링 그룹 '{gname}' 추가 완료");
+        }
+        if let Some(gname) = check_group_members {
+            self.checked_numbering_ids = current_items
+                .iter()
+                .filter(|it| it.group.as_deref() == Some(gname.as_str()))
+                .map(|it| it.id)
+                .collect();
+            self.status_message = format!(
+                "그룹 '{gname}' {}건 체크 선택",
+                self.checked_numbering_ids.len()
+            );
+        }
+        if let Some(gname) = delete_group_name {
+            self.numbering_groups.remove(&gname);
+            if self.numbering_active_group.as_deref() == Some(gname.as_str()) {
+                self.numbering_active_group = None;
+            }
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx) {
+                for it in list.iter_mut() {
+                    if it.group.as_deref() == Some(gname.as_str()) {
+                        it.group = None;
+                    }
+                }
+            }
+            self.status_message = format!("넘버링 그룹 '{gname}' 삭제됨");
+        }
+        if let Some(color_opt) = apply_batch_color {
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx) {
+                let n = apply_numbering_color_to_ids(list, &target_ids, color_opt);
+                self.status_message = match color_opt {
+                    Some(_) => format!("넘버링 {n}건에 개별 색상 적용"),
+                    None => format!("넘버링 {n}건의 개별 색상 해제"),
+                };
+            }
+        }
+        if let Some(group_opt) = apply_batch_group {
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx) {
+                let n = apply_numbering_group_to_ids(list, &target_ids, group_opt.clone());
+                self.status_message = match group_opt {
+                    Some(g) => format!("넘버링 {n}건을 그룹 '{g}'으로 지정"),
+                    None => format!("넘버링 {n}건의 그룹 지정 해제"),
+                };
+            }
+        }
+        if let Some(style) = apply_batch_style {
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx) {
+                let n = apply_numbering_style_to_ids(list, &target_ids, style);
+                let sname = match style {
+                    NumberingStyle::BoxedTransparent => "사각 테두리",
+                    NumberingStyle::CircleTransparent => "원형 테두리",
+                    NumberingStyle::PlainNoBackground => "테두리 제거",
+                };
+                self.status_message = format!("넘버링 {n}건 → {sname}");
+            }
+        }
+        if let Some((id, c_opt)) = edit_item_color {
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx)
+                && let Some(it) = list.iter_mut().find(|x| x.id == id)
+            {
+                it.custom_color = c_opt;
+            }
+        }
+        if delete_checked {
+            self.push_numbering_undo(page_idx);
+            let removed_ids = self.checked_numbering_ids.clone();
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx) {
+                list.retain(|it| !removed_ids.contains(&it.id));
+            }
+            if self
+                .selected_numbering_id
+                .is_some_and(|sid| removed_ids.contains(&sid))
+            {
+                self.selected_numbering_id = None;
+            }
+            self.checked_numbering_ids.clear();
+            self.status_message =
+                format!("체크된 넘버링 {}건 삭제 (Ctrl+Z 복구)", removed_ids.len());
+        }
         if let Some(id) = focus_item_id
             && let Some(item) = current_items.iter().find(|it| it.id == id)
         {
@@ -6671,10 +7293,11 @@ impl FastOcrApp {
                 }
 
                 let now = ui.ctx().input(|i| i.time);
+                let cur_zoom = self.zoom;
                 let to_screen = |x: f32, y: f32| {
                     Pos2::new(
-                        img_rect.min.x + x * self.zoom,
-                        img_rect.min.y + y * self.zoom,
+                        img_rect.min.x + x * cur_zoom,
+                        img_rect.min.y + y * cur_zoom,
                     )
                 };
 
@@ -6708,16 +7331,28 @@ impl FastOcrApp {
                     let dup_set: HashSet<u32> = val_report.duplicates.iter().copied().collect();
                     let img_font_px = numbering_image_font_px(self.numbering_font_size, img_dims.1);
                     let screen_font_px = (img_font_px * self.zoom).clamp(9.0, 120.0);
-                    let base_text_color = Color32::from_rgb(
-                        self.numbering_color[0],
-                        self.numbering_color[1],
-                        self.numbering_color[2],
-                    );
 
                     let mut num_hit_rects: Vec<(usize, Rect)> =
                         Vec::with_capacity(items_snapshot.len());
                     for item in &items_snapshot {
                         let is_dup = item.number.is_some_and(|n| dup_set.contains(&n));
+                        let eff_rgb = resolve_numbering_color(
+                            item,
+                            &self.numbering_groups,
+                            self.numbering_color,
+                        );
+                        let item_text_color =
+                            Color32::from_rgb(eff_rgb[0], eff_rgb[1], eff_rgb[2]);
+                        let item_border_rgb = if self.numbering_border_match_text {
+                            eff_rgb
+                        } else {
+                            self.numbering_border_color
+                        };
+                        let item_border_color = Color32::from_rgb(
+                            item_border_rgb[0],
+                            item_border_rgb[1],
+                            item_border_rgb[2],
+                        );
                         let label = item.number.map(|n| n.to_string());
                         let galley = label.as_ref().map(|txt| {
                             painter.layout_no_wrap(
@@ -6726,13 +7361,17 @@ impl FastOcrApp {
                                 if is_dup {
                                     Color32::from_rgb(255, 235, 59)
                                 } else {
-                                    base_text_color
+                                    item_text_color
                                 },
                             )
                         });
                         let text_size = galley
                             .as_ref()
                             .map_or(Vec2::new(screen_font_px, screen_font_px), |g| g.size());
+                        let border_w = (screen_font_px * 0.06).clamp(1.0, 3.0);
+                        let circle_r = ((text_size.x.max(text_size.y) * 0.5)
+                            + screen_font_px * 0.30)
+                            .max(screen_font_px * 0.72);
                         let draw_rect = match item.style {
                             NumberingStyle::BoxedTransparent => {
                                 let pad_x = (screen_font_px * 0.28).max(4.0);
@@ -6755,6 +7394,10 @@ impl FastOcrApp {
                                 }
                                 r
                             }
+                            NumberingStyle::CircleTransparent => Rect::from_center_size(
+                                to_screen(item.x, item.y),
+                                Vec2::splat(circle_r * 2.0),
+                            ),
                             NumberingStyle::PlainNoBackground => Rect::from_center_size(
                                 to_screen(item.x, item.y),
                                 text_size + Vec2::new(6.0, 4.0),
@@ -6762,11 +7405,11 @@ impl FastOcrApp {
                         };
                         num_hit_rects.push((item.id, draw_rect));
 
-                        if item.style == NumberingStyle::BoxedTransparent
-                            && let Some((ax, ay)) = item.anchor
-                        {
+                        if let Some((ax, ay)) = item.anchor {
                             let a_pt = to_screen(ax, ay);
-                            if !draw_rect.contains(a_pt) {
+                            if item.style == NumberingStyle::BoxedTransparent
+                                && !draw_rect.contains(a_pt)
+                            {
                                 let edge_pt = Pos2::new(
                                     a_pt.x.clamp(draw_rect.min.x, draw_rect.max.x),
                                     a_pt.y.clamp(draw_rect.min.y, draw_rect.max.y),
@@ -6775,38 +7418,79 @@ impl FastOcrApp {
                                     [a_pt, edge_pt],
                                     Stroke::new(1.2, Color32::from_rgb(30, 30, 30)),
                                 );
+                            } else if item.style == NumberingStyle::CircleTransparent {
+                                let center = draw_rect.center();
+                                let diff = a_pt - center;
+                                let dist = diff.length();
+                                if dist > circle_r + 1.0 {
+                                    let edge_pt = center + diff / dist * circle_r;
+                                    painter.line_segment(
+                                        [a_pt, edge_pt],
+                                        Stroke::new(1.2, Color32::from_rgb(30, 30, 30)),
+                                    );
+                                }
                             }
                         }
-                        if is_dup {
-                            painter.rect_filled(
-                                draw_rect,
-                                CornerRadius::ZERO,
-                                Color32::from_rgb(220, 38, 38),
-                            );
-                        }
-                        if item.style == NumberingStyle::BoxedTransparent {
-                            painter.rect_stroke(
-                                draw_rect,
-                                CornerRadius::ZERO,
-                                Stroke::new(
-                                    (screen_font_px * 0.06).clamp(1.0, 3.0),
-                                    Color32::BLACK,
-                                ),
-                                StrokeKind::Outside,
-                            );
+                        match item.style {
+                            NumberingStyle::BoxedTransparent => {
+                                if is_dup {
+                                    painter.rect_filled(
+                                        draw_rect,
+                                        CornerRadius::ZERO,
+                                        Color32::from_rgb(220, 38, 38),
+                                    );
+                                }
+                                painter.rect_stroke(
+                                    draw_rect,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(border_w, item_border_color),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            NumberingStyle::CircleTransparent => {
+                                if is_dup {
+                                    painter.circle_filled(
+                                        draw_rect.center(),
+                                        circle_r,
+                                        Color32::from_rgb(220, 38, 38),
+                                    );
+                                }
+                                painter.circle_stroke(
+                                    draw_rect.center(),
+                                    circle_r,
+                                    Stroke::new(border_w, item_border_color),
+                                );
+                            }
+                            NumberingStyle::PlainNoBackground => {
+                                if is_dup {
+                                    painter.rect_filled(
+                                        draw_rect,
+                                        CornerRadius::ZERO,
+                                        Color32::from_rgb(220, 38, 38),
+                                    );
+                                }
+                            }
                         }
                         if let Some(g) = galley {
                             let pos = draw_rect.center() - g.size() * 0.5;
                             let fg = if is_dup {
                                 Color32::from_rgb(255, 235, 59)
                             } else {
-                                base_text_color
+                                item_text_color
                             };
                             painter.galley(pos, g, fg);
                         }
+                        if self.checked_numbering_ids.contains(&item.id) {
+                            painter.rect_stroke(
+                                draw_rect.expand(4.5),
+                                CornerRadius::same(2),
+                                Stroke::new(1.2, pal.accent),
+                                StrokeKind::Outside,
+                            );
+                        }
                         if self.selected_numbering_id == Some(item.id) {
                             painter.rect_stroke(
-                                draw_rect.expand(3.0),
+                                draw_rect.expand(2.5),
                                 CornerRadius::same(2),
                                 Stroke::new(1.8, pal.selected),
                                 StrokeKind::Outside,
@@ -6814,7 +7498,7 @@ impl FastOcrApp {
                         }
                     }
 
-                    // Shift+Click: place a plain number with no background/border (6-2, 6-3)
+                    // Shift+Click: place a new number with selected border style & optional group
                     if shift_down
                         && response.clicked()
                         && let Some(pos) = response.interact_pointer_pos()
@@ -6826,6 +7510,11 @@ impl FastOcrApp {
                         self.next_numbering_id += 1;
                         let assigned = self.numbering_next_num.max(1);
                         self.numbering_next_num = assigned.saturating_add(1);
+                        let group = if self.numbering_assign_group_on_create {
+                            self.numbering_active_group.clone()
+                        } else {
+                            None
+                        };
                         items_snapshot.push(NumberingItem {
                             id,
                             x: ix,
@@ -6833,11 +7522,16 @@ impl FastOcrApp {
                             box_rect: None,
                             anchor: None,
                             number: Some(assigned),
-                            style: NumberingStyle::PlainNoBackground,
+                            style: self.numbering_create_style,
+                            custom_color: None,
+                            group,
                         });
                         self.numbering_pages.insert(page_idx, items_snapshot);
                         self.selected_numbering_id = Some(id);
-                        self.status_message = format!("넘버링 #{assigned} 생성 (다음: {})", self.numbering_next_num);
+                        self.status_message = format!(
+                            "넘버링 #{assigned} 생성 (다음: {})",
+                            self.numbering_next_num
+                        );
                     } else if response.drag_started_by(egui::PointerButton::Primary)
                         && !shift_down
                         && let Some(origin) = ui
@@ -6857,11 +7551,36 @@ impl FastOcrApp {
                         && !shift_down
                         && let Some(pos) = response.interact_pointer_pos()
                     {
-                        self.selected_numbering_id = num_hit_rects
+                        let hit_id = num_hit_rects
                             .iter()
                             .rev()
                             .find(|(_, r)| r.expand(4.0).contains(pos))
                             .map(|(id, _)| *id);
+                        if ctrl_down {
+                            if let Some(id) = hit_id
+                                && !self.checked_numbering_ids.insert(id)
+                            {
+                                self.checked_numbering_ids.remove(&id);
+                            }
+                        } else {
+                            self.selected_numbering_id = hit_id;
+                            if let Some(id) = hit_id
+                                && let Some(it) = items_snapshot.iter().find(|x| x.id == id)
+                            {
+                                let (bw, bh) =
+                                    it.box_rect.map_or((80.0, 50.0), |(x0, y0, x1, y1)| {
+                                        ((x1 - x0).abs(), (y1 - y0).abs())
+                                    });
+                                self.focus_image_point(
+                                    it.x,
+                                    it.y,
+                                    bw,
+                                    bh,
+                                    self.auto_zoom_on_select,
+                                );
+                                ui.ctx().request_repaint();
+                            }
+                        }
                     }
 
                     if let Some((drag_id, orig_xy, orig_box, start_scr)) = self.numbering_drag {
@@ -7159,6 +7878,7 @@ impl FastOcrApp {
                 }
 
                 // Handle Alt+Drag manual marking, Ctrl+Drag marquee, and click / right-click badge dropdown.
+                let mut skip_badge_menu_this_frame = false;
                 if add_marking_starting {
                     self.canvas_badge_menu = None;
                     self.marquee_drag = None;
@@ -7350,6 +8070,14 @@ impl FastOcrApp {
                                 session.select_single_item(Some(hit_id));
                             }
                             self.canvas_badge_menu = Some((page_idx, hit_id));
+                            let (prev_zoom, prev_pan) = (self.zoom, self.pan);
+                            self.focus_item_by_id(page_idx, hit_id, self.auto_zoom_on_select);
+                            if (self.zoom - prev_zoom).abs() > 1e-4
+                                || (self.pan - prev_pan).length() > 0.5
+                            {
+                                skip_badge_menu_this_frame = true;
+                                ui.ctx().request_repaint();
+                            }
                         }
                         self.draft_key = None;
                         self.scroll_list_to_selected = true;
@@ -7383,6 +8111,14 @@ impl FastOcrApp {
                             session.select_single_item(Some(hit_id));
                         }
                         self.canvas_badge_menu = Some((page_idx, hit_id));
+                        let (prev_zoom, prev_pan) = (self.zoom, self.pan);
+                        self.focus_item_by_id(page_idx, hit_id, self.auto_zoom_on_select);
+                        if (self.zoom - prev_zoom).abs() > 1e-4
+                            || (self.pan - prev_pan).length() > 0.5
+                        {
+                            skip_badge_menu_this_frame = true;
+                            ui.ctx().request_repaint();
+                        }
                         self.draft_key = None;
                         self.scroll_list_to_selected = true;
                         self.right_panel_tab = RightPanelTab::Dimensions;
@@ -7701,8 +8437,14 @@ impl FastOcrApp {
                 }
 
                 // Direct dropdown menu anchored at the clicked canvas marking badge.
-                if let Some((menu_page, anchor_id)) = self.canvas_badge_menu {
+                if !skip_badge_menu_this_frame
+                    && let Some((menu_page, anchor_id)) = self.canvas_badge_menu
+                {
                     let selected_count = self.session.as_ref().map_or(0, |s| s.selected_count());
+                    let anchor_selected = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.is_item_selected(anchor_id));
                     let anchor_badge = hit_entries
                         .iter()
                         .find(|(id, _, _)| *id == anchor_id)
@@ -7712,6 +8454,7 @@ impl FastOcrApp {
                         || self.is_busy()
                         || self.scan_hud.is_some()
                         || selected_count == 0
+                        || !anchor_selected
                         || anchor_badge.is_none()
                     {
                         self.canvas_badge_menu = None;

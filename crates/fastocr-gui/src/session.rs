@@ -23,7 +23,7 @@ use fastocr_render::{
 };
 use fastocr_rules::{
     DecisionReason, FeedbackSample, LearningStore, MatchedBy, RuleContext, RuleEngine,
-    quality::gauge_allowed,
+    quality::{auto_gauge_allowed, manual_gauge_allowed},
 };
 use image::{ImageFormat, RgbImage, imageops};
 
@@ -648,12 +648,18 @@ impl ReviewSession {
                     };
                     let decision = rules.evaluate(&parsed, &ctx);
                     let unsafe_choice = item.gauge.as_deref().is_none_or(|g| {
-                        !gauge_allowed(
-                            parsed.kind,
-                            boxed,
-                            parsed.tolerance.is_some() || item.tolerance.is_some(),
-                            g,
-                        )
+                        let explicit = parsed.tolerance.is_some() || item.tolerance.is_some();
+                        if !legacy && item.manual_override {
+                            !manual_gauge_allowed(parsed.kind, boxed, explicit, g)
+                        } else {
+                            !auto_gauge_allowed(
+                                parsed.kind,
+                                boxed,
+                                explicit,
+                                item.applied_tolerance_plus_minus,
+                                g,
+                            )
+                        }
                     });
                     let needs_review = legacy
                         || unsafe_choice
@@ -768,7 +774,17 @@ impl ReviewSession {
                 let preserve = (item.status == InspectionStatus::Confirmed || item.manual_override)
                     && item.matched_by != MatchedBy::LearnedFeedback
                     && item.gauge.as_deref().is_some_and(|g| {
-                        gauge_allowed(item.kind, boxed, item.tolerance.is_some(), g)
+                        if item.manual_override {
+                            manual_gauge_allowed(item.kind, boxed, item.tolerance.is_some(), g)
+                        } else {
+                            auto_gauge_allowed(
+                                item.kind,
+                                boxed,
+                                item.tolerance.is_some(),
+                                item.applied_tolerance_plus_minus,
+                                g,
+                            )
+                        }
                     })
                     && (!boxed
                         || (item.review_reasons.contains(&DecisionReason::BoxedCritical)
@@ -939,7 +955,7 @@ impl ReviewSession {
             && self.document.pages.get(page_idx).is_some_and(|page| {
                 page.items.iter().any(|item| {
                     id_set.contains(&item.id)
-                        && !gauge_allowed(
+                        && !manual_gauge_allowed(
                             item.kind,
                             self.item_is_boxed_critical(page_idx, item),
                             item.tolerance.is_some(),
@@ -1007,12 +1023,20 @@ impl ReviewSession {
         {
             for item in page.items.iter().filter(|item| id_set.contains(&item.id)) {
                 let boxed = self.item_is_boxed_critical(page_idx, item);
-                if item
-                    .gauge
-                    .as_deref()
-                    .is_none_or(|g| !gauge_allowed(item.kind, boxed, item.tolerance.is_some(), g))
-                    || (status == InspectionStatus::Auto
-                        && (item.manual_override || !item.review_reasons.is_empty() || boxed))
+                if item.gauge.as_deref().is_none_or(|g| {
+                    if status == InspectionStatus::Confirmed && id_set.len() == 1 {
+                        !manual_gauge_allowed(item.kind, boxed, item.tolerance.is_some(), g)
+                    } else {
+                        !auto_gauge_allowed(
+                            item.kind,
+                            boxed,
+                            item.tolerance.is_some(),
+                            item.applied_tolerance_plus_minus,
+                            g,
+                        )
+                    }
+                }) || (status == InspectionStatus::Auto
+                    && (item.manual_override || !item.review_reasons.is_empty() || boxed))
                     || (id_set.len() > 1
                         && (boxed
                             || item.status == InspectionStatus::NeedsReview
@@ -1945,10 +1969,15 @@ fn confirm_auto_in_page(page: &mut PageAnnotation) -> usize {
             && !item.manual_override
             && item.review_reasons.is_empty()
             && !boxed_item(item, None)
-            && item
-                .gauge
-                .as_deref()
-                .is_some_and(|g| gauge_allowed(item.kind, false, item.tolerance.is_some(), g))
+            && item.gauge.as_deref().is_some_and(|g| {
+                auto_gauge_allowed(
+                    item.kind,
+                    false,
+                    item.tolerance.is_some(),
+                    item.applied_tolerance_plus_minus,
+                    g,
+                )
+            })
             && !matches!(item.kind, Kind::Thread | Kind::GdtFrame)
         {
             item.status = InspectionStatus::Confirmed;

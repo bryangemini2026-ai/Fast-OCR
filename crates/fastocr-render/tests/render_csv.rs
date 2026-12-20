@@ -477,7 +477,7 @@ fn numbering_overlay_supports_transparent_boxed_plain_and_duplicates() {
         write_numbering_csv_file,
     };
     let font = load_test_font();
-    let canvas = RgbImage::from_pixel(400, 200, Rgb([230, 240, 250]));
+    let canvas = RgbImage::from_pixel(520, 200, Rgb([230, 240, 250]));
     let items = vec![
         NumberingOverlayItem {
             x: 80.0,
@@ -487,6 +487,9 @@ fn numbering_overlay_supports_transparent_boxed_plain_and_duplicates() {
             number: Some(1),
             style: NumberingStyle::BoxedTransparent,
             is_duplicate: false,
+            text_rgb: None,
+            border_rgb: None,
+            group: Some("그룹 A".to_owned()),
         },
         NumberingOverlayItem {
             x: 200.0,
@@ -496,6 +499,9 @@ fn numbering_overlay_supports_transparent_boxed_plain_and_duplicates() {
             number: Some(2),
             style: NumberingStyle::PlainNoBackground,
             is_duplicate: false,
+            text_rgb: Some([12, 160, 40]),
+            border_rgb: None,
+            group: None,
         },
         NumberingOverlayItem {
             x: 320.0,
@@ -505,11 +511,27 @@ fn numbering_overlay_supports_transparent_boxed_plain_and_duplicates() {
             number: Some(2),
             style: NumberingStyle::BoxedTransparent,
             is_duplicate: true,
+            text_rgb: None,
+            border_rgb: None,
+            group: Some("그룹 B".to_owned()),
+        },
+        NumberingOverlayItem {
+            x: 440.0,
+            y: 100.0,
+            box_rect: None,
+            anchor: Some((440.0, 150.0)),
+            number: Some(3),
+            style: NumberingStyle::CircleTransparent,
+            is_duplicate: false,
+            text_rgb: Some([20, 40, 200]),
+            border_rgb: Some([180, 0, 180]),
+            group: Some("그룹 C".to_owned()),
         },
     ];
     let opts = NumberingRenderOptions {
         font_size_px: 28.0,
         text_rgb: [0, 0, 255],
+        border_rgb: [0, 0, 0],
     };
     let rendered = render_numbering_overlay(&canvas, &items, &font, &opts);
     // BoxedTransparent top border is black and interior background remains transparent (light blue)
@@ -526,6 +548,22 @@ fn numbering_overlay_supports_transparent_boxed_plain_and_duplicates() {
         has_red && has_yellow,
         "expected red bg + yellow text on duplicate"
     );
+    // PlainNoBackground honors per-item green text override
+    let has_green = (180..220)
+        .flat_map(|x| (80..120).map(move |y| (x, y)))
+        .any(|(x, y)| {
+            let p = rendered.get_pixel(x, y).0;
+            p[1] > 140 && p[0] < 100 && p[2] < 100
+        });
+    assert!(has_green, "expected per-item green text override");
+    // CircleTransparent honors custom magenta border color
+    let has_circle_border = (410..470)
+        .flat_map(|x| (70..130).map(move |y| (x, y)))
+        .any(|(x, y)| rendered.get_pixel(x, y).0 == [180, 0, 180]);
+    assert!(
+        has_circle_border,
+        "expected circle border pixels in custom border color"
+    );
 
     let csv_path = std::env::temp_dir().join(format!("fastocr-num-{}.csv", std::process::id()));
     write_numbering_csv_file(&csv_path, &[(1, items)]).unwrap();
@@ -533,7 +571,10 @@ fn numbering_overlay_supports_transparent_boxed_plain_and_duplicates() {
     let _ = std::fs::remove_file(&csv_path);
     assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
     let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+    assert!(text.contains("그룹"));
+    assert!(text.contains("그룹 A"));
     assert!(text.contains("투명테두리박스"));
+    assert!(text.contains("원형테두리"));
     assert!(text.contains("배경없음숫자"));
     assert!(text.contains("중복"));
 }

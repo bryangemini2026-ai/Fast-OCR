@@ -58,9 +58,11 @@ impl Default for RenderOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NumberingStyle {
-    /// Step 5-1: transparent background with black border.
+    /// Transparent background with rectangular border.
     BoxedTransparent,
-    /// Step 6-2: no background, no border (Shift+Click).
+    /// Transparent background with circular border.
+    CircleTransparent,
+    /// No background, no border (Shift+Click).
     PlainNoBackground,
 }
 
@@ -73,12 +75,16 @@ pub struct NumberingOverlayItem {
     pub number: Option<u32>,
     pub style: NumberingStyle,
     pub is_duplicate: bool,
+    pub text_rgb: Option<[u8; 3]>,
+    pub border_rgb: Option<[u8; 3]>,
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NumberingRenderOptions {
     pub font_size_px: f32,
     pub text_rgb: [u8; 3],
+    pub border_rgb: [u8; 3],
 }
 
 impl Default for NumberingRenderOptions {
@@ -86,6 +92,7 @@ impl Default for NumberingRenderOptions {
         Self {
             font_size_px: 32.0,
             text_rgb: [0, 0, 0],
+            border_rgb: [0, 0, 0],
         }
     }
 }
@@ -344,13 +351,13 @@ pub fn render_numbering_overlay(
     };
     let scale = PxScale::from(font_px);
     let border_t = (font_px * 0.06).round().clamp(1.0, 4.0) as i32;
-    let black = Rgb([0, 0, 0]);
     let leader_rgb = Rgb([30, 30, 30]);
     let dup_bg = Rgb([220, 38, 38]);
     let dup_fg = Rgb([255, 235, 59]);
-    let text_rgb = Rgb(options.text_rgb);
 
     for item in items {
+        let text_rgb = Rgb(item.text_rgb.unwrap_or(options.text_rgb));
+        let border_rgb = Rgb(item.border_rgb.unwrap_or(options.border_rgb));
         let label = item.number.map(|n| n.to_string());
         let (tw, th) = match label.as_deref() {
             Some(txt) => measure_text(font.as_font(), scale, txt),
@@ -412,10 +419,39 @@ pub fn render_numbering_overlay(
                 if item.is_duplicate {
                     fill_rect_alpha(&mut canvas, rect, dup_bg, 0.96);
                 }
-                stroke_rect_thick(&mut canvas, rect, black, border_t);
+                stroke_rect_thick(&mut canvas, rect, border_rgb, border_t);
                 if let Some(txt) = label.as_deref() {
                     let tx = rect.x0 + (rect.width() - tw) / 2;
                     let ty = rect.y0 + (rect.height() - th) / 2;
+                    let fg = if item.is_duplicate { dup_fg } else { text_rgb };
+                    draw_text(&mut canvas, font.as_font(), scale, txt, tx, ty, fg);
+                }
+            }
+            NumberingStyle::CircleTransparent => {
+                let cx = item.x.round().clamp(0.0, (img_w - 1) as f32) as i32;
+                let cy = item.y.round().clamp(0.0, (img_h - 1) as f32) as i32;
+                let r = ((tw.max(th) as f32 * 0.5) + font_px * 0.30)
+                    .max(font_px * 0.72)
+                    .round() as i32;
+                if let Some((ax, ay)) = item.anchor {
+                    let dx = ax - cx as f32;
+                    let dy = ay - cy as f32;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist > r as f32 + 1.0 {
+                        let nx = (cx as f32 + dx / dist * r as f32).round() as i32;
+                        let ny = (cy as f32 + dy / dist * r as f32).round() as i32;
+                        let aix = ax.round().clamp(0.0, (img_w - 1) as f32) as i32;
+                        let aiy = ay.round().clamp(0.0, (img_h - 1) as f32) as i32;
+                        draw_thick_line(&mut canvas, aix, aiy, nx, ny, leader_rgb, 1);
+                    }
+                }
+                if item.is_duplicate {
+                    fill_circle_alpha(&mut canvas, cx, cy, r, dup_bg, 0.96);
+                }
+                stroke_circle_thick(&mut canvas, cx, cy, r, border_rgb, border_t);
+                if let Some(txt) = label.as_deref() {
+                    let tx = cx - tw / 2;
+                    let ty = cy - th / 2;
                     let fg = if item.is_duplicate { dup_fg } else { text_rgb };
                     draw_text(&mut canvas, font.as_font(), scale, txt, tx, ty, fg);
                 }
@@ -446,6 +482,48 @@ pub fn render_numbering_overlay(
     }
 
     canvas
+}
+
+fn fill_circle_alpha(
+    canvas: &mut RgbImage,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    color: Rgb<u8>,
+    alpha: f32,
+) {
+    let r = radius.max(1);
+    let r2 = (r as f32) * (r as f32);
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if (dx * dx + dy * dy) as f32 <= r2 {
+                blend_pixel(canvas, cx + dx, cy + dy, color, alpha);
+            }
+        }
+    }
+}
+
+fn stroke_circle_thick(
+    canvas: &mut RgbImage,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    color: Rgb<u8>,
+    thickness: i32,
+) {
+    let r = radius.max(2) as f32;
+    let half_t = (thickness.max(1) as f32) * 0.5;
+    let inner = (r - half_t).max(0.0);
+    let outer = r + half_t;
+    let bound = outer.ceil() as i32;
+    for dy in -bound..=bound {
+        for dx in -bound..=bound {
+            let d = ((dx * dx + dy * dy) as f32).sqrt();
+            if d >= inner && d <= outer {
+                blend_pixel(canvas, cx + dx, cy + dy, color, 1.0);
+            }
+        }
+    }
 }
 
 fn stroke_rect_thick(canvas: &mut RgbImage, rect: Rect, color: Rgb<u8>, thickness: i32) {

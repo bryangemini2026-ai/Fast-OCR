@@ -1571,7 +1571,7 @@ fn legacy_learned_box_is_rechecked_and_mixed_edits_are_atomic() {
     assert_eq!(item.status, InspectionStatus::NeedsReview);
     assert_ne!(item.gauge.as_deref(), Some("줄자"));
     assert!(item.review_reasons.contains(&DecisionReason::BoxedCritical));
-    assert_eq!(s.set_items_gauge(0, &[1, 3], Some("줄자".into())), 0);
+    assert_eq!(s.set_items_gauge(0, &[1, 3], Some(" 줄 자 ".into())), 0);
     assert_eq!(s.document.pages[0].items[0].gauge.as_deref(), Some("R.G"));
     assert_eq!(s.undo_len(), 0);
     assert!(!s.set_item_gauge(0, 3, Some(" 줄 자 ".into())));
@@ -1585,7 +1585,20 @@ fn legacy_learned_box_is_rechecked_and_mixed_edits_are_atomic() {
         s.document.pages[0].items[2].status,
         InspectionStatus::NeedsReview
     );
+    // Manual 줄자 override is now permitted, requires individual confirmation, and survives reload.
+    assert!(s.set_item_gauge(0, 3, Some("줄자".into())));
+    assert!(s.document.pages[0].items[2].manual_override);
+    assert_eq!(
+        s.document.pages[0].items[2].status,
+        InspectionStatus::NeedsReview
+    );
+    assert!(s.set_item_status(0, 3, InspectionStatus::Confirmed));
     s.reload_rules(repo_rules_path(), &rules);
+    assert_eq!(s.document.pages[0].items[2].gauge.as_deref(), Some("줄자"));
+    assert_eq!(
+        s.document.pages[0].items[2].status,
+        InspectionStatus::Confirmed
+    );
     let promoted = &s.document.pages[1].items[0];
     assert_eq!(promoted.kind, Kind::GdtFrame);
     assert_eq!(promoted.gauge.as_deref(), Some("3차원"));

@@ -784,3 +784,88 @@ fn cmm_three_d_is_allowed_on_protected_dimensions_while_tape_stays_blocked() {
         );
     }
 }
+
+#[test]
+fn tape_measure_is_freely_manual_but_auto_only_allows_tolerance_at_least_2mm() {
+    use fastocr_rules::quality::{auto_gauge_allowed, manual_gauge_allowed};
+    // Manual selection allows both 3차원 and 줄자 on every dimension kind/protection state.
+    for (kind, boxed, explicit) in [
+        (Kind::Length, true, false),
+        (Kind::Length, true, true),
+        (Kind::Length, false, true),
+        (Kind::Diameter, true, true),
+        (Kind::Thread, false, false),
+        (Kind::GdtFrame, false, false),
+        (Kind::Radius, false, false),
+        (Kind::Chamfer, false, false),
+    ] {
+        assert!(manual_gauge_allowed(kind, boxed, explicit, "줄자"));
+        assert!(manual_gauge_allowed(kind, boxed, explicit, "3차원"));
+    }
+    // Malformed strings remain blocked on protected dimensions.
+    assert!(!manual_gauge_allowed(Kind::Length, true, false, " 줄 자 "));
+
+    // Auto selection blocks 줄자 whenever applied tolerance < 2.0 or protected/non-linear kind.
+    assert!(!auto_gauge_allowed(
+        Kind::Length,
+        false,
+        false,
+        Some(0.5),
+        "줄자"
+    ));
+    assert!(!auto_gauge_allowed(
+        Kind::Length,
+        false,
+        false,
+        Some(1.99),
+        "줄자"
+    ));
+    assert!(auto_gauge_allowed(
+        Kind::Length,
+        false,
+        false,
+        Some(2.0),
+        "줄자"
+    ));
+    assert!(auto_gauge_allowed(
+        Kind::Diameter,
+        false,
+        false,
+        Some(3.0),
+        "줄자"
+    ));
+    assert!(!auto_gauge_allowed(
+        Kind::Length,
+        true,
+        false,
+        Some(2.0),
+        "줄자"
+    ));
+    assert!(!auto_gauge_allowed(
+        Kind::Length,
+        false,
+        true,
+        Some(2.0),
+        "줄자"
+    ));
+    assert!(!auto_gauge_allowed(
+        Kind::Radius,
+        false,
+        false,
+        Some(2.0),
+        "줄자"
+    ));
+
+    // Custom YAML assigning 줄자 to ±0.5 must be rejected by RuleEngine::evaluate.
+    let mut cfg = draft_engine().to_config();
+    cfg.tolerance_rules[1].gauge = "줄자".into();
+    let custom = RuleEngine::from_config(&cfg).unwrap();
+    let d = custom.evaluate_page_with_general_tolerance(&[parse_ok("50.0")], Some(0.5));
+    assert_eq!(d[0].gauge, None);
+    assert_eq!(d[0].status, ReviewStatus::NeedsReview);
+    assert!(d[0].review_reasons.contains(&DecisionReason::UnsafeGauge));
+
+    let d_ok = custom.evaluate_page_with_general_tolerance(&[parse_ok("50.0")], Some(2.0));
+    assert_eq!(d_ok[0].gauge.as_deref(), Some("줄자"));
+    assert_eq!(d_ok[0].status, ReviewStatus::Auto);
+}

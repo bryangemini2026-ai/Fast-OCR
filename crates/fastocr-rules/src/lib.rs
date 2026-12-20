@@ -608,10 +608,11 @@ impl RuleEngine {
         };
 
         let gauge = gauge.filter(|name| {
-            let allowed = quality::gauge_allowed(
+            let allowed = quality::auto_gauge_allowed(
                 dim.kind,
                 ctx.is_boxed_critical,
                 dim.tolerance.is_some(),
+                applied_tolerance_plus_minus,
                 name,
             );
             if !allowed {

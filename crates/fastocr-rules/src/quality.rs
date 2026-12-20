@@ -40,6 +40,45 @@ pub fn gauge_allowed(kind: Kind, boxed: bool, explicit: bool, gauge: &str) -> bo
     table.iter().any(|r| r.gauge == gauge.trim())
 }
 
+/// Restrict automatic gauge assignment: `"줄자"` is only permitted automatically on
+/// untoleranced, non-boxed Length/Diameter dimensions when tolerance is `>= 2.0` (or
+/// an explicit `large_nominal_mm` rule without an applied tolerance half-width).
+pub fn auto_gauge_allowed(
+    kind: Kind,
+    boxed: bool,
+    explicit: bool,
+    applied_tolerance_plus_minus: Option<f64>,
+    gauge: &str,
+) -> bool {
+    let trimmed = gauge.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "3차원" {
+        return true;
+    }
+    if trimmed == "줄자" {
+        if boxed || explicit || !matches!(kind, Kind::Length | Kind::Diameter) {
+            return false;
+        }
+        return !applied_tolerance_plus_minus.is_some_and(|hw| hw + 1e-9 < 2.0);
+    }
+    gauge_allowed(kind, boxed, explicit, trimmed)
+}
+
+/// Operator manual gauge override policy: `"3차원"` and `"줄자"` are freely selectable
+/// on any dimension; other gauges follow the shipped protected-dimension policy.
+pub fn manual_gauge_allowed(kind: Kind, boxed: bool, explicit: bool, gauge: &str) -> bool {
+    let trimmed = gauge.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(trimmed, "3차원" | "줄자") {
+        return true;
+    }
+    gauge_allowed(kind, boxed, explicit, trimmed)
+}
+
 fn digest(yaml: &str) -> String {
     format!(
         "{:x}",
