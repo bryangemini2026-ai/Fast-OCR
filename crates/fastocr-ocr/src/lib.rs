@@ -156,6 +156,226 @@ pub fn recognize_tiff(
         .collect()
 }
 
+/// Merge a clean nominal region (e.g., `9.5`) with two vertically stacked tolerance deviation
+/// regions immediately to its right (`0.0` above `-0.3`) into one `9.5 0.0/-0.3` region.
+pub fn merge_adjacent_stacked_tolerances(regions: Vec<Region>) -> Vec<Region> {
+    struct DevCandidate {
+        idx: usize,
+        bbox: (f32, f32, f32, f32),
+        text: String,
+        val: f64,
+    }
+    struct StackedPair {
+        up_idx: usize,
+        lo_idx: usize,
+        up_text: String,
+        lo_text: String,
+        union: (f32, f32, f32, f32),
+    }
+
+    let n = regions.len();
+    if n < 3 {
+        return regions;
+    }
+    let bboxes: Vec<Option<(f32, f32, f32, f32)>> = regions
+        .iter()
+        .map(|r| polygon_raw_bbox(&r.polygon))
+        .collect();
+    let mut consumed = vec![false; n];
+    let mut merged_into: Vec<Option<Region>> = vec![None; n];
+
+    for i in 0..n {
+        if consumed[i] {
+            continue;
+        }
+        let (Some(nom_text), Some((nx0, ny0, nx1, ny1))) = (regions[i].text.as_deref(), bboxes[i])
+        else {
+            continue;
+        };
+        let Some(nom_clean) = parse_nominal_only(nom_text) else {
+            continue;
+        };
+        let nh = (ny1 - ny0).max(8.0);
+        let mut dev_candidates: Vec<DevCandidate> = Vec::new();
+        for j in 0..n {
+            if j == i || consumed[j] {
+                continue;
+            }
+            let (Some(dtext), Some((dx0, dy0, dx1, dy1))) = (regions[j].text.as_deref(), bboxes[j])
+            else {
+                continue;
+            };
+            let dh = (dy1 - dy0).max(1.0);
+            let dcy = (dy0 + dy1) * 0.5;
+            if dh > nh * 0.78
+                || dx0 < nx1 - nh * 0.35
+                || dx0 > nx1 + nh * 0.95
+                || dcy < ny0 - nh * 0.35
+                || dcy > ny1 + nh * 0.35
+            {
+                continue;
+            }
+            if let Some((clean, val)) = parse_deviation_only(dtext) {
+                dev_candidates.push(DevCandidate {
+                    idx: j,
+                    bbox: (dx0, dy0, dx1, dy1),
+                    text: clean,
+                    val,
+                });
+            }
+        }
+        if dev_candidates.len() < 2 {
+            continue;
+        }
+        dev_candidates.sort_by(|a, b| {
+            let ca = (a.bbox.1 + a.bbox.3) * 0.5;
+            let cb = (b.bbox.1 + b.bbox.3) * 0.5;
+            ca.total_cmp(&cb)
+        });
+        let mut found_pair: Option<StackedPair> = None;
+        for a in 0..dev_candidates.len() {
+            for b in (a + 1)..dev_candidates.len() {
+                let up = &dev_candidates[a];
+                let lo = &dev_candidates[b];
+                let ucy = (up.bbox.1 + up.bbox.3) * 0.5;
+                let lcy = (lo.bbox.1 + lo.bbox.3) * 0.5;
+                let h_overlap = up.bbox.2.min(lo.bbox.2) - up.bbox.0.max(lo.bbox.0);
+                let min_w = (up.bbox.2 - up.bbox.0).min(lo.bbox.2 - lo.bbox.0).max(1.0);
+                if ucy < lcy && h_overlap >= min_w * 0.35 && lo.val < up.val {
+                    found_pair = Some(StackedPair {
+                        up_idx: up.idx,
+                        lo_idx: lo.idx,
+                        up_text: up.text.clone(),
+                        lo_text: lo.text.clone(),
+                        union: (
+                            nx0.min(up.bbox.0).min(lo.bbox.0),
+                            ny0.min(up.bbox.1).min(lo.bbox.1),
+                            nx1.max(up.bbox.2).max(lo.bbox.2),
+                            ny1.max(up.bbox.3).max(lo.bbox.3),
+                        ),
+                    });
+                    break;
+                }
+            }
+            if found_pair.is_some() {
+                break;
+            }
+        }
+        if let Some(pair) = found_pair {
+            let (ux0, uy0, ux1, uy1) = pair.union;
+            consumed[pair.up_idx] = true;
+            consumed[pair.lo_idx] = true;
+            let min_opt = |a: Option<f32>, b: Option<f32>, c: Option<f32>| match (a, b, c) {
+                (Some(x), Some(y), Some(z)) => Some(x.min(y).min(z)),
+                _ => None,
+            };
+            merged_into[i] = Some(Region {
+                text: Some(format!("{nom_clean} {}/{}", pair.up_text, pair.lo_text)),
+                polygon: vec![
+                    Point { x: ux0, y: uy0 },
+                    Point { x: ux1, y: uy0 },
+                    Point { x: ux1, y: uy1 },
+                    Point { x: ux0, y: uy1 },
+                ],
+                detection_confidence: min_opt(
+                    regions[i].detection_confidence,
+                    regions[pair.up_idx].detection_confidence,
+                    regions[pair.lo_idx].detection_confidence,
+                ),
+                recognition_confidence: min_opt(
+                    regions[i].recognition_confidence,
+                    regions[pair.up_idx].recognition_confidence,
+                    regions[pair.lo_idx].recognition_confidence,
+                ),
+            });
+        }
+    }
+
+    regions
+        .into_iter()
+        .zip(merged_into)
+        .enumerate()
+        .filter_map(|(idx, (orig, repl))| {
+            if consumed[idx] {
+                None
+            } else {
+                Some(repl.unwrap_or(orig))
+            }
+        })
+        .collect()
+}
+
+fn polygon_raw_bbox(polygon: &[Point]) -> Option<(f32, f32, f32, f32)> {
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    let mut any = false;
+    for p in polygon {
+        if p.x.is_finite() && p.y.is_finite() {
+            any = true;
+            x0 = x0.min(p.x);
+            y0 = y0.min(p.y);
+            x1 = x1.max(p.x);
+            y1 = y1.max(p.y);
+        }
+    }
+    any.then_some((x0, y0, x1, y1))
+}
+
+fn parse_nominal_only(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits = trimmed
+        .strip_prefix(['Ø', 'ø', '⌀', '∅', 'Φ', 'φ', 'ϕ', 'R', 'r', 'C', 'c'])
+        .unwrap_or(trimmed)
+        .trim_start();
+    if digits.is_empty()
+        || digits.starts_with('.')
+        || digits.ends_with('.')
+        || digits.bytes().filter(|&b| b == b'.').count() > 1
+        || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let val = digits.parse::<f64>().ok()?;
+    (val.is_finite() && val > 0.0).then(|| trimmed.to_owned())
+}
+
+fn parse_deviation_only(text: &str) -> Option<(String, f64)> {
+    let normalized = text.trim().replace('−', "-").replace(['O', 'o'], "0");
+    if normalized.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = normalized.strip_prefix('+') {
+        (Some('+'), r.trim_start())
+    } else if let Some(r) = normalized.strip_prefix('-') {
+        (Some('-'), r.trim_start())
+    } else {
+        (None, normalized.as_str())
+    };
+    if rest.is_empty()
+        || rest.ends_with('.')
+        || rest.bytes().filter(|&b| b == b'.').count() > 1
+        || !rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let mag = rest.parse::<f64>().ok()?;
+    if !mag.is_finite() || (sign.is_none() && mag != 0.0) {
+        return None;
+    }
+    if mag == 0.0 {
+        Some((rest.to_owned(), 0.0))
+    } else if sign == Some('-') {
+        Some((format!("-{rest}"), -mag))
+    } else {
+        Some((format!("+{rest}"), mag))
+    }
+}
+
 /// Detect non-dimension CAD drawing graphics (solid triangular section arrows `↓ ↑ ← →`,
 /// circled part balloons `③`/`⑤`, or severely truncated wide banners misread as 1-2 digits)
 /// when OCR returns a bare 1-2 digit ASCII integer.
@@ -878,5 +1098,26 @@ mod tests {
             &rect_points(34.0, 26.0, 196.0, 102.0),
             Some("[NOTE]"),
         ));
+    }
+
+    #[test]
+    fn merge_adjacent_stacked_tolerances_combines_nominal_and_deviations() {
+        let make_region = |text: &str, x0: f32, y0: f32, x1: f32, y1: f32, conf: f32| Region {
+            text: Some(text.to_owned()),
+            polygon: rect_points(x0, y0, x1, y1),
+            detection_confidence: Some(conf),
+            recognition_confidence: Some(conf),
+        };
+        let input = vec![
+            make_region("9.5", 2416.0, 238.0, 2564.0, 353.0, 0.95),
+            make_region("0.0", 2540.0, 255.0, 2610.0, 304.0, 0.88),
+            make_region("-0.3", 2545.0, 286.0, 2617.0, 335.0, 0.82),
+            make_region("15.0", 100.0, 500.0, 260.0, 595.0, 0.98),
+        ];
+        let merged = merge_adjacent_stacked_tolerances(input);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].text.as_deref(), Some("9.5 0.0/-0.3"));
+        assert_eq!(merged[0].recognition_confidence, Some(0.82));
+        assert_eq!(merged[1].text.as_deref(), Some("15.0"));
     }
 }

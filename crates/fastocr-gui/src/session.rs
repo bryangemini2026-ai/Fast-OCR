@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::{
     OcrEngine, OcrProgress, Point as OcrPoint, Region, is_boxed_critical_dimension,
-    is_bracketed_critical_text, is_non_dimension_cad_graphic,
+    is_bracketed_critical_text, is_non_dimension_cad_graphic, merge_adjacent_stacked_tolerances,
 };
 use fastocr_parse::{
     ExclusionZone, Kind, ParsedDimension, ReviewReason, TextRegionBox, Tolerance,
@@ -21,7 +21,10 @@ use fastocr_render::{
     AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus, PageAnnotation, Point,
     RenderOptions, render_page_overlay, write_csv_file,
 };
-use fastocr_rules::{DecisionReason, LearningStore, MatchedBy, RuleContext, RuleEngine};
+use fastocr_rules::{
+    DecisionReason, FeedbackSample, LearningStore, MatchedBy, RuleContext, RuleEngine,
+    quality::{auto_gauge_allowed, manual_gauge_allowed},
+};
 use image::{ImageFormat, RgbImage, imageops};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +226,36 @@ impl ReviewSession {
         filter_non_dimensions: bool,
         general_tolerance_override: Option<f64>,
         learning: Option<&LearningStore>,
+        on_update: F,
+    ) -> Result<(PageAnnotation, usize)>
+    where
+        F: FnMut(PageStreamUpdate),
+    {
+        Self::recognize_page_streaming_with_learning_and_exclusions(
+            page,
+            dpi,
+            rules,
+            engine,
+            filter_non_dimensions,
+            general_tolerance_override,
+            learning,
+            &[],
+            on_update,
+        )
+    }
+
+    /// Like `recognize_page_streaming_with_learning`, unconditionally skipping regions whose
+    /// polygon center lies inside any zone in `user_exclusions`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recognize_page_streaming_with_learning_and_exclusions<F>(
+        page: &LoadedPage,
+        dpi: Option<(f64, f64)>,
+        rules: &RuleEngine,
+        engine: &dyn OcrEngine,
+        filter_non_dimensions: bool,
+        general_tolerance_override: Option<f64>,
+        learning: Option<&LearningStore>,
+        user_exclusions: &[ExclusionZone],
         mut on_update: F,
     ) -> Result<(PageAnnotation, usize)>
     where
@@ -316,13 +349,15 @@ impl ReviewSession {
 
                     let mut new_items = Vec::new();
                     for (region, parsed) in regions.iter().zip(chunk_parsed.iter()) {
-                        if !should_keep_region(
-                            &page.raw_image,
-                            region,
-                            parsed,
-                            filter_non_dimensions,
-                            &live_notes_zones,
-                        ) {
+                        if region_center_in_zones(region, user_exclusions)
+                            || !should_keep_region(
+                                &page.raw_image,
+                                region,
+                                parsed,
+                                filter_non_dimensions,
+                                &live_notes_zones,
+                            )
+                        {
                             continue;
                         }
                         let mut item_ctx = live_ctx;
@@ -362,6 +397,7 @@ impl ReviewSession {
             })
             .with_context(|| format!("도면 {}페이지 OCR 실패", page.page))?;
 
+        let regions = merge_adjacent_stacked_tolerances(regions);
         let all_boxes: Vec<TextRegionBox<'_>> = regions
             .iter()
             .map(|r| (r.text.as_deref(), region_bbox_tuple(&r.polygon)))
@@ -409,13 +445,15 @@ impl ReviewSession {
         for ((region, parsed), decision) in
             regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
         {
-            if !should_keep_region(
-                &page.raw_image,
-                region,
-                parsed,
-                filter_non_dimensions,
-                &notes_zones,
-            ) {
+            if region_center_in_zones(region, user_exclusions)
+                || !should_keep_region(
+                    &page.raw_image,
+                    region,
+                    parsed,
+                    filter_non_dimensions,
+                    &notes_zones,
+                )
+            {
                 filtered_out += 1;
                 continue;
             }
@@ -578,12 +616,78 @@ impl ReviewSession {
         rules_path: PathBuf,
         rules: &RuleEngine,
     ) -> Result<Self> {
-        let document = DocumentAnnotation::from_json_file(json_path)
+        let mut document = DocumentAnnotation::from_json_file(json_path)
             .with_context(|| format!("JSON 결과를 읽을 수 없습니다: {}", json_path.display()))?;
         let base_dir = json_path.parent().unwrap_or_else(|| Path::new("."));
 
         let (raw_pages, has_clean_base_images) =
             load_pages_for_document(&document, base_dir, document.pages.len())?;
+        // Old results may have no box flag, or may carry an automatic learning override.
+        let mut corrected = false;
+        for (i, page) in document.pages.iter_mut().enumerate() {
+            let raw = raw_pages.get(i).filter(|_| has_clean_base_images);
+            for item in &mut page.items {
+                let boxed = boxed_item(item, raw);
+                let parsed = reparse_item(item);
+                let legacy = item.matched_by == MatchedBy::LearnedFeedback;
+                let protected = boxed
+                    || parsed.tolerance.is_some()
+                    || item.tolerance.is_some()
+                    || matches!(parsed.kind, Kind::Thread | Kind::GdtFrame);
+                if legacy || protected {
+                    let ctx = RuleContext {
+                        is_boxed_critical: boxed,
+                        general_tolerance: item
+                            .applied_tolerance_plus_minus
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .map(|v| Tolerance {
+                                lower: -v,
+                                upper: v,
+                            }),
+                        ..Default::default()
+                    };
+                    let decision = rules.evaluate(&parsed, &ctx);
+                    let unsafe_choice = item.gauge.as_deref().is_none_or(|g| {
+                        let explicit = parsed.tolerance.is_some() || item.tolerance.is_some();
+                        if !legacy && item.manual_override {
+                            !manual_gauge_allowed(parsed.kind, boxed, explicit, g)
+                        } else {
+                            !auto_gauge_allowed(
+                                parsed.kind,
+                                boxed,
+                                explicit,
+                                item.applied_tolerance_plus_minus,
+                                g,
+                            )
+                        }
+                    });
+                    let needs_review = legacy
+                        || unsafe_choice
+                        || item.auto_gauge != decision.gauge
+                        || (boxed && !item.review_reasons.contains(&DecisionReason::BoxedCritical))
+                        || (item.status == InspectionStatus::Auto
+                            && !decision.review_reasons.is_empty());
+                    if needs_review {
+                        corrected = true;
+                        (item.kind, item.nominal, item.tolerance) =
+                            (parsed.kind, parsed.nominal, parsed.tolerance);
+                        item.auto_gauge = decision.gauge.clone();
+                        item.gauge = decision.gauge;
+                        item.matched_by = decision.matched_by;
+                        item.applied_tolerance_plus_minus = decision.applied_tolerance_plus_minus;
+                        item.manual_override = false;
+                        item.status = InspectionStatus::NeedsReview;
+                        item.review_reasons = decision.review_reasons;
+                        if !item
+                            .review_reasons
+                            .contains(&DecisionReason::RuleRequiresReview)
+                        {
+                            item.review_reasons.push(DecisionReason::RuleRequiresReview);
+                        }
+                    }
+                }
+            }
+        }
         let initial_selected = first_selectable_id(&document, 0);
 
         Ok(Self {
@@ -597,7 +701,7 @@ impl ReviewSession {
             selected_item_id: initial_selected,
             selected_item_ids: initial_selected.into_iter().collect(),
             filter: StatusFilter::All,
-            dirty: false,
+            dirty: corrected,
             undo_stack: Vec::new(),
         })
     }
@@ -617,7 +721,7 @@ impl ReviewSession {
         self.reload_rules_with_learning(rules_path, rules, general_tolerance_override, None)
     }
 
-    /// Re-apply YAML rules plus optional `LearningStore` overrides while preserving Confirmed and
+    /// Re-apply YAML rules plus optional `LearningStore` review hints while preserving Confirmed and
     /// manual-override items.
     pub fn reload_rules_with_learning(
         &mut self,
@@ -633,17 +737,8 @@ impl ReviewSession {
         let mut summary = ReevalSummary::default();
 
         for (page_idx, page) in self.document.pages.iter_mut().enumerate() {
-            let parsed_dims: Vec<ParsedDimension<'_>> = page
-                .items
-                .iter()
-                .map(|item| {
-                    parse_dimension(
-                        item.raw_text.as_deref(),
-                        item.detection_confidence,
-                        item.recognition_confidence,
-                    )
-                })
-                .collect();
+            let parsed_dims: Vec<ParsedDimension<'_>> =
+                page.items.iter().map(reparse_item).collect();
             let raw_page = if self.has_clean_base_images {
                 self.raw_pages.get(page_idx)
             } else {
@@ -652,22 +747,7 @@ impl ReviewSession {
             let boxed_flags: Vec<bool> = page
                 .items
                 .iter()
-                .map(|item| {
-                    if let Some(rp) = raw_page {
-                        let ocr_poly: Vec<OcrPoint> = item
-                            .polygon
-                            .iter()
-                            .map(|pt| OcrPoint { x: pt.x, y: pt.y })
-                            .collect();
-                        is_boxed_critical_dimension(
-                            &rp.raw_image,
-                            &ocr_poly,
-                            item.raw_text.as_deref(),
-                        )
-                    } else {
-                        is_bracketed_critical_text(item.raw_text.as_deref())
-                    }
-                })
+                .map(|item| boxed_item(item, raw_page))
                 .collect();
             let mut decisions = rules.evaluate_page_with_options(
                 &parsed_dims,
@@ -688,7 +768,27 @@ impl ReviewSession {
             }
 
             for (item, decision) in page.items.iter_mut().zip(decisions.iter()) {
-                let preserve = item.status == InspectionStatus::Confirmed || item.manual_override;
+                let boxed = decision
+                    .review_reasons
+                    .contains(&DecisionReason::BoxedCritical);
+                let preserve = (item.status == InspectionStatus::Confirmed || item.manual_override)
+                    && item.matched_by != MatchedBy::LearnedFeedback
+                    && item.gauge.as_deref().is_some_and(|g| {
+                        if item.manual_override {
+                            manual_gauge_allowed(item.kind, boxed, item.tolerance.is_some(), g)
+                        } else {
+                            auto_gauge_allowed(
+                                item.kind,
+                                boxed,
+                                item.tolerance.is_some(),
+                                item.applied_tolerance_plus_minus,
+                                g,
+                            )
+                        }
+                    })
+                    && (!boxed
+                        || (item.review_reasons.contains(&DecisionReason::BoxedCritical)
+                            && item.auto_gauge == decision.gauge));
                 let auto_changed = item.auto_gauge != decision.gauge
                     || item.matched_by != decision.matched_by
                     || item.applied_tolerance_plus_minus != decision.applied_tolerance_plus_minus;
@@ -698,6 +798,8 @@ impl ReviewSession {
                 item.applied_tolerance_plus_minus = decision.applied_tolerance_plus_minus;
 
                 if preserve {
+                    self.dirty |= item.review_reasons != decision.review_reasons;
+                    item.review_reasons.clone_from(&decision.review_reasons);
                     summary.preserved_items += 1;
                     if auto_changed {
                         self.dirty = true;
@@ -711,6 +813,7 @@ impl ReviewSession {
                     {
                         self.dirty = true;
                     }
+                    item.manual_override = false;
                     item.gauge = decision.gauge.clone();
                     item.status = next_status;
                     item.review_reasons = decision.review_reasons.clone();
@@ -724,18 +827,74 @@ impl ReviewSession {
 
     /// Check whether `item` on `page_idx` sits inside a boxed critical-dimension frame.
     pub fn item_is_boxed_critical(&self, page_idx: usize, item: &AnnotationItem) -> bool {
-        if self.has_clean_base_images
-            && let Some(rp) = self.raw_pages.get(page_idx)
+        boxed_item(
+            item,
+            self.raw_pages
+                .get(page_idx)
+                .filter(|_| self.has_clean_base_images),
+        )
+    }
+
+    /// An operator must explicitly submit an individually confirmed, clean correction.
+    pub fn feedback_sample(
+        &self,
+        page_idx: usize,
+        id: usize,
+        timestamp_ms: u64,
+    ) -> Option<FeedbackSample> {
+        let item = self
+            .document
+            .pages
+            .get(page_idx)?
+            .items
+            .iter()
+            .find(|i| i.id == id)?;
+        if !self.has_clean_base_images
+            || !item.manual_override
+            || item.status != InspectionStatus::Confirmed
+            || item.tolerance.is_some()
+            || !item.review_reasons.is_empty()
+            || self.item_is_boxed_critical(page_idx, item)
+            || item.matched_by == MatchedBy::LearnedFeedback
+            || !matches!(
+                item.kind,
+                Kind::Length | Kind::Diameter | Kind::Angle | Kind::Radius | Kind::Chamfer
+            )
         {
-            let ocr_poly: Vec<OcrPoint> = item
-                .polygon
-                .iter()
-                .map(|pt| OcrPoint { x: pt.x, y: pt.y })
-                .collect();
-            is_boxed_critical_dimension(&rp.raw_image, &ocr_poly, item.raw_text.as_deref())
-        } else {
-            is_bracketed_critical_text(item.raw_text.as_deref())
+            return None;
         }
+        let parsed = parse_dimension(
+            item.raw_text.as_deref(),
+            item.detection_confidence,
+            item.recognition_confidence,
+        );
+        if parsed.status != fastocr_parse::Status::Parsed
+            || parsed.kind != item.kind
+            || parsed.tolerance.is_some()
+            || item.auto_gauge == item.gauge
+        {
+            return None;
+        }
+        let polygon: Vec<_> = item
+            .polygon
+            .iter()
+            .map(|p| (p.x.round() as u32, p.y.round() as u32))
+            .collect();
+        Some(FeedbackSample {
+            source_id: LearningStore::source_id(
+                self.raw_pages.get(page_idx)?.raw_image.as_raw(),
+                &polygon,
+            ),
+            timestamp_ms,
+            normalized_text: LearningStore::normalize_text(item.raw_text.as_deref()),
+            kind: item.kind,
+            nominal: parsed.nominal,
+            has_explicit_tolerance: false,
+            is_boxed_critical: false,
+            applied_tolerance_plus_minus: item.applied_tolerance_plus_minus,
+            base_gauge: Some(item.auto_gauge.clone()?),
+            chosen_gauge: item.gauge.clone()?,
+        })
     }
 
     pub fn can_undo(&self) -> bool {
@@ -792,6 +951,21 @@ impl ReviewSession {
             .map(|g| g.trim().to_owned())
             .filter(|g| !g.is_empty());
         let id_set: BTreeSet<usize> = ids.iter().copied().collect();
+        if let Some(g) = normalized.as_deref()
+            && self.document.pages.get(page_idx).is_some_and(|page| {
+                page.items.iter().any(|item| {
+                    id_set.contains(&item.id)
+                        && !manual_gauge_allowed(
+                            item.kind,
+                            self.item_is_boxed_critical(page_idx, item),
+                            item.tolerance.is_some(),
+                            g,
+                        )
+                })
+            })
+        {
+            return 0;
+        }
         let will_change = self
             .document
             .pages
@@ -815,6 +989,7 @@ impl ReviewSession {
             if id_set.contains(&item.id) && item.gauge != normalized {
                 item.gauge = normalized.clone();
                 item.manual_override = item.gauge != item.auto_gauge;
+                item.status = InspectionStatus::NeedsReview;
                 changed += 1;
             }
         }
@@ -843,6 +1018,35 @@ impl ReviewSession {
             return 0;
         }
         let id_set: BTreeSet<usize> = ids.iter().copied().collect();
+        if status != InspectionStatus::NeedsReview
+            && let Some(page) = self.document.pages.get(page_idx)
+        {
+            for item in page.items.iter().filter(|item| id_set.contains(&item.id)) {
+                let boxed = self.item_is_boxed_critical(page_idx, item);
+                if item.gauge.as_deref().is_none_or(|g| {
+                    if status == InspectionStatus::Confirmed && id_set.len() == 1 {
+                        !manual_gauge_allowed(item.kind, boxed, item.tolerance.is_some(), g)
+                    } else {
+                        !auto_gauge_allowed(
+                            item.kind,
+                            boxed,
+                            item.tolerance.is_some(),
+                            item.applied_tolerance_plus_minus,
+                            g,
+                        )
+                    }
+                }) || (status == InspectionStatus::Auto
+                    && (item.manual_override || !item.review_reasons.is_empty() || boxed))
+                    || (id_set.len() > 1
+                        && (boxed
+                            || item.status == InspectionStatus::NeedsReview
+                            || item.manual_override
+                            || !item.review_reasons.is_empty()))
+                {
+                    return 0;
+                }
+            }
+        }
         let will_change = self
             .document
             .pages
@@ -964,7 +1168,10 @@ impl ReviewSession {
         let mut changed = 0usize;
         for item in &mut page.items {
             if id_set.contains(&item.id) && item.status == InspectionStatus::Confirmed {
-                item.status = if item.review_reasons.is_empty() && item.gauge.is_some() {
+                item.status = if item.review_reasons.is_empty()
+                    && item.gauge.is_some()
+                    && !item.manual_override
+                {
                     InspectionStatus::Auto
                 } else {
                     InspectionStatus::NeedsReview
@@ -1500,12 +1707,68 @@ impl ReviewSession {
         best.map(|(_, id)| id)
     }
 
+    /// Remove all existing items on `page_idx` whose polygon center lies inside any zone.
+    pub fn remove_items_in_zones(&mut self, page_idx: usize, zones: &[ExclusionZone]) -> usize {
+        if zones.is_empty() {
+            return 0;
+        }
+        let ids: Vec<usize> = self
+            .document
+            .pages
+            .get(page_idx)
+            .map(|page| {
+                page.items
+                    .iter()
+                    .filter(|item| {
+                        let Some((x0, y0, x1, y1)) = finite_bbox(&item.polygon) else {
+                            return false;
+                        };
+                        let cx = (x0 + x1) * 0.5;
+                        let cy = (y0 + y1) * 0.5;
+                        zones.iter().any(|z| z.contains_center(cx, cy))
+                    })
+                    .map(|item| item.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return 0;
+        }
+        self.push_undo_snapshot(format!("미인식 영역 내 마킹 제거 ({}건)", ids.len()));
+        let id_set: BTreeSet<usize> = ids.iter().copied().collect();
+        let Some(page) = self.document.pages.get_mut(page_idx) else {
+            return 0;
+        };
+        let before = page.items.len();
+        page.items.retain(|it| !id_set.contains(&it.id));
+        let removed = before.saturating_sub(page.items.len());
+        if removed > 0 {
+            self.dirty = true;
+            self.selected_item_ids.retain(|id| !id_set.contains(id));
+            if self.selected_item_id.is_some_and(|id| id_set.contains(&id)) {
+                self.selected_item_id = self.selected_item_ids.first().copied();
+            }
+        }
+        removed
+    }
+
     /// Export updated overlay PNGs, UTF-8 BOM CSV, and JSON sidecar into `out_dir`.
     pub fn export_to_dir(
         &mut self,
         out_dir: &Path,
         font: &FontFace,
         force: bool,
+    ) -> Result<ExportSummary> {
+        self.export_to_dir_with_options(out_dir, font, force, &RenderOptions::default())
+    }
+
+    /// Export updated overlay PNGs with explicit `RenderOptions`, UTF-8 BOM CSV, and JSON sidecar into `out_dir`.
+    pub fn export_to_dir_with_options(
+        &mut self,
+        out_dir: &Path,
+        font: &FontFace,
+        force: bool,
+        render_options: &RenderOptions,
     ) -> Result<ExportSummary> {
         ensure_writable_dir(out_dir, force)?;
         if self.document.pages.len() != self.raw_pages.len() {
@@ -1519,7 +1782,6 @@ impl ReviewSession {
         let mut guard = CleanupGuard::new();
         guard.ensure_dir(out_dir)?;
 
-        let render_options = RenderOptions::default();
         let mut total_items = 0usize;
         let mut confirmed_items = 0usize;
         let mut exported_doc = self.document.clone();
@@ -1534,7 +1796,7 @@ impl ReviewSession {
             let image_name = format!("page-{:04}.png", page_ann.page);
             let image_path = out_dir.join(&image_name);
             let overlay =
-                render_page_overlay(&raw.raw_image, &page_ann.items, font, &render_options);
+                render_page_overlay(&raw.raw_image, &page_ann.items, font, render_options);
             overlay
                 .save_with_format(&image_path, ImageFormat::Png)
                 .with_context(|| format!("PNG 저장 실패: {}", image_path.display()))?;
@@ -1609,6 +1871,11 @@ pub fn format_reason_korean(reason: &DecisionReason) -> &'static str {
         DecisionReason::Parse(ReviewReason::UnsupportedFormat) => "미지원 수식어 또는 불완전 치수",
         DecisionReason::Parse(ReviewReason::InvalidTolerance) => "공차 표기 오류 또는 범위 역전",
         DecisionReason::Parse(ReviewReason::RequiresContext) => "도면 전체 문맥 확인 필요",
+        DecisionReason::BoxedCritical | DecisionReason::Parse(ReviewReason::BoxedCritical) => {
+            "박스 중요치수 · 개별 확인 필수"
+        }
+        DecisionReason::UnsafeGauge => "보호 기준에 맞지 않아 계측기 배정 차단",
+        DecisionReason::LearningSuggestion => "학습 후보와 기준서 불일치 · 기준서 유지",
         DecisionReason::RuleRequiresReview => "규칙상 검사자 수동 확인 필요",
         DecisionReason::UnmatchedDimension => "적용 가능한 계측기 규칙 없음",
         DecisionReason::ConflictingGeneralTolerance => "페이지 내 일반공차 주석 충돌",
@@ -1663,10 +1930,56 @@ fn first_selectable_id(doc: &DocumentAnnotation, page_idx: usize) -> Option<usiz
         .map(|item| item.id)
 }
 
+fn reparse_item(item: &AnnotationItem) -> ParsedDimension<'_> {
+    let mut parsed = parse_dimension(
+        item.raw_text.as_deref(),
+        item.detection_confidence,
+        item.recognition_confidence,
+    );
+    // The neighboring symbol used by promote_adjacent_gdt_frames may have been filtered out.
+    if item.kind == Kind::GdtFrame && parsed.kind != Kind::GdtFrame {
+        parsed.kind = Kind::GdtFrame;
+        parsed.nominal = None;
+        parsed.status = fastocr_parse::Status::NeedsReview;
+        parsed.review_reasons.push(ReviewReason::RequiresContext);
+    }
+    parsed
+}
+
+fn boxed_item(item: &AnnotationItem, raw: Option<&LoadedPage>) -> bool {
+    if item.review_reasons.contains(&DecisionReason::BoxedCritical)
+        || is_bracketed_critical_text(item.raw_text.as_deref())
+    {
+        return true;
+    }
+    raw.is_some_and(|rp| {
+        let polygon: Vec<_> = item
+            .polygon
+            .iter()
+            .map(|p| OcrPoint { x: p.x, y: p.y })
+            .collect();
+        is_boxed_critical_dimension(&rp.raw_image, &polygon, item.raw_text.as_deref())
+    })
+}
+
 fn confirm_auto_in_page(page: &mut PageAnnotation) -> usize {
     let mut count = 0;
     for item in &mut page.items {
-        if item.status == InspectionStatus::Auto {
+        if item.status == InspectionStatus::Auto
+            && !item.manual_override
+            && item.review_reasons.is_empty()
+            && !boxed_item(item, None)
+            && item.gauge.as_deref().is_some_and(|g| {
+                auto_gauge_allowed(
+                    item.kind,
+                    false,
+                    item.tolerance.is_some(),
+                    item.applied_tolerance_plus_minus,
+                    g,
+                )
+            })
+            && !matches!(item.kind, Kind::Thread | Kind::GdtFrame)
+        {
             item.status = InspectionStatus::Confirmed;
             count += 1;
         }
@@ -1816,6 +2129,16 @@ fn region_bbox_tuple(polygon: &[fastocr_ocr::Point]) -> (f32, f32, f32, f32) {
     } else {
         (0.0, 0.0, 0.0, 0.0)
     }
+}
+
+fn region_center_in_zones(region: &Region, zones: &[ExclusionZone]) -> bool {
+    if zones.is_empty() || region.polygon.is_empty() {
+        return false;
+    }
+    let n = region.polygon.len() as f32;
+    let cx = region.polygon.iter().map(|p| p.x).sum::<f32>() / n;
+    let cy = region.polygon.iter().map(|p| p.y).sum::<f32>() / n;
+    zones.iter().any(|z| z.contains_center(cx, cy))
 }
 
 fn should_keep_region(

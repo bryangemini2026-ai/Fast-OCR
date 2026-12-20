@@ -11,6 +11,15 @@ serde = { version = "1", features = ["derive"] }
 serde-saphyr.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_WindowsProgramming",
+] }
 
 [dev-dependencies]
 anyhow.workspace = true

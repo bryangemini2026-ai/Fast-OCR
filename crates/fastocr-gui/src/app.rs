@@ -23,14 +23,15 @@ use eframe::{
     },
 };
 use fastocr_ocr::{OarEngine, OcrEngine};
-use fastocr_parse::{Kind, Tolerance, parse_dimension};
+use fastocr_parse::{ExclusionZone, Kind, Tolerance, parse_dimension};
 use fastocr_render::{
-    ADVISORY_NOTICE, AnnotationItem, FontFace, InspectionStatus, PageAnnotation, RenderOptions,
-    font::read_font_bytes, read_system_malgun_bytes, render_page_overlay,
+    ADVISORY_NOTICE, AnnotationItem, FontFace, InspectionStatus, NumberingStyle, PageAnnotation,
+    RenderOptions, font::read_font_bytes, read_system_malgun_bytes, render_numbering_overlay,
+    render_page_overlay, write_numbering_csv_file,
 };
 use fastocr_rules::{
-    FeedbackSample, KindRuleConfig, LearnedTier, LearningStore, MatchedBy, RuleConfig, RuleContext,
-    RuleEngine, RuleError, ToleranceRuleConfig,
+    DecisionReason, KindRuleConfig, LearnedTier, LearningStore, MatchedBy, RuleConfig, RuleContext,
+    RuleEngine, RuleError, ToleranceRuleConfig, quality,
 };
 use image::ImageFormat;
 use rfd::FileDialog;
@@ -39,13 +40,21 @@ use tiff::encoder::{TiffEncoder, colortype};
 use crate::{
     args::GuiArgs,
     canvas::{
-        LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PlacedBadge, ScanHudState, build_loupe_crop,
-        compute_badge_dropdown_pos, compute_badge_layout, format_overlay_label,
-        hit_test_screen_markings, make_display_texture_image, make_thumbnail, markings_in_marquee,
-        paint_add_marking_box, paint_cyber_scan_overlay, paint_item_badge, paint_item_leader,
-        paint_item_polygon, paint_marquee_box, paint_spotlight_dim, screen_rect_to_image_bbox,
+        LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PlacedBadge, ScanHudState,
+        build_loupe_crop_with_range, compute_badge_dropdown_pos, compute_badge_layout,
+        format_overlay_label, hit_test_screen_markings, make_display_texture_image, make_thumbnail,
+        markings_in_marquee, paint_add_marking_box, paint_cyber_scan_overlay, paint_exclusion_rect,
+        paint_item_badge, paint_item_leader, paint_item_polygon, paint_marquee_box,
+        paint_spotlight_dim, screen_rect_to_image_bbox,
     },
     logger,
+    numbering::{
+        NumberingItem, NumberingValidation, RectDragHandle, UserExclusionRect,
+        apply_exclusion_drag, apply_numbering_color_to_ids, apply_numbering_group_to_ids,
+        apply_numbering_style_to_ids, assign_sequential_nearest_from_top_left,
+        default_numbering_groups, hit_test_exclusion_handle, numbering_image_font_px,
+        resolve_numbering_color, verify_numbering,
+    },
     session::{PageStreamUpdate, ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
     theme::{Palette, ThemeMode, apply_theme},
 };
@@ -54,10 +63,40 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_WHEEL_ZOOM_STEP_PCT: f32 = 25.0;
 const MAX_WHEEL_ZOOM_STEP_PCT: f32 = 50.0;
 const WHEEL_ZOOM_PRESETS: [f32; 5] = [1.0, 5.0, 10.0, 25.0, 50.0];
+const MIN_FOCUS_ZOOM_PCT: f32 = 25.0;
+const DEFAULT_FOCUS_ZOOM_PCT: f32 = 150.0;
+const MAX_FOCUS_ZOOM_PCT: f32 = 400.0;
+const FOCUS_ZOOM_PRESETS: [(&str, f32); 5] = [
+    ("넓게", 50.0),
+    ("보통", 100.0),
+    ("기본", 150.0),
+    ("크게", 200.0),
+    ("최대", 300.0),
+];
+const MIN_MARKING_SCALE: f32 = 0.5;
+const DEFAULT_MARKING_SCALE: f32 = 1.0;
+const MAX_MARKING_SCALE: f32 = 2.5;
+const MARKING_SCALE_PRESETS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
+const DEFAULT_NUMBERING_FONT_SIZE: f32 = 24.0;
+const DEFAULT_NUMBERING_COLOR: [u8; 3] = [0, 0, 0];
+const NUMBERING_COLOR_PRESETS: [(&str, [u8; 3]); 6] = [
+    ("검정", [0, 0, 0]),
+    ("빨강", [220, 38, 38]),
+    ("파랑", [37, 99, 235]),
+    ("초록", [22, 163, 74]),
+    ("주황", [234, 88, 12]),
+    ("보라", [124, 58, 237]),
+];
+
+type F32Rect = (f32, f32, f32, f32);
+type PlacedBadgeImg = (F32Rect, (f32, f32));
+type ExclusionDrag = (usize, RectDragHandle, F32Rect, Pos2);
+type NumberingDrag = (usize, (f32, f32), Option<F32Rect>, Pos2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightPanelTab {
     Dimensions,
+    Numbering,
     Pages,
 }
 
@@ -160,7 +199,7 @@ pub struct FastOcrApp {
     main_texture: Option<(usize, TextureHandle)>,
     scaled_texture_logged_page: Option<(usize, u32)>,
     thumb_textures: Vec<Option<TextureHandle>>,
-    loupe_cache: Option<((usize, usize), TextureHandle, LoupeCropMeta)>,
+    loupe_cache: Option<((usize, usize, u32), TextureHandle, LoupeCropMeta)>,
     canvas_avail_size: Vec2,
     zoom: f32,
     pan: Vec2,
@@ -194,12 +233,48 @@ pub struct FastOcrApp {
     wheel_point_accum_y: f32,
     wheel_zoom_step_pct: f32,
     default_wheel_zoom_step_pct: f32,
+    focus_zoom_pct: f32,
+    default_focus_zoom_pct: f32,
+    auto_zoom_on_select: bool,
+    marking_scale: f32,
+    default_marking_scale: f32,
+    user_exclusions: HashMap<usize, Vec<UserExclusionRect>>,
+    next_exclusion_id: usize,
+    selected_exclusion_id: Option<usize>,
+    exclusion_drag: Option<ExclusionDrag>,
+    show_exclusion_zones: bool,
+    default_exclusion_norm: Option<F32Rect>,
+    auto_apply_default_exclusion: bool,
+    post_save_numbering_modal: bool,
+    last_placed_badges: HashMap<(usize, usize), PlacedBadgeImg>,
+    numbering_pages: HashMap<usize, Vec<NumberingItem>>,
+    numbering_undo: Vec<(usize, Vec<NumberingItem>)>,
+    next_numbering_id: usize,
+    selected_numbering_id: Option<usize>,
+    checked_numbering_ids: HashSet<usize>,
+    numbering_drag: Option<NumberingDrag>,
+    numbering_start_num: u32,
+    numbering_next_num: u32,
+    numbering_font_size: f32,
+    numbering_color: [u8; 3],
+    numbering_per_item_color_enabled: bool,
+    numbering_item_color_draft: [u8; 3],
+    numbering_groups: BTreeMap<String, [u8; 3]>,
+    numbering_active_group: Option<String>,
+    numbering_assign_group_on_create: bool,
+    numbering_new_group_name: String,
+    numbering_new_group_color: [u8; 3],
+    numbering_create_style: NumberingStyle,
+    numbering_border_color: [u8; 3],
+    numbering_border_match_text: bool,
+    numbering_validation_banner: Option<NumberingValidation>,
     marquee_drag: Option<(Pos2, Pos2, bool)>,
     add_marking_drag: Option<(Pos2, Pos2)>,
     gauge_shortcuts: BTreeMap<String, char>,
     recording_shortcut_gauge: Option<String>,
     learning_store: LearningStore,
-    learning_undo_entries: Vec<(usize, usize)>,
+    approval_review: Option<(String, String, String)>,
+    approval_reason: String,
     canvas_badge_menu: Option<(usize, usize)>,
 }
 
@@ -230,8 +305,12 @@ impl FastOcrApp {
         apply_theme(&cc.egui_ctx, theme_mode);
 
         let initial_shortcuts = load_gauge_shortcuts(&shortcuts_config_path(&args.rules_path));
-        let initial_wheel_default =
-            load_default_wheel_zoom_step_pct(&gui_settings_path(&args.rules_path));
+        let settings_path = gui_settings_path(&args.rules_path);
+        let initial_wheel_default = load_default_wheel_zoom_step_pct(&settings_path);
+        let (initial_focus_pct, initial_auto_zoom) = load_focus_zoom_settings(&settings_path);
+        let initial_marking_scale = load_marking_scale(&settings_path);
+        let (initial_excl_norm, initial_auto_excl) = load_default_exclusion(&settings_path);
+        let (initial_num_font, initial_num_color) = load_numbering_style(&settings_path);
         let initial_learning = LearningStore::load_file(learning_config_path(&args.rules_path));
 
         let mut app = Self {
@@ -302,12 +381,48 @@ impl FastOcrApp {
             wheel_point_accum_y: 0.0,
             wheel_zoom_step_pct: initial_wheel_default,
             default_wheel_zoom_step_pct: initial_wheel_default,
+            focus_zoom_pct: initial_focus_pct,
+            default_focus_zoom_pct: initial_focus_pct,
+            auto_zoom_on_select: initial_auto_zoom,
+            marking_scale: initial_marking_scale,
+            default_marking_scale: initial_marking_scale,
+            user_exclusions: HashMap::new(),
+            next_exclusion_id: 1,
+            selected_exclusion_id: None,
+            exclusion_drag: None,
+            show_exclusion_zones: true,
+            default_exclusion_norm: initial_excl_norm,
+            auto_apply_default_exclusion: initial_auto_excl,
+            post_save_numbering_modal: false,
+            last_placed_badges: HashMap::new(),
+            numbering_pages: HashMap::new(),
+            numbering_undo: Vec::new(),
+            next_numbering_id: 1,
+            selected_numbering_id: None,
+            checked_numbering_ids: HashSet::new(),
+            numbering_drag: None,
+            numbering_start_num: 1,
+            numbering_next_num: 1,
+            numbering_font_size: initial_num_font,
+            numbering_color: initial_num_color,
+            numbering_per_item_color_enabled: false,
+            numbering_item_color_draft: [220, 38, 38],
+            numbering_groups: default_numbering_groups(),
+            numbering_active_group: None,
+            numbering_assign_group_on_create: false,
+            numbering_new_group_name: String::new(),
+            numbering_new_group_color: [14, 116, 144],
+            numbering_create_style: NumberingStyle::PlainNoBackground,
+            numbering_border_color: [0, 0, 0],
+            numbering_border_match_text: false,
+            numbering_validation_banner: None,
             marquee_drag: None,
             add_marking_drag: None,
             gauge_shortcuts: initial_shortcuts,
             recording_shortcut_gauge: None,
             learning_store: initial_learning,
-            learning_undo_entries: Vec::new(),
+            approval_review: None,
+            approval_reason: String::new(),
             canvas_badge_menu: None,
         };
         app.refresh_settings_cache();
@@ -320,13 +435,21 @@ impl FastOcrApp {
     }
 
     fn refresh_settings_cache(&mut self) {
-        let loaded_rules = RuleEngine::from_yaml_file(&self.rules_path);
+        let loaded_rules = RuleEngine::from_approved_file(&self.rules_path);
         if let Ok(r) = &loaded_rules {
             self.default_general_tol = r.default_general_tolerance_plus_minus();
             if !self.rule_editor_dirty {
                 self.rule_editor_draft = r.to_config();
                 self.rule_editor_error = None;
             }
+        }
+        if let Err(err) = &loaded_rules
+            && !self.rule_editor_dirty
+        {
+            if let Ok(preview) = RuleEngine::from_yaml_file(&self.rules_path) {
+                self.rule_editor_draft = preview.to_config();
+            }
+            self.rule_editor_error = Some(err.to_string());
         }
         self.cached_rules_preview = loaded_rules
             .map(|r| r.configured_gauges())
@@ -362,7 +485,7 @@ impl FastOcrApp {
             .unwrap_or_default();
 
         match ext.as_str() {
-            "json" => match RuleEngine::from_yaml_file(&self.rules_path)
+            "json" => match RuleEngine::from_approved_file(&self.rules_path)
                 .map_err(anyhow::Error::from)
                 .and_then(|rules| {
                     ReviewSession::from_results_json(&path, self.rules_path.clone(), &rules)
@@ -474,7 +597,7 @@ impl FastOcrApp {
             let started = Instant::now();
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (|| -> anyhow::Result<ReviewSession> {
-                    let rules = RuleEngine::from_yaml_file(&rules_path)?;
+                    let rules = RuleEngine::from_approved_file(&rules_path)?;
                     ReviewSession::open_unmarked_with_password(
                         &drawing_path,
                         rules_path,
@@ -563,7 +686,7 @@ impl FastOcrApp {
         session.is_marked = false;
         session.clear_selection();
         session.clear_undo_history();
-        self.learning_undo_entries.clear();
+
         for page in &mut session.document.pages {
             page.items.clear();
         }
@@ -571,7 +694,7 @@ impl FastOcrApp {
         self.scan_hud = Some((0, ScanHudState::new(now)));
         self.item_arrivals.clear();
         self.hidden_gauges.clear();
-        self.learning_undo_entries.clear();
+
         self.marquee_drag = None;
         self.add_marking_drag = None;
         self.canvas_badge_menu = None;
@@ -605,6 +728,15 @@ impl FastOcrApp {
         let filter_non_dimensions = self.filter_non_dimensions;
         let general_tolerance_override = self.general_tolerance_override;
         let learning_store = self.learning_store.clone();
+        let page_exclusions: Vec<Vec<ExclusionZone>> = (0..total_pages)
+            .map(|idx| {
+                self.user_exclusions
+                    .get(&idx)
+                    .map(|list| list.iter().map(|r| r.to_exclusion_zone()).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+        self.last_placed_badges.clear();
         logger::log_info(&format!(
             "계측기 마킹 시작: file={} | pages={} | engine_cached={} | filter_non_dimensions={} | rules={} | assets={}",
             source_file,
@@ -636,7 +768,7 @@ impl FastOcrApp {
                     let _ = tx.send(MarkingEvent::LoadingModel);
                     ctx_clone.request_repaint();
 
-                    let rules = RuleEngine::from_yaml_file(&rules_path)?;
+                    let rules = RuleEngine::from_approved_file(&rules_path)?;
                     let engine = match reusable_engine {
                         Some(existing) => existing,
                         None => {
@@ -663,8 +795,12 @@ impl FastOcrApp {
                             page_idx + 1,
                         ));
                         let page_start = Instant::now();
+                        let excl_slice = page_exclusions
+                            .get(page_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
                         let (page_annotation, filtered_out) =
-                            ReviewSession::recognize_page_streaming_with_learning(
+                            ReviewSession::recognize_page_streaming_with_learning_and_exclusions(
                                 &loaded_page,
                                 dpi,
                                 &rules,
@@ -672,6 +808,7 @@ impl FastOcrApp {
                                 filter_non_dimensions,
                                 general_tolerance_override,
                                 Some(&learning_store),
+                                excl_slice,
                                 |update| {
                                     let ev = match update {
                                         PageStreamUpdate::Detected {
@@ -998,6 +1135,32 @@ impl FastOcrApp {
 
     fn install_session(&mut self, session: ReviewSession, message: String) {
         let page_len = session.raw_pages.len();
+        self.user_exclusions.clear();
+        self.selected_exclusion_id = None;
+        self.exclusion_drag = None;
+        self.last_placed_badges.clear();
+        self.numbering_pages.clear();
+        self.numbering_undo.clear();
+        self.selected_numbering_id = None;
+        self.checked_numbering_ids.clear();
+        self.numbering_drag = None;
+        self.numbering_validation_banner = None;
+        self.numbering_next_num = self.numbering_start_num.max(1);
+        if self.auto_apply_default_exclusion
+            && let Some(norm) = self.default_exclusion_norm
+        {
+            for (idx, raw) in session.raw_pages.iter().enumerate() {
+                let id = self.next_exclusion_id;
+                self.next_exclusion_id += 1;
+                let rect = UserExclusionRect::from_norm(
+                    id,
+                    norm,
+                    raw.raw_image.width().max(1) as f32,
+                    raw.raw_image.height().max(1) as f32,
+                );
+                self.user_exclusions.entry(idx).or_default().push(rect);
+            }
+        }
         self.session = Some(session);
         self.right_panel_tab = RightPanelTab::Dimensions;
         self.show_right_panel = true;
@@ -1008,7 +1171,7 @@ impl FastOcrApp {
         self.scan_hud = None;
         self.item_arrivals.clear();
         self.hidden_gauges.clear();
-        self.learning_undo_entries.clear();
+
         self.marquee_drag = None;
         self.add_marking_drag = None;
         self.canvas_badge_menu = None;
@@ -1105,8 +1268,13 @@ impl FastOcrApp {
     }
 
     fn reload_rules_from_path(&mut self, new_rules_path: PathBuf) {
-        match RuleEngine::from_yaml_file(&new_rules_path) {
+        match RuleEngine::from_approved_file(&new_rules_path) {
             Ok(rules) => {
+                if self.rules_path != new_rules_path {
+                    self.learning_store =
+                        LearningStore::load_file(learning_config_path(&new_rules_path));
+                }
+                self.approval_review = None;
                 self.rules_path = new_rules_path.clone();
                 self.rule_editor_draft = rules.to_config();
                 self.rule_editor_dirty = false;
@@ -1195,6 +1363,7 @@ impl FastOcrApp {
             font.as_ref(),
             all_pages,
             include_markings,
+            self.marking_scale,
             &out_dir,
         ) {
             Ok(p) => p,
@@ -1254,7 +1423,13 @@ impl FastOcrApp {
             else {
                 return;
             };
-            let rendered = render_page_for_print(session, pidx, font.as_ref(), include_markings);
+            let rendered = render_page_for_print(
+                session,
+                pidx,
+                font.as_ref(),
+                include_markings,
+                self.marking_scale,
+            );
             match rendered.and_then(|img| {
                 img.save_with_format(&save_path, ImageFormat::Png)
                     .map_err(|e| format!("PNG 저장 실패: {e}"))
@@ -1274,11 +1449,17 @@ impl FastOcrApp {
             let mut saved = 0usize;
             for pidx in page_indices {
                 let path = dir.join(format!("fastocr-print-p{:04}.png", pidx + 1));
-                match render_page_for_print(session, pidx, font.as_ref(), include_markings)
-                    .and_then(|img| {
-                        img.save_with_format(&path, ImageFormat::Png)
-                            .map_err(|e| format!("PNG 저장 실패: {e}"))
-                    }) {
+                match render_page_for_print(
+                    session,
+                    pidx,
+                    font.as_ref(),
+                    include_markings,
+                    self.marking_scale,
+                )
+                .and_then(|img| {
+                    img.save_with_format(&path, ImageFormat::Png)
+                        .map_err(|e| format!("PNG 저장 실패: {e}"))
+                }) {
                     Ok(()) => saved += 1,
                     Err(err) => {
                         self.set_error(err);
@@ -1316,10 +1497,15 @@ impl FastOcrApp {
                 return false;
             }
         };
+        let render_options = RenderOptions {
+            badge_scale: self.marking_scale,
+            ..RenderOptions::default()
+        };
         let Some(session) = self.session.as_mut() else {
             return false;
         };
-        match session.export_to_dir(&out_dir, &font, allow_overwrite) {
+        match session.export_to_dir_with_options(&out_dir, &font, allow_overwrite, &render_options)
+        {
             Ok(summary) => {
                 self.last_error = None;
                 logger::log_info(&format!(
@@ -1336,6 +1522,9 @@ impl FastOcrApp {
                     summary.total_items,
                     summary.confirmed_items
                 );
+                if !self.pending_export_and_close {
+                    self.post_save_numbering_modal = true;
+                }
                 true
             }
             Err(err) => {
@@ -1373,35 +1562,80 @@ impl FastOcrApp {
     }
 
     fn focus_selected_item(&mut self) {
+        self.focus_selected_item_with_zoom(self.auto_zoom_on_select);
+    }
+
+    fn focus_selected_item_force_zoom(&mut self) {
+        self.focus_selected_item_with_zoom(true);
+    }
+
+    fn focus_selected_item_with_zoom(&mut self, auto_zoom: bool) {
+        let Some((page_idx, item_id)) = self
+            .session
+            .as_ref()
+            .and_then(|s| Some((s.current_page_idx, s.selected_item_id?)))
+        else {
+            return;
+        };
+        self.focus_item_by_id(page_idx, item_id, auto_zoom);
+    }
+
+    fn focus_item_by_id(&mut self, page_idx: usize, item_id: usize, auto_zoom: bool) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let Some(raw) = session.current_raw_page() else {
+        let Some(raw) = session.raw_pages.get(page_idx) else {
             return;
         };
-        let Some(item) = session.selected_item() else {
+        let Some(item) = session
+            .document
+            .pages
+            .get(page_idx)
+            .and_then(|p| p.items.iter().find(|it| it.id == item_id))
+        else {
             return;
         };
-        let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon) else {
+        let Some(bbox) = finite_bbox(&item.polygon) else {
             return;
         };
-        let img_w = raw.raw_image.width().max(1) as f32;
-        let img_h = raw.raw_image.height().max(1) as f32;
-        let cx = (min_x + max_x) * 0.5;
-        let cy = (min_y + max_y) * 0.5;
-
-        if self.zoom < 0.85 {
-            let box_w = (max_x - min_x).max(80.0);
-            let box_h = (max_y - min_y).max(40.0);
-            let target_zoom = ((self.canvas_avail_size.x * 0.32) / box_w)
-                .min((self.canvas_avail_size.y * 0.32) / box_h)
-                .clamp(0.85, 2.4);
-            self.zoom = target_zoom;
-        }
-        self.pan = Vec2::new(
-            (img_w * 0.5 - cx) * self.zoom,
-            (img_h * 0.5 - cy) * self.zoom,
+        let img_dims = (
+            raw.raw_image.width().max(1) as f32,
+            raw.raw_image.height().max(1) as f32,
         );
+        let (zoom, pan) = compute_focus_view(
+            bbox,
+            img_dims,
+            self.canvas_avail_size,
+            self.focus_zoom_pct,
+            auto_zoom,
+            self.zoom,
+        );
+        self.zoom = zoom;
+        self.pan = pan;
+        self.fit_next_frame = false;
+    }
+
+    fn focus_image_point(&mut self, cx: f32, cy: f32, box_w: f32, box_h: f32, auto_zoom: bool) {
+        let Some(raw) = self.session.as_ref().and_then(|s| s.current_raw_page()) else {
+            return;
+        };
+        let img_dims = (
+            raw.raw_image.width().max(1) as f32,
+            raw.raw_image.height().max(1) as f32,
+        );
+        let hw = box_w.max(60.0) * 0.5;
+        let hh = box_h.max(40.0) * 0.5;
+        let (zoom, pan) = compute_focus_view(
+            (cx - hw, cy - hh, cx + hw, cy + hh),
+            img_dims,
+            self.canvas_avail_size,
+            self.focus_zoom_pct,
+            auto_zoom,
+            self.zoom,
+        );
+        self.zoom = zoom;
+        self.pan = pan;
+        self.fit_next_frame = false;
     }
 
     fn switch_page(&mut self, next_idx: usize) {
@@ -1416,6 +1650,7 @@ impl FastOcrApp {
             self.marquee_drag = None;
             self.add_marking_drag = None;
             self.canvas_badge_menu = None;
+            self.checked_numbering_ids.clear();
             self.fit_next_frame = true;
             self.draft_key = None;
             self.scroll_list_to_selected = true;
@@ -1458,21 +1693,6 @@ impl FastOcrApp {
             return;
         }
         self.canvas_badge_menu = None;
-        let Some(cur_undo_len) = self.session.as_ref().map(|s| s.undo_len()) else {
-            return;
-        };
-        let mut rolled_back_samples = 0usize;
-        if self
-            .learning_undo_entries
-            .last()
-            .is_some_and(|&(len, _)| len == cur_undo_len)
-            && let Some((_, sample_count)) = self.learning_undo_entries.pop()
-        {
-            rolled_back_samples = self.learning_store.pop_recent(sample_count);
-            if rolled_back_samples > 0 {
-                self.save_learning_store();
-            }
-        }
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -1488,16 +1708,8 @@ impl FastOcrApp {
                 self.draft_key = None;
                 self.scroll_list_to_selected = true;
                 let remain = session.undo_len();
-                logger::log_info(&format!(
-                    "실행 취소(Ctrl+Z): {label} | 학습 취소={rolled_back_samples} | 남은 이력={remain}"
-                ));
-                self.status_message = if rolled_back_samples > 0 {
-                    format!(
-                        "되돌리기 완료: {label} (학습 취소 {rolled_back_samples}건 · 남은 이력 {remain}건)"
-                    )
-                } else {
-                    format!("되돌리기 완료: {label} (남은 이력 {remain}건)")
-                };
+                logger::log_info(&format!("실행 취소(Ctrl+Z): {label} | 남은 이력={remain}"));
+                self.status_message = format!("되돌리기 완료: {label} (남은 이력 {remain}건)");
             }
             None => {
                 self.status_message = "되돌릴 작업 이력이 없습니다.".to_owned();
@@ -1515,58 +1727,29 @@ impl FastOcrApp {
         }
     }
 
-    fn build_feedback_sample(
-        &self,
-        session: &ReviewSession,
-        page_idx: usize,
-        item: &AnnotationItem,
-        chosen_gauge: &str,
-        yaml_rules: Option<&RuleEngine>,
-    ) -> Option<FeedbackSample> {
-        let trimmed = chosen_gauge.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if item.raw_text.is_none() && item.kind == Kind::Unknown {
-            return None;
-        }
-        let is_boxed_critical = session.item_is_boxed_critical(page_idx, item);
-        let base_gauge = if item.matched_by == MatchedBy::LearnedFeedback
-            && let Some(engine) = yaml_rules
-        {
-            let parsed = parse_dimension(
-                item.raw_text.as_deref(),
-                item.detection_confidence,
-                item.recognition_confidence,
-            );
-            let ctx = RuleContext {
-                general_tolerance: item.applied_tolerance_plus_minus.map(|hw| Tolerance {
-                    lower: -hw,
-                    upper: hw,
-                }),
-                conflicting_general_tolerance: false,
-                is_boxed_critical,
-            };
-            engine.evaluate(&parsed, &ctx).gauge
-        } else {
-            item.auto_gauge.clone()
+    fn submit_feedback(&mut self, page_idx: usize, item_id: usize) {
+        let Some(sample) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.feedback_sample(page_idx, item_id, now_epoch_ms()))
+        else {
+            self.status_message =
+                "검토 사유가 없는 일반치수의 확정된 수정값만 등록할 수 있습니다.".into();
+            return;
         };
-        let applied_tolerance_plus_minus = item
-            .tolerance
-            .map(|t| (t.upper - t.lower) * 0.5)
-            .or(item.applied_tolerance_plus_minus);
-
-        Some(FeedbackSample {
-            timestamp_ms: now_epoch_ms(),
-            normalized_text: LearningStore::normalize_text(item.raw_text.as_deref()),
-            kind: item.kind,
-            nominal: item.nominal,
-            has_explicit_tolerance: item.tolerance.is_some(),
-            applied_tolerance_plus_minus,
-            is_boxed_critical,
-            base_gauge,
-            chosen_gauge: trimmed.to_owned(),
-        })
+        let mut pending = self.learning_store.clone();
+        if !pending.record_sample(sample) {
+            self.status_message = "이미 등록했거나 학습에서 제외한 항목입니다.".into();
+            return;
+        }
+        match pending.save_file(learning_config_path(&self.rules_path)) {
+            Ok(()) => {
+                self.learning_store = pending;
+                self.status_message =
+                    "학습 후보를 등록했습니다. 기준서와 배정은 유지됩니다.".into();
+            }
+            Err(e) => self.set_error(format!("후보 등록 실패: {e}")),
+        }
     }
 
     fn configured_gauge_list(&self) -> Vec<String> {
@@ -1620,25 +1803,51 @@ impl FastOcrApp {
         keys
     }
 
-    fn save_and_apply_rule_draft(&mut self) {
-        if self.pending_marking.is_some() {
+    fn review_rule_draft(&mut self) {
+        self.approval_review = None;
+        self.approval_reason.clear();
+        let result = (|| -> Result<_, RuleError> {
+            Ok((
+                quality::reviewer()?,
+                quality::review_text(&self.rules_path)?,
+                self.rule_editor_draft.to_yaml_string()?,
+            ))
+        })();
+        match result {
+            Ok(review) => {
+                self.approval_review = Some(review);
+                self.rule_editor_error = None;
+            }
+            Err(e) => self.rule_editor_error = Some(format_rule_error_korean(&e)),
+        }
+    }
+
+    fn approve_rule_draft(&mut self) {
+        let Some((reviewer, previous, reviewed)) = self.approval_review.take() else {
+            return;
+        };
+        if self.is_busy()
+            || self.rule_editor_draft.to_yaml_string().ok().as_ref() != Some(&reviewed)
+        {
             self.rule_editor_error =
-                Some("마킹 진행 중에는 판정 규칙을 저장할 수 없습니다.".to_owned());
+                Some("작업이 진행 중이거나 초안이 변경되었습니다. 다시 검토하세요.".into());
             return;
         }
-        match self.rule_editor_draft.save_yaml_file(&self.rules_path) {
-            Ok(_) => {
-                let target = self.rules_path.clone();
-                self.rule_editor_dirty = false;
-                self.rule_editor_error = None;
-                logger::log_info(&format!("GUI 판정 규칙 저장: {}", target.display()));
-                self.reload_rules_from_path(target);
+        match quality::approve_rules(
+            &self.rules_path,
+            &previous,
+            &self.rule_editor_draft,
+            &self.approval_reason,
+        ) {
+            Ok(()) => {
+                logger::log_info(&format!(
+                    "품질 승인 완료 | {reviewer} | {}",
+                    self.rules_path.display()
+                ));
+                self.approval_reason.clear();
+                self.reload_rules_from_path(self.rules_path.clone());
             }
-            Err(err) => {
-                let msg = format_rule_error_korean(&err);
-                logger::log_warn(&format!("GUI 판정 규칙 검증 실패: {msg}"));
-                self.rule_editor_error = Some(msg);
-            }
+            Err(e) => self.rule_editor_error = Some(format_rule_error_korean(&e)),
         }
     }
 
@@ -1652,6 +1861,49 @@ impl FastOcrApp {
                 self.last_error = None;
                 self.status_message =
                     format!("마우스 휠 줌 기본값을 {clamped:.0}%로 저장했습니다.");
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    fn save_focus_zoom_defaults(&mut self, pct: f32, auto_zoom: bool) {
+        let clamped = pct.clamp(MIN_FOCUS_ZOOM_PCT, MAX_FOCUS_ZOOM_PCT);
+        let path = gui_settings_path(&self.rules_path);
+        match save_focus_zoom_settings(&path, clamped, auto_zoom) {
+            Ok(()) => {
+                self.default_focus_zoom_pct = clamped;
+                self.focus_zoom_pct = clamped;
+                self.auto_zoom_on_select = auto_zoom;
+                self.loupe_cache = None;
+                if auto_zoom
+                    && self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.selected_item())
+                        .is_some()
+                {
+                    self.focus_selected_item();
+                }
+                self.last_error = None;
+                let auto_label = if auto_zoom { "켜짐" } else { "꺼짐" };
+                self.status_message = format!(
+                    "선택 확대 기본값을 {clamped:.0}%(자동 확대 {auto_label})로 저장했습니다."
+                );
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    fn save_marking_scale_default(&mut self, scale: f32) {
+        let clamped = scale.clamp(MIN_MARKING_SCALE, MAX_MARKING_SCALE);
+        let path = gui_settings_path(&self.rules_path);
+        match save_marking_scale(&path, clamped) {
+            Ok(()) => {
+                self.default_marking_scale = clamped;
+                self.marking_scale = clamped;
+                self.last_error = None;
+                self.status_message =
+                    format!("마킹 크기 기본값을 {:.0}%로 저장했습니다.", clamped * 100.0);
             }
             Err(err) => self.set_error(err),
         }
@@ -1701,59 +1953,24 @@ impl FastOcrApp {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let mut pending_samples = Vec::new();
-        let (page_idx, ids, changed, new_undo_len) = {
-            let Some(session) = self.session.as_ref() else {
-                return;
-            };
-            let page_idx = session.current_page_idx;
-            let ids = session.selected_ids_sorted();
-            if ids.is_empty() {
-                return;
-            }
-            if self.learning_store.config.enabled
-                && let Some(chosen) = normalized.as_deref()
-                && let Some(page) = session.document.pages.get(page_idx)
-            {
-                let yaml_rules = RuleEngine::from_config(&self.rule_editor_draft).ok();
-                for id in &ids {
-                    if let Some(item) = page.items.iter().find(|it| it.id == *id)
-                        && item.gauge != normalized
-                        && let Some(sample) = self.build_feedback_sample(
-                            session,
-                            page_idx,
-                            item,
-                            chosen,
-                            yaml_rules.as_ref(),
-                        )
-                    {
-                        pending_samples.push(sample);
-                    }
-                }
-            }
-            let Some(session) = self.session.as_mut() else {
-                return;
-            };
-            let changed = session.set_items_gauge(page_idx, &ids, normalized.clone());
-            (page_idx, ids, changed, session.undo_len())
+        let Some(session) = self.session.as_mut() else {
+            return;
         };
-
-        let mut learned_added = 0usize;
-        if changed > 0 && !pending_samples.is_empty() {
-            learned_added = pending_samples.len();
-            for sample in pending_samples {
-                self.learning_store.record_sample(sample);
-            }
-            self.learning_undo_entries
-                .push((new_undo_len, learned_added));
-            self.save_learning_store();
+        let page_idx = session.current_page_idx;
+        let ids = session.selected_ids_sorted();
+        if ids.is_empty() {
+            return;
         }
-
+        if session.set_items_gauge(page_idx, &ids, normalized.clone()) == 0 {
+            self.status_message =
+                "변경 없음 · 보호 치수는 허용 계측기만 지정할 수 있습니다.".into();
+            return;
+        }
         self.custom_gauge_draft = normalized.clone().unwrap_or_default();
         self.draft_key = None;
         let label = normalized.as_deref().unwrap_or("미할당");
         logger::log_info(&format!(
-            "계측기 변경 적용: page={} | count={} | gauge={label} | learned={learned_added} | ids={ids:?}",
+            "계측기 변경 적용: page={} | count={} | gauge={label} | ids={ids:?}",
             page_idx + 1,
             ids.len()
         ));
@@ -1762,14 +1979,7 @@ impl FastOcrApp {
         } else {
             format!("선택 {}건 계측기 → {label}", ids.len())
         };
-        self.status_message = if learned_added > 0 {
-            format!(
-                "{base_msg} (자가 학습 누적 {}건)",
-                self.learning_store.samples.len()
-            )
-        } else {
-            base_msg
-        };
+        self.status_message = format!("{base_msg} · 개별 확인 필요");
     }
 
     fn jump_next_needs_review(&mut self) {
@@ -1784,6 +1994,7 @@ impl FastOcrApp {
                 self.loupe_cache = None;
             }
             session.select_single_item(Some(item_id));
+            self.canvas_badge_menu = None;
             self.right_panel_tab = RightPanelTab::Dimensions;
             self.draft_key = None;
             self.scroll_list_to_selected = true;
@@ -1819,6 +2030,7 @@ impl FastOcrApp {
             None => 0,
         };
         session.select_single_item(Some(visible_ids[next_idx]));
+        self.canvas_badge_menu = None;
         self.draft_key = None;
         self.scroll_list_to_selected = true;
         self.focus_selected_item();
@@ -1898,6 +2110,7 @@ impl FastOcrApp {
             || self.show_print_modal
             || self.show_about_modal
             || self.confirm_close_modal
+            || self.post_save_numbering_modal
             || self.pdf_password_modal.is_some()
         {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -1906,6 +2119,7 @@ impl FastOcrApp {
                 self.show_print_modal = false;
                 self.show_about_modal = false;
                 self.confirm_close_modal = false;
+                self.post_save_numbering_modal = false;
                 self.pdf_password_modal = None;
                 self.pdf_password_draft.clear();
             }
@@ -1917,11 +2131,14 @@ impl FastOcrApp {
             self.pick_and_open_drawing(ctx);
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S))
-            && self.session.as_ref().is_some_and(|s| s.is_marked)
-        {
-            self.pick_and_export();
-            return;
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
+            if self.right_panel_tab == RightPanelTab::Numbering && self.session.is_some() {
+                self.pick_and_export_numbering();
+                return;
+            } else if self.session.as_ref().is_some_and(|s| s.is_marked) {
+                self.pick_and_export();
+                return;
+            }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)) && self.session.is_some() {
             self.open_print_modal();
@@ -1948,25 +2165,43 @@ impl FastOcrApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
-            self.undo_last_action();
+            if self.right_panel_tab == RightPanelTab::Numbering {
+                self.undo_numbering_action();
+            } else {
+                self.undo_last_action();
+            }
             return;
         }
 
         let no_mods = ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command);
         if no_mods
+            && self.right_panel_tab != RightPanelTab::Numbering
             && self
                 .session
                 .as_ref()
                 .is_some_and(|s| s.selected_count() > 0)
         {
             let matched_gauge = ctx.input(|i| {
-                SHORTCUT_KEYS.iter().copied().find_map(|k| {
-                    if i.key_pressed(k) {
-                        find_gauge_for_key(&self.gauge_shortcuts, k).map(str::to_owned)
-                    } else {
-                        None
-                    }
-                })
+                SHORTCUT_KEYS
+                    .iter()
+                    .copied()
+                    .find_map(|k| {
+                        if i.key_pressed(k) {
+                            find_gauge_for_key(&self.gauge_shortcuts, k).map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        i.events.iter().find_map(|ev| {
+                            if let egui::Event::Text(txt) = ev {
+                                find_gauge_for_shortcut_char(&self.gauge_shortcuts, txt)
+                                    .map(str::to_owned)
+                            } else {
+                                None
+                            }
+                        })
+                    })
             });
             if let Some(gauge) = matched_gauge {
                 self.apply_gauge_to_selected(Some(gauge));
@@ -1984,7 +2219,7 @@ impl FastOcrApp {
             self.show_text_with_gauge = !self.show_text_with_gauge;
         }
         if ctx.input(|i| i.key_pressed(Key::F)) {
-            self.focus_selected_item();
+            self.focus_selected_item_force_zoom();
         }
         if ctx.input(|i| i.key_pressed(Key::Num0)) {
             self.fit_next_frame = true;
@@ -1999,12 +2234,17 @@ impl FastOcrApp {
         if self.session.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
                 self.canvas_badge_menu = None;
-                if self
+                if self.right_panel_tab == RightPanelTab::Numbering {
+                    self.delete_selected_numbering_item();
+                } else if self
                     .session
                     .as_ref()
                     .is_some_and(|s| s.selected_count() > 0)
                 {
                     self.delete_selected_immediately();
+                } else if let Some(excl_id) = self.selected_exclusion_id {
+                    let pidx = self.session.as_ref().map_or(0, |s| s.current_page_idx);
+                    self.remove_exclusion_by_id(pidx, excl_id);
                 }
             } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.canvas_badge_menu = None;
@@ -2033,8 +2273,15 @@ impl FastOcrApp {
                             session.set_items_status(page_idx, &ids, InspectionStatus::Confirmed);
                         self.status_message = format!("선택 {changed}건 확정 완료");
                     } else if let Some(item_id) = ids.first().copied() {
-                        session.set_item_status(page_idx, item_id, InspectionStatus::Confirmed);
-                        self.status_message = format!("항목 #{item_id} 확정 완료");
+                        self.status_message = if session.set_item_status(
+                            page_idx,
+                            item_id,
+                            InspectionStatus::Confirmed,
+                        ) {
+                            format!("항목 #{item_id} 확정 완료")
+                        } else {
+                            "변경 없음 · 계측기 배정과 보호 기준을 확인하세요.".into()
+                        };
                     }
                 }
             } else if ctx.input(|i| i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp)) {
@@ -2229,9 +2476,10 @@ impl FastOcrApp {
                             )
                             .clicked()
                         {
-                            self.focus_selected_item();
+                            self.focus_selected_item_force_zoom();
                         }
                         ui.separator();
+                        ui.checkbox(&mut self.auto_zoom_on_select, "우측 목록 선택 시 자동 확대");
                         ui.checkbox(&mut self.show_overlay, "계측기 마킹 표시 (O)");
                         ui.checkbox(&mut self.spotlight_selected, "선택 치수 집중 강조 (H)");
                         ui.checkbox(&mut self.show_text_with_gauge, "배지에 원문 함께 표시 (T)");
@@ -2357,6 +2605,7 @@ impl FastOcrApp {
             self.delete_selected_immediately();
         } else if act_clear_sel && let Some(session) = self.session.as_mut() {
             session.clear_selection();
+            self.canvas_badge_menu = None;
             self.draft_key = None;
             self.loupe_cache = None;
         } else if act_confirm_page && let Some(session) = self.session.as_mut() {
@@ -2575,6 +2824,45 @@ impl FastOcrApp {
                         );
                         self.wheel_zoom_step_pct =
                             self.wheel_zoom_step_pct.clamp(1.0, MAX_WHEEL_ZOOM_STEP_PCT);
+                        ui.label(RichText::new("선택확대").size(11.0).color(pal.muted))
+                            .on_hover_text(format!(
+                                "우측 목록에서 치수 선택 시 도면·계측기가 확대되는 배율 ({MIN_FOCUS_ZOOM_PCT:.0}~{MAX_FOCUS_ZOOM_PCT:.0}%, 기본 {:.0}%)",
+                                self.default_focus_zoom_pct
+                            ));
+                        let prev_focus_pct = self.focus_zoom_pct;
+                        ui.add(
+                            DragValue::new(&mut self.focus_zoom_pct)
+                                .range(MIN_FOCUS_ZOOM_PCT..=MAX_FOCUS_ZOOM_PCT)
+                                .speed(2.0)
+                                .fixed_decimals(0)
+                                .suffix("%"),
+                        );
+                        self.focus_zoom_pct = self
+                            .focus_zoom_pct
+                            .clamp(MIN_FOCUS_ZOOM_PCT, MAX_FOCUS_ZOOM_PCT);
+                        if (self.focus_zoom_pct - prev_focus_pct).abs() > 0.1 {
+                            self.loupe_cache = None;
+                            if self.auto_zoom_on_select
+                                && self.session.as_ref().and_then(|s| s.selected_item()).is_some()
+                            {
+                                self.focus_selected_item();
+                            }
+                        }
+                        ui.label(RichText::new("마킹크기").size(11.0).color(pal.muted))
+                            .on_hover_text(format!(
+                                "도면 위 계측기 마킹/배지/지시선 크기 (50~250%, 기본 {:.0}%)",
+                                self.default_marking_scale * 100.0
+                            ));
+                        let mut marking_pct = self.marking_scale * 100.0;
+                        ui.add(
+                            DragValue::new(&mut marking_pct)
+                                .range((MIN_MARKING_SCALE * 100.0)..=(MAX_MARKING_SCALE * 100.0))
+                                .speed(1.0)
+                                .fixed_decimals(0)
+                                .suffix("%"),
+                        );
+                        self.marking_scale =
+                            (marking_pct / 100.0).clamp(MIN_MARKING_SCALE, MAX_MARKING_SCALE);
 
                         ui.separator();
                         for (flag, label, tip) in [
@@ -2726,15 +3014,23 @@ impl FastOcrApp {
             .frame(frame)
             .show(ui, |ui| {
                 let page_count = self.session.as_ref().map_or(0, |s| s.document.pages.len());
+                let cur_pidx = self.session.as_ref().map_or(0, |s| s.current_page_idx);
+                let num_count = self.numbering_pages.get(&cur_pidx).map_or(0, Vec::len);
+                let num_label = if num_count > 0 {
+                    format!("넘버링 ({num_count})")
+                } else {
+                    "넘버링".to_owned()
+                };
                 let pages_label = if page_count > 0 {
                     format!("페이지 ({page_count})")
                 } else {
                     "페이지".to_owned()
                 };
 
-                ui.columns(2, |cols| {
+                ui.columns(3, |cols| {
                     for (idx, (tab, label)) in [
-                        (RightPanelTab::Dimensions, "치수 · 계측기".to_owned()),
+                        (RightPanelTab::Dimensions, "치수·계측기".to_owned()),
+                        (RightPanelTab::Numbering, num_label),
                         (RightPanelTab::Pages, pages_label),
                     ]
                     .into_iter()
@@ -2743,7 +3039,7 @@ impl FastOcrApp {
                         let active = self.right_panel_tab == tab;
                         let resp = cols[idx].add(
                             Button::new(
-                                RichText::new(label).strong().size(12.5).color(if active {
+                                RichText::new(label).strong().size(12.0).color(if active {
                                     pal.text
                                 } else {
                                     pal.muted
@@ -2762,6 +3058,9 @@ impl FastOcrApp {
                         }
                         if resp.clicked() {
                             self.right_panel_tab = tab;
+                            self.canvas_badge_menu = None;
+                            self.exclusion_drag = None;
+                            self.numbering_drag = None;
                         }
                     }
                 });
@@ -2769,6 +3068,7 @@ impl FastOcrApp {
 
                 match self.right_panel_tab {
                     RightPanelTab::Dimensions => self.render_right_dimensions_tab(ui, pal),
+                    RightPanelTab::Numbering => self.render_right_numbering_tab(ui, pal),
                     RightPanelTab::Pages => self.render_right_pages_tab(ui, pal),
                 }
             });
@@ -2776,6 +3076,7 @@ impl FastOcrApp {
 
     fn render_right_dimensions_tab(&mut self, ui: &mut Ui, pal: Palette) {
         self.render_general_tolerance_strip(ui, pal);
+        self.render_exclusion_zones_card(ui, pal);
         if let Some(session) = self.session.as_ref()
             && !session.has_clean_base_images
         {
@@ -3045,203 +3346,215 @@ impl FastOcrApp {
                                 pal.card_bg
                             };
 
-                            let mut header_resp_opt = None;
+                            let mut header_rect_opt = None;
                             let show_inline_menu = is_sel
                                 && (primary_selected_id == Some(row.id) || selected_set.len() == 1);
-                            Frame::NONE
-                                .fill(bg)
-                                .inner_margin(Margin::symmetric(6, 4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    let header_resp = ui
-                                        .horizontal(|ui| {
-                                            let (bar_rect, _) = ui.allocate_exact_size(
-                                                Vec2::new(3.0, 18.0),
-                                                Sense::hover(),
-                                            );
-                                            ui.painter().rect_filled(bar_rect, 0.0, fg);
+                            ui.push_id(row.id, |ui| {
+                                Frame::NONE
+                                    .fill(bg)
+                                    .inner_margin(Margin::symmetric(6, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let header_resp = ui
+                                            .horizontal(|ui| {
+                                                let (bar_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(3.0, 18.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(bar_rect, 0.0, fg);
 
-                                            ui.label(
-                                                RichText::new(format!("#{}", row.id))
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(pal.muted),
-                                            );
-                                            ui.label(RichText::new(&row.raw).strong().size(12.5));
+                                                ui.label(
+                                                    RichText::new(format!("#{}", row.id))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(pal.muted),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&row.raw).strong().size(12.5),
+                                                );
 
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if let Some(conf) = row.min_conf {
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if let Some(conf) = row.min_conf {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{:.0}%",
+                                                                    conf * 100.0
+                                                                ))
+                                                                .size(10.5)
+                                                                .color(pal.muted),
+                                                            );
+                                                        }
+                                                        let gauge_label = row
+                                                            .gauge
+                                                            .as_deref()
+                                                            .unwrap_or("미할당");
+                                                        let chip_text = if row.manual {
+                                                            format!("{gauge_label}*")
+                                                        } else {
+                                                            gauge_label.to_owned()
+                                                        };
+                                                        let chip_fill =
+                                                            pal.gauge_color(row.gauge.as_deref());
+                                                        Frame::NONE
+                                                            .fill(chip_fill)
+                                                            .corner_radius(CornerRadius::same(2))
+                                                            .inner_margin(Margin::symmetric(5, 1))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(chip_text)
+                                                                        .strong()
+                                                                        .size(11.0)
+                                                                        .color(Color32::WHITE),
+                                                                );
+                                                            });
+                                                    },
+                                                );
+                                            })
+                                            .response;
+                                        header_rect_opt = Some(header_resp.rect);
+
+                                        if show_inline_menu {
+                                            ui.add_space(4.0);
+                                            let inline_is_confirmed = if selected_set.len() > 1 {
+                                                all_selected_confirmed
+                                            } else {
+                                                row.status == InspectionStatus::Confirmed
+                                            };
+                                            if inline_is_confirmed {
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add_sized(
+                                                            Vec2::new(68.0, 19.0),
+                                                            Button::new(
+                                                                RichText::new("되돌리기")
+                                                                    .strong()
+                                                                    .size(10.5)
+                                                                    .color(pal.review),
+                                                            )
+                                                            .fill(pal.review_bg)
+                                                            .stroke(Stroke::new(1.0, pal.review)),
+                                                        )
+                                                        .on_hover_text(
+                                                            "확정 상태를 되돌려 다시 편집합니다",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        inline_unconfirm = true;
+                                                    }
+                                                    if selected_set.len() > 1 {
                                                         ui.label(
                                                             RichText::new(format!(
-                                                                "{:.0}%",
-                                                                conf * 100.0
+                                                                "({}건)",
+                                                                selected_set.len()
                                                             ))
                                                             .size(10.5)
-                                                            .color(pal.muted),
+                                                            .color(pal.selected),
                                                         );
+                                                        if ui.small_button("해제").clicked() {
+                                                            inline_clear = true;
+                                                        }
                                                     }
-                                                    let gauge_label =
-                                                        row.gauge.as_deref().unwrap_or("미할당");
-                                                    let chip_text = if row.manual {
-                                                        format!("{gauge_label}*")
-                                                    } else {
-                                                        gauge_label.to_owned()
-                                                    };
-                                                    let chip_fill =
-                                                        pal.gauge_color(row.gauge.as_deref());
-                                                    Frame::NONE
-                                                        .fill(chip_fill)
-                                                        .corner_radius(CornerRadius::same(2))
-                                                        .inner_margin(Margin::symmetric(5, 1))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                RichText::new(chip_text)
-                                                                    .strong()
-                                                                    .size(11.0)
-                                                                    .color(Color32::WHITE),
-                                                            );
-                                                        });
-                                                },
-                                            );
-                                        })
-                                        .response;
-                                    header_resp_opt = Some(header_resp);
-
-                                    if show_inline_menu {
-                                        ui.add_space(4.0);
-                                        let inline_is_confirmed = if selected_set.len() > 1 {
-                                            all_selected_confirmed
-                                        } else {
-                                            row.status == InspectionStatus::Confirmed
-                                        };
-                                        if inline_is_confirmed {
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add_sized(
-                                                        Vec2::new(68.0, 19.0),
-                                                        Button::new(
-                                                            RichText::new("되돌리기")
-                                                                .strong()
-                                                                .size(10.5)
-                                                                .color(pal.review),
-                                                        )
-                                                        .fill(pal.review_bg)
-                                                        .stroke(Stroke::new(1.0, pal.review)),
-                                                    )
-                                                    .on_hover_text(
-                                                        "확정 상태를 되돌려 다시 편집합니다",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    inline_unconfirm = true;
-                                                }
-                                                if selected_set.len() > 1 {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "({}건)",
-                                                            selected_set.len()
-                                                        ))
-                                                        .size(10.5)
-                                                        .color(pal.selected),
-                                                    );
-                                                    if ui.small_button("해제").clicked() {
-                                                        inline_clear = true;
-                                                    }
-                                                }
-                                            });
-                                        } else {
-                                            let sel_label = if selected_set.len() > 1 {
-                                                inline_common_gauge.as_str()
+                                                });
                                             } else {
-                                                row.gauge.as_deref().unwrap_or("미할당")
-                                            };
-                                            if let Some(picked) = self.render_uniform_gauge_buttons(
-                                                ui,
-                                                &inline_gauges,
-                                                sel_label,
-                                                18.0,
-                                                pal,
-                                            ) {
-                                                inline_picked_gauge = Some(picked);
-                                            }
-                                            ui.add_space(2.0);
-                                            ui.horizontal(|ui| {
-                                                let action_w = 52.0_f32;
-                                                if ui
-                                                    .add_sized(
-                                                        Vec2::new(action_w, 19.0),
-                                                        Button::new(
-                                                            RichText::new("확정")
-                                                                .strong()
-                                                                .size(10.5)
-                                                                .color(Color32::WHITE),
-                                                        )
-                                                        .fill(pal.confirmed),
+                                                let sel_label = if selected_set.len() > 1 {
+                                                    inline_common_gauge.as_str()
+                                                } else {
+                                                    row.gauge.as_deref().unwrap_or("미할당")
+                                                };
+                                                if let Some(picked) = self
+                                                    .render_uniform_gauge_buttons(
+                                                        ui,
+                                                        &inline_gauges,
+                                                        sel_label,
+                                                        18.0,
+                                                        pal,
                                                     )
-                                                    .clicked()
                                                 {
-                                                    inline_confirm = true;
+                                                    inline_picked_gauge = Some(picked);
                                                 }
-                                                if ui
-                                                    .add_sized(
-                                                        Vec2::new(action_w, 19.0),
-                                                        Button::new(
-                                                            RichText::new("삭제")
-                                                                .strong()
-                                                                .size(10.5)
-                                                                .color(Color32::WHITE),
+                                                ui.add_space(2.0);
+                                                ui.horizontal(|ui| {
+                                                    let action_w = 52.0_f32;
+                                                    if ui
+                                                        .add_sized(
+                                                            Vec2::new(action_w, 19.0),
+                                                            Button::new(
+                                                                RichText::new("확정")
+                                                                    .strong()
+                                                                    .size(10.5)
+                                                                    .color(Color32::WHITE),
+                                                            )
+                                                            .fill(pal.confirmed),
                                                         )
-                                                        .fill(pal.danger),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    inline_delete = true;
-                                                }
-                                                if selected_set.len() > 1 {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "({}건)",
-                                                            selected_set.len()
-                                                        ))
-                                                        .size(10.5)
-                                                        .color(pal.selected),
-                                                    );
-                                                    if ui.small_button("해제").clicked() {
-                                                        inline_clear = true;
+                                                        .clicked()
+                                                    {
+                                                        inline_confirm = true;
                                                     }
-                                                }
-                                            });
+                                                    if ui
+                                                        .add_sized(
+                                                            Vec2::new(action_w, 19.0),
+                                                            Button::new(
+                                                                RichText::new("삭제")
+                                                                    .strong()
+                                                                    .size(10.5)
+                                                                    .color(Color32::WHITE),
+                                                            )
+                                                            .fill(pal.danger),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        inline_delete = true;
+                                                    }
+                                                    if selected_set.len() > 1 {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "({}건)",
+                                                                selected_set.len()
+                                                            ))
+                                                            .size(10.5)
+                                                            .color(pal.selected),
+                                                        );
+                                                        if ui.small_button("해제").clicked() {
+                                                            inline_clear = true;
+                                                        }
+                                                    }
+                                                });
+                                            }
                                         }
+                                    });
+
+                                let row_rect = ui.min_rect();
+                                let bottom_y = ui.cursor().top();
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(row_rect.min.x, bottom_y),
+                                        Pos2::new(row_rect.max.x, bottom_y),
+                                    ],
+                                    Stroke::new(1.0, pal.border),
+                                );
+
+                                if let Some(hrect) = header_rect_opt {
+                                    let interact = ui.interact(
+                                        hrect,
+                                        ui.scope_id().with(("dim_row_click", row.id)),
+                                        Sense::click(),
+                                    );
+                                    if interact.hovered() {
+                                        new_hover = Some(row.id);
                                     }
-                                });
-
-                            let row_rect = ui.min_rect();
-                            let bottom_y = ui.cursor().top();
-                            ui.painter().line_segment(
-                                [
-                                    Pos2::new(row_rect.min.x, bottom_y),
-                                    Pos2::new(row_rect.max.x, bottom_y),
-                                ],
-                                Stroke::new(1.0, pal.border),
-                            );
-
-                            if let Some(header_resp) = header_resp_opt {
-                                let interact = header_resp.interact(Sense::click());
-                                if interact.hovered() {
-                                    new_hover = Some(row.id);
+                                    if interact.clicked() {
+                                        clicked_row_id = Some(row.id);
+                                    }
+                                    if primary_selected_id == Some(row.id)
+                                        && self.scroll_list_to_selected
+                                    {
+                                        interact.scroll_to_me(Some(Align::Center));
+                                        self.scroll_list_to_selected = false;
+                                    }
                                 }
-                                if interact.clicked() {
-                                    clicked_row_id = Some(row.id);
-                                }
-                                if primary_selected_id == Some(row.id)
-                                    && self.scroll_list_to_selected
-                                {
-                                    interact.scroll_to_me(Some(Align::Center));
-                                    self.scroll_list_to_selected = false;
-                                }
-                            }
+                            });
                         }
                         if list_rows.is_empty() {
                             ui.add_space(10.0);
@@ -3260,9 +3573,11 @@ impl FastOcrApp {
         }
 
         if let Some(new_gauge) = inline_picked_gauge {
+            self.canvas_badge_menu = None;
             self.apply_gauge_to_selected(new_gauge);
         }
         if inline_confirm && let Some(session) = self.session.as_mut() {
+            self.canvas_badge_menu = None;
             let ids = session.selected_ids_sorted();
             let pidx = session.current_page_idx;
             let changed = session.set_items_status(pidx, &ids, InspectionStatus::Confirmed);
@@ -3274,6 +3589,7 @@ impl FastOcrApp {
                 String::new()
             };
         } else if inline_unconfirm && let Some(session) = self.session.as_mut() {
+            self.canvas_badge_menu = None;
             let ids = session.selected_ids_sorted();
             let pidx = session.current_page_idx;
             let reverted = session.unconfirm_items(pidx, &ids);
@@ -3289,6 +3605,7 @@ impl FastOcrApp {
             self.delete_selected_immediately();
         } else if inline_clear && let Some(session) = self.session.as_mut() {
             session.clear_selection();
+            self.canvas_badge_menu = None;
             self.draft_key = None;
             self.loupe_cache = None;
         }
@@ -3296,6 +3613,7 @@ impl FastOcrApp {
         if let Some(clicked_id) = clicked_row_id
             && let Some(session) = self.session.as_mut()
         {
+            self.canvas_badge_menu = None;
             if ctrl_click {
                 session.toggle_item_selection(clicked_id);
             } else {
@@ -3635,6 +3953,7 @@ impl FastOcrApp {
                 self.delete_selected_immediately();
             } else if request_clear && let Some(session) = self.session.as_mut() {
                 session.clear_selection();
+                self.canvas_badge_menu = None;
                 self.draft_key = None;
                 self.loupe_cache = None;
             }
@@ -3657,7 +3976,8 @@ impl FastOcrApp {
         if self.show_loupe_preview
             && let Some(bbox_coords) = bbox
         {
-            let key = (page_idx, item_id);
+            let range_key = self.focus_zoom_pct.round() as u32;
+            let key = (page_idx, item_id, range_key);
             if self
                 .loupe_cache
                 .as_ref()
@@ -3668,9 +3988,10 @@ impl FastOcrApp {
                     .and_then(|s| s.current_raw_page())
                     .map(|p| Arc::clone(&p.raw_image))
             {
-                let crop = build_loupe_crop(&raw_img, bbox_coords, 360, 86);
+                let loupe_scale = (DEFAULT_FOCUS_ZOOM_PCT / self.focus_zoom_pct).clamp(0.45, 3.5);
+                let crop = build_loupe_crop_with_range(&raw_img, bbox_coords, 360, 86, loupe_scale);
                 let handle = ui.ctx().load_texture(
-                    format!("fastocr-loupe-{page_idx}-{item_id}"),
+                    format!("fastocr-loupe-{page_idx}-{item_id}-{range_key}"),
                     crop.image,
                     TextureOptions::LINEAR,
                 );
@@ -3682,6 +4003,7 @@ impl FastOcrApp {
 
         let is_confirmed = item.status == InspectionStatus::Confirmed;
         let mut focus_requested = false;
+        let mut submit_feedback = false;
         let mut reset_requested = false;
         let mut unconfirm_requested = false;
         let mut delete_requested = false;
@@ -3737,7 +4059,10 @@ impl FastOcrApp {
                                 }
                                 if ui
                                     .small_button("도면 중심 (F)")
-                                    .on_hover_text("우측 도면에서 이 치수를 중앙 확대")
+                                    .on_hover_text(format!(
+                                        "도면에서 이 치수와 계측기를 중앙 확대 (확대 배율 {:.0}%)",
+                                        self.focus_zoom_pct
+                                    ))
                                     .clicked()
                                 {
                                     focus_requested = true;
@@ -3864,6 +4189,27 @@ impl FastOcrApp {
                                 ui.end_row();
                             });
 
+                        if item
+                            .review_reasons
+                            .contains(&DecisionReason::LearningSuggestion)
+                            && let Some(hint) = self.learning_store.predict(
+                                &parse_dimension(
+                                    item.raw_text.as_deref(),
+                                    item.detection_confidence,
+                                    item.recognition_confidence,
+                                ),
+                                &RuleContext::default(),
+                                item.auto_gauge.as_deref(),
+                                item.applied_tolerance_plus_minus,
+                            )
+                        {
+                            ui.label(format!(
+                                "미승인 후보 {} · {}건 · {:.0}%",
+                                hint.gauge,
+                                hint.support,
+                                hint.confidence * 100.0
+                            ));
+                        }
                         if !item.review_reasons.is_empty() {
                             ui.add_space(5.0);
                             Frame::NONE
@@ -3888,6 +4234,14 @@ impl FastOcrApp {
 
                         ui.add_space(5.0);
                         if is_confirmed {
+                            if self.learning_store.config.enabled
+                                && item.manual_override
+                                && item.review_reasons.is_empty()
+                                && item.tolerance.is_none()
+                                && ui.button("확정값을 학습 후보로 등록").clicked()
+                            {
+                                submit_feedback = true;
+                            }
                             if ui
                                 .add_sized(
                                     Vec2::new(78.0, 21.0),
@@ -3992,43 +4346,27 @@ impl FastOcrApp {
                     });
             });
 
-        let mut reset_negative_sample = None;
-        if reset_requested
-            && self.learning_store.config.enabled
-            && item.manual_override
-            && item.gauge != item.auto_gauge
-            && let Some(auto_g) = item.auto_gauge.as_deref()
-            && let Some(session) = self.session.as_ref()
-        {
-            let yaml_rules = RuleEngine::from_config(&self.rule_editor_draft).ok();
-            reset_negative_sample =
-                self.build_feedback_sample(session, page_idx, &item, auto_g, yaml_rules.as_ref());
+        if submit_feedback {
+            self.submit_feedback(page_idx, item_id);
         }
-
-        let mut save_reset_learning = false;
         if let Some(session) = self.session.as_mut() {
             if unconfirm_requested {
                 session.unconfirm_item(page_idx, item_id);
                 self.status_message = format!("항목 #{item_id} 확정을 되돌렸습니다.");
             }
             if reset_requested {
-                let changed = session.reset_item_to_auto(page_idx, item_id);
+                session.reset_item_to_auto(page_idx, item_id);
                 self.draft_key = None;
-                if changed && let Some(sample) = reset_negative_sample.take() {
-                    self.learning_store.record_sample(sample);
-                    self.learning_undo_entries.push((session.undo_len(), 1));
-                    save_reset_learning = true;
-                }
             }
-            if let Some(st) = next_status {
-                session.set_item_status(page_idx, item_id, st);
+            if let Some(st) = next_status
+                && !session.set_item_status(page_idx, item_id, st)
+            {
+                self.status_message =
+                    "변경 없음 · 보호 치수는 유효한 배정과 개별 확인이 필요합니다.".into();
             }
             if note_changed {
                 session.set_item_note(page_idx, item_id, Some(self.note_draft.clone()));
             }
-        }
-        if save_reset_learning {
-            self.save_learning_store();
         }
         if let Some(new_gauge) = clicked_gauge {
             self.apply_gauge_to_selected(new_gauge);
@@ -4037,7 +4375,7 @@ impl FastOcrApp {
             self.apply_gauge_to_selected(Some(custom));
         }
         if focus_requested {
-            self.focus_selected_item();
+            self.focus_selected_item_force_zoom();
         }
         if delete_requested {
             self.delete_selected_immediately();
@@ -4107,6 +4445,1401 @@ impl FastOcrApp {
         }
 
         clicked
+    }
+
+    fn add_exclusion_rect(&mut self, page_idx: usize, norm: (f32, f32, f32, f32)) {
+        let Some(raw) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.raw_pages.get(page_idx))
+        else {
+            return;
+        };
+        let (w, h) = (
+            raw.raw_image.width().max(1) as f32,
+            raw.raw_image.height().max(1) as f32,
+        );
+        let id = self.next_exclusion_id;
+        self.next_exclusion_id += 1;
+        let rect = UserExclusionRect::from_norm(id, norm, w, h);
+        self.user_exclusions.entry(page_idx).or_default().push(rect);
+        self.selected_exclusion_id = Some(id);
+        self.show_exclusion_zones = true;
+        self.status_message =
+            format!("미인식 영역 #{id} 추가 — 도면에서 모서리/변/내부를 드래그해 조정하세요.");
+    }
+
+    fn remove_exclusion_by_id(&mut self, page_idx: usize, excl_id: usize) {
+        if let Some(list) = self.user_exclusions.get_mut(&page_idx) {
+            list.retain(|r| r.id != excl_id);
+        }
+        if self.selected_exclusion_id == Some(excl_id) {
+            self.selected_exclusion_id = None;
+        }
+        self.exclusion_drag = None;
+        self.status_message = format!("미인식 영역 #{excl_id} 삭제됨");
+    }
+
+    fn save_default_exclusion_rect(
+        &mut self,
+        norm: Option<(f32, f32, f32, f32)>,
+        auto_apply: bool,
+    ) {
+        let path = gui_settings_path(&self.rules_path);
+        match save_default_exclusion(&path, norm, auto_apply) {
+            Ok(()) => {
+                self.default_exclusion_norm = norm;
+                self.auto_apply_default_exclusion = auto_apply;
+                self.last_error = None;
+                self.status_message = match norm {
+                    Some(_) => format!(
+                        "기본 미인식 영역 저장 완료 (도면 열기 시 자동 배치: {})",
+                        if auto_apply { "켜짐" } else { "꺼짐" }
+                    ),
+                    None => "기본 미인식 영역 설정을 해제했습니다.".to_owned(),
+                };
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    fn render_exclusion_zones_card(&mut self, ui: &mut Ui, pal: Palette) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let page_idx = session.current_page_idx;
+        let is_marked = session.is_marked;
+        let (img_w, img_h) = session.raw_pages.get(page_idx).map_or((1.0, 1.0), |p| {
+            (
+                p.raw_image.width().max(1) as f32,
+                p.raw_image.height().max(1) as f32,
+            )
+        });
+        let count = self.user_exclusions.get(&page_idx).map_or(0, Vec::len);
+        let mut add_norm: Option<(f32, f32, f32, f32)> = None;
+        let mut remove_id: Option<usize> = None;
+        let mut clear_all = false;
+        let mut apply_remove_items = false;
+        let mut save_default: Option<(Option<F32Rect>, bool)> = None;
+
+        ui.collapsing(
+            RichText::new(format!("미인식 마킹 영역 ({count})")).size(11.5),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button("+ 영역 추가")
+                        .on_hover_text("현재 페이지에 OCR 제외 사각형을 추가합니다")
+                        .clicked()
+                    {
+                        add_norm = Some(
+                            self.default_exclusion_norm
+                                .unwrap_or((0.68, 0.72, 0.98, 0.98)),
+                        );
+                    }
+                    if ui.small_button("표제란(우하)").clicked() {
+                        add_norm = Some((0.64, 0.74, 0.99, 0.99));
+                    }
+                    if ui.small_button("주기란(우상)").clicked() {
+                        add_norm = Some((0.68, 0.04, 0.99, 0.34));
+                    }
+                    ui.checkbox(&mut self.show_exclusion_zones, "표시");
+                });
+                if count > 0 {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(is_marked, Button::new("영역 내 마킹 제거").small())
+                            .clicked()
+                        {
+                            apply_remove_items = true;
+                        }
+                        if ui.small_button("전체 삭제").clicked() {
+                            clear_all = true;
+                        }
+                    });
+                }
+                let zones_snapshot = self
+                    .user_exclusions
+                    .get(&page_idx)
+                    .cloned()
+                    .unwrap_or_default();
+                for z in &zones_snapshot {
+                    let is_sel = self.selected_exclusion_id == Some(z.id);
+                    ui.horizontal(|ui| {
+                        let label = format!("영역 #{} ({:.0}×{:.0})", z.id, z.width(), z.height());
+                        if ui
+                            .selectable_label(is_sel, RichText::new(label).size(11.0))
+                            .clicked()
+                        {
+                            self.selected_exclusion_id = Some(z.id);
+                        }
+                        if ui.small_button("×").on_hover_text("영역 삭제").clicked() {
+                            remove_id = Some(z.id);
+                        }
+                    });
+                }
+                if let Some(sel_id) = self.selected_exclusion_id
+                    && let Some(list) = self.user_exclusions.get_mut(&page_idx)
+                    && let Some(rect) = list.iter_mut().find(|r| r.id == sel_id)
+                {
+                    let mut x = rect.x0.min(rect.x1);
+                    let mut y = rect.y0.min(rect.y1);
+                    let mut w = rect.width().max(8.0);
+                    let mut h = rect.height().max(8.0);
+                    let mut changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("X").size(10.5).color(pal.muted));
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut x)
+                                    .range(0.0..=img_w)
+                                    .speed(4.0)
+                                    .fixed_decimals(0),
+                            )
+                            .changed();
+                        ui.label(RichText::new("Y").size(10.5).color(pal.muted));
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut y)
+                                    .range(0.0..=img_h)
+                                    .speed(4.0)
+                                    .fixed_decimals(0),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("W").size(10.5).color(pal.muted));
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut w)
+                                    .range(8.0..=img_w)
+                                    .speed(4.0)
+                                    .fixed_decimals(0),
+                            )
+                            .changed();
+                        ui.label(RichText::new("H").size(10.5).color(pal.muted));
+                        changed |= ui
+                            .add(
+                                DragValue::new(&mut h)
+                                    .range(8.0..=img_h)
+                                    .speed(4.0)
+                                    .fixed_decimals(0),
+                            )
+                            .changed();
+                    });
+                    if changed {
+                        w = w.clamp(8.0, img_w);
+                        h = h.clamp(8.0, img_h);
+                        x = x.clamp(0.0, (img_w - w).max(0.0));
+                        y = y.clamp(0.0, (img_h - h).max(0.0));
+                        rect.x0 = x;
+                        rect.y0 = y;
+                        rect.x1 = x + w;
+                        rect.y1 = y + h;
+                    }
+                    let cur_norm = rect.to_norm(img_w, img_h);
+                    ui.horizontal(|ui| {
+                        if ui.small_button("기본 위치/크기 저장").clicked() {
+                            save_default =
+                                Some((Some(cur_norm), self.auto_apply_default_exclusion));
+                        }
+                        let mut auto_flag = self.auto_apply_default_exclusion;
+                        if ui.checkbox(&mut auto_flag, "열기 시 자동 배치").changed() {
+                            save_default =
+                                Some((self.default_exclusion_norm.or(Some(cur_norm)), auto_flag));
+                        }
+                    });
+                } else if self.default_exclusion_norm.is_some() {
+                    let mut auto_flag = self.auto_apply_default_exclusion;
+                    if ui
+                        .checkbox(&mut auto_flag, "도면 열기 시 기본 영역 자동 배치")
+                        .changed()
+                    {
+                        save_default = Some((self.default_exclusion_norm, auto_flag));
+                    }
+                }
+            },
+        );
+        ui.separator();
+
+        if let Some(norm) = add_norm {
+            self.add_exclusion_rect(page_idx, norm);
+        }
+        if let Some(rid) = remove_id {
+            self.remove_exclusion_by_id(page_idx, rid);
+        }
+        if clear_all {
+            self.user_exclusions.remove(&page_idx);
+            self.selected_exclusion_id = None;
+            self.exclusion_drag = None;
+            self.status_message = "현재 페이지 미인식 영역을 모두 삭제했습니다.".to_owned();
+        }
+        if apply_remove_items {
+            let zones: Vec<ExclusionZone> = self
+                .user_exclusions
+                .get(&page_idx)
+                .map(|list| list.iter().map(|r| r.to_exclusion_zone()).collect())
+                .unwrap_or_default();
+            if let Some(session) = self.session.as_mut() {
+                let removed = session.remove_items_in_zones(page_idx, &zones);
+                self.loupe_cache = None;
+                self.draft_key = None;
+                self.status_message = format!("미인식 영역 내 마킹 {removed}건 제거 완료");
+            }
+        }
+        if let Some((norm, auto_flag)) = save_default {
+            self.save_default_exclusion_rect(norm, auto_flag);
+        }
+    }
+
+    fn push_numbering_undo(&mut self, page_idx: usize) {
+        let snap = self
+            .numbering_pages
+            .get(&page_idx)
+            .cloned()
+            .unwrap_or_default();
+        self.numbering_undo.push((page_idx, snap));
+        if self.numbering_undo.len() > 50 {
+            self.numbering_undo.remove(0);
+        }
+    }
+
+    fn undo_numbering_action(&mut self) {
+        let Some((pidx, prev)) = self.numbering_undo.pop() else {
+            self.status_message = "되돌릴 넘버링 작업이 없습니다.".to_owned();
+            return;
+        };
+        self.numbering_pages.insert(pidx, prev);
+        self.selected_numbering_id = None;
+        self.checked_numbering_ids.clear();
+        self.numbering_drag = None;
+        self.numbering_validation_banner = None;
+        self.status_message = format!("{}쪽 넘버링 직전 상태로 되돌렸습니다.", pidx + 1);
+    }
+
+    fn delete_selected_numbering_item(&mut self) {
+        let Some(sel_id) = self.selected_numbering_id else {
+            return;
+        };
+        let pidx = self.session.as_ref().map_or(0, |s| s.current_page_idx);
+        self.push_numbering_undo(pidx);
+        if let Some(list) = self.numbering_pages.get_mut(&pidx) {
+            list.retain(|it| it.id != sel_id);
+        }
+        self.checked_numbering_ids.remove(&sel_id);
+        self.selected_numbering_id = None;
+        self.numbering_drag = None;
+        self.status_message = format!("넘버링 항목 #{sel_id} 삭제됨 (Ctrl+Z 복구)");
+    }
+
+    fn convert_gauge_boxes_to_cleared_numbering(&mut self) {
+        let mut converted_pages: Vec<(usize, Vec<NumberingItem>)> = Vec::new();
+        {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            let page_count = session.document.pages.len();
+            for pidx in 0..page_count {
+                let Some(page) = session.document.pages.get(pidx) else {
+                    continue;
+                };
+                let mut items = Vec::with_capacity(page.items.len());
+                for item in &page.items {
+                    if !self.is_gauge_visible(item.gauge.as_deref()) {
+                        continue;
+                    }
+                    let (box_rect, anchor) =
+                        if let Some(&(br, anc)) = self.last_placed_badges.get(&(pidx, item.id)) {
+                            (br, Some(anc))
+                        } else if let Some((x0, y0, x1, y1)) = finite_bbox(&item.polygon) {
+                            let bh = (y1 - y0).max(28.0);
+                            let bw = (x1 - x0).clamp(52.0, 180.0);
+                            let bx0 = x0;
+                            let by1 = (y0 - 4.0).max(bh);
+                            let by0 = (by1 - bh).max(0.0);
+                            (
+                                (bx0, by0, bx0 + bw, by0 + bh),
+                                Some(((x0 + x1) * 0.5, (y0 + y1) * 0.5)),
+                            )
+                        } else {
+                            continue;
+                        };
+                    let cx = (box_rect.0 + box_rect.2) * 0.5;
+                    let cy = (box_rect.1 + box_rect.3) * 0.5;
+                    let id = self.next_numbering_id;
+                    self.next_numbering_id += 1;
+                    items.push(NumberingItem {
+                        id,
+                        x: cx,
+                        y: cy,
+                        box_rect: Some(box_rect),
+                        anchor,
+                        number: None,
+                        style: NumberingStyle::BoxedTransparent,
+                        custom_color: None,
+                        group: None,
+                    });
+                }
+                if !items.is_empty() {
+                    converted_pages.push((pidx, items));
+                }
+            }
+        }
+        let mut total_converted = 0usize;
+        for (pidx, items) in converted_pages {
+            total_converted += items.len();
+            self.push_numbering_undo(pidx);
+            self.numbering_pages.insert(pidx, items);
+        }
+        self.selected_numbering_id = None;
+        self.checked_numbering_ids.clear();
+        self.canvas_badge_menu = None;
+        self.numbering_validation_banner = None;
+        self.right_panel_tab = RightPanelTab::Numbering;
+        self.status_message = format!(
+            "계측기 칸 {total_converted}건을 투명 배경 · 검은 테두리 빈 칸으로 변환했습니다. '빈 칸 순차 생성' 또는 Shift+클릭으로 번호를 채우세요."
+        );
+    }
+
+    fn save_numbering_style_default(&mut self, font_size: f32, color: [u8; 3]) {
+        let clamped = font_size.clamp(8.0, 72.0);
+        let path = gui_settings_path(&self.rules_path);
+        match save_numbering_style(&path, clamped, color) {
+            Ok(()) => {
+                self.numbering_font_size = clamped;
+                self.numbering_color = color;
+                self.last_error = None;
+                self.status_message = format!("넘버링 기본 스타일 저장 완료 (크기 {clamped:.0})");
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    fn pick_and_export_numbering(&mut self) -> bool {
+        let Some(out_dir) = FileDialog::new().pick_folder() else {
+            return false;
+        };
+        let font = match self.ensure_render_font() {
+            Ok(face) => face.clone(),
+            Err(msg) => {
+                self.set_error(msg);
+                return false;
+            }
+        };
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        if let Err(err) = fs::create_dir_all(&out_dir) {
+            self.set_error(format!("저장 폴더 생성 실패: {err}"));
+            return false;
+        }
+        let mut csv_pages = Vec::new();
+        let mut saved_pages = 0usize;
+        for (pidx, raw) in session.raw_pages.iter().enumerate() {
+            let items = self.numbering_pages.get(&pidx).cloned().unwrap_or_default();
+            if items.is_empty() {
+                continue;
+            }
+            let report = verify_numbering(&items, self.numbering_start_num);
+            let dup_set: HashSet<u32> = report.duplicates.iter().copied().collect();
+            let overlay_items: Vec<_> = items
+                .iter()
+                .map(|it| {
+                    let is_dup = it.number.is_some_and(|n| dup_set.contains(&n));
+                    let eff_rgb =
+                        resolve_numbering_color(it, &self.numbering_groups, self.numbering_color);
+                    let border_rgb = if self.numbering_border_match_text {
+                        eff_rgb
+                    } else {
+                        self.numbering_border_color
+                    };
+                    it.to_overlay_item(is_dup, eff_rgb, border_rgb)
+                })
+                .collect();
+            let img_h = raw.raw_image.height().max(1) as f32;
+            let opts = fastocr_render::NumberingRenderOptions {
+                font_size_px: numbering_image_font_px(self.numbering_font_size, img_h),
+                text_rgb: self.numbering_color,
+                border_rgb: self.numbering_border_color,
+            };
+            let rendered = render_numbering_overlay(&raw.raw_image, &overlay_items, &font, &opts);
+            let img_path = out_dir.join(format!("numbering-page-{:04}.png", raw.page));
+            if let Err(err) = rendered.save_with_format(&img_path, ImageFormat::Png) {
+                self.set_error(format!("넘버링 PNG 저장 실패: {err}"));
+                return false;
+            }
+            csv_pages.push((raw.page, overlay_items));
+            saved_pages += 1;
+        }
+        if saved_pages == 0 {
+            self.set_error("저장할 넘버링 항목이 없습니다.".to_owned());
+            return false;
+        }
+        let csv_path = out_dir.join("numbering.csv");
+        if let Err(err) = write_numbering_csv_file(&csv_path, &csv_pages) {
+            self.set_error(format!("넘버링 CSV 저장 실패: {err}"));
+            return false;
+        }
+        self.last_error = None;
+        self.status_message = format!(
+            "넘버링 저장 완료: {} ({saved_pages}쪽 PNG + numbering.csv)",
+            out_dir.display()
+        );
+        true
+    }
+
+    fn render_right_numbering_tab(&mut self, ui: &mut Ui, pal: Palette) {
+        self.hovered_list_item_id = None;
+        let Some(page_idx) = self.session.as_ref().map(|s| s.current_page_idx) else {
+            ui.label(
+                RichText::new("먼저 도면을 여세요.")
+                    .size(12.0)
+                    .color(pal.muted),
+            );
+            return;
+        };
+
+        Frame::NONE
+            .fill(pal.accent_bg)
+            .stroke(Stroke::new(1.0, pal.accent))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "Shift+클릭: 배경 없는 숫자 생성 · 드래그: 이동 · Del: 삭제 · Ctrl+Z: 되돌리기",
+                    )
+                    .size(11.0)
+                    .color(pal.text),
+                );
+            });
+        ui.add_space(6.0);
+
+        // Keep only IDs that still exist on the current page.
+        if let Some(list) = self.numbering_pages.get(&page_idx) {
+            let valid: HashSet<usize> = list.iter().map(|it| it.id).collect();
+            self.checked_numbering_ids.retain(|id| valid.contains(id));
+        } else {
+            self.checked_numbering_ids.clear();
+        }
+
+        let current_items = self
+            .numbering_pages
+            .get(&page_idx)
+            .cloned()
+            .unwrap_or_default();
+        let validation = verify_numbering(&current_items, self.numbering_start_num);
+        let dup_set: HashSet<u32> = validation.duplicates.iter().copied().collect();
+        let target_ids: HashSet<usize> = if !self.checked_numbering_ids.is_empty() {
+            self.checked_numbering_ids.clone()
+        } else if let Some(sel_id) = self.selected_numbering_id {
+            [sel_id].into_iter().collect()
+        } else {
+            current_items.iter().map(|it| it.id).collect()
+        };
+        let target_label = if !self.checked_numbering_ids.is_empty() {
+            format!("대상: 체크 {}건", self.checked_numbering_ids.len())
+        } else if let Some(sel_id) = self.selected_numbering_id {
+            let num_txt = current_items
+                .iter()
+                .find(|it| it.id == sel_id)
+                .and_then(|it| it.number)
+                .map_or_else(|| "빈칸".to_owned(), |n| format!("#{n}"));
+            format!("대상: 선택 {num_txt}")
+        } else {
+            format!("대상: 전체 {}건", current_items.len())
+        };
+
+        let mut focus_item_id: Option<usize> = None;
+        let mut del_id: Option<usize> = None;
+        let mut delete_checked = false;
+        let mut edit_num: Option<(usize, Option<u32>)> = None;
+        let mut edit_item_color: Option<(usize, Option<[u8; 3]>)> = None;
+        let mut apply_batch_color: Option<Option<[u8; 3]>> = None;
+        let mut apply_batch_group: Option<Option<String>> = None;
+        let mut apply_batch_style: Option<NumberingStyle> = None;
+        let mut check_group_members: Option<String> = None;
+        let mut delete_group_name: Option<String> = None;
+        let mut add_group: Option<(String, [u8; 3])> = None;
+
+        let scroll_max_h = (ui.available_height() - 40.0).max(160.0);
+        ScrollArea::vertical()
+            .id_salt("numbering_tab_scroll")
+            .max_height(scroll_max_h)
+            .show(ui, |ui| {
+                Frame::NONE
+                    .fill(pal.accent_bg)
+                    .stroke(Stroke::new(1.0, pal.accent))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(
+                                "Shift+클릭: 번호 생성 · Ctrl+클릭: 체크 토글 · 드래그: 이동 · Del: 삭제 · Ctrl+Z: 복구",
+                            )
+                            .size(10.5)
+                            .color(pal.text),
+                        );
+                    });
+                ui.add_space(6.0);
+
+                // 5. Polished Sequential Generation Card (2x2 uniform grid)
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("순차 생성").strong().size(12.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("좌상단 → 최근접")
+                                        .size(10.5)
+                                        .color(pal.muted),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("시작").size(11.0).color(pal.muted));
+                            let prev_start = self.numbering_start_num;
+                            ui.add(
+                                DragValue::new(&mut self.numbering_start_num)
+                                    .range(1..=9999)
+                                    .speed(0.2),
+                            );
+                            if self.numbering_start_num != prev_start
+                                && self
+                                    .numbering_pages
+                                    .get(&page_idx)
+                                    .is_none_or(Vec::is_empty)
+                            {
+                                self.numbering_next_num = self.numbering_start_num;
+                            }
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("다음").size(11.0).color(pal.muted));
+                            ui.add(
+                                DragValue::new(&mut self.numbering_next_num)
+                                    .range(1..=9999)
+                                    .speed(0.2),
+                            );
+                            if ui
+                                .small_button("↺")
+                                .on_hover_text("다음 번호를 시작 번호로 맞춤")
+                                .clicked()
+                            {
+                                self.numbering_next_num = self.numbering_start_num;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        let has_gauge_items = self.session.as_ref().is_some_and(|s| s.is_marked);
+                        let gap = 6.0_f32;
+                        let col_w = ((ui.available_width() - gap) * 0.5).max(90.0);
+                        let btn_h = 26.0_f32;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if ui
+                                .add_sized(
+                                    Vec2::new(col_w, btn_h),
+                                    Button::new(
+                                        RichText::new("빈 칸 순차 채우기")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(pal.accent_text),
+                                    )
+                                    .fill(pal.accent),
+                                )
+                                .on_hover_text("좌/상단부터 가장 가까운 빈 칸 순서대로 번호 채우기")
+                                .clicked()
+                            {
+                                self.push_numbering_undo(page_idx);
+                                let start = self.numbering_start_num;
+                                let list = self.numbering_pages.entry(page_idx).or_default();
+                                if let Some(last) =
+                                    assign_sequential_nearest_from_top_left(list, start, true)
+                                {
+                                    self.numbering_next_num = last.saturating_add(1);
+                                    self.status_message =
+                                        format!("좌/상단 기준 빈 칸 순차 생성 완료 ({start}~{last})");
+                                } else {
+                                    self.status_message = "채울 빈 칸이 없습니다.".to_owned();
+                                }
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(col_w, btn_h),
+                                    Button::new(
+                                        RichText::new("전체 재번호")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(pal.text),
+                                    )
+                                    .fill(pal.surface_subtle)
+                                    .stroke(Stroke::new(1.0, pal.border)),
+                                )
+                                .on_hover_text(
+                                    "모든 넘버링 항목을 좌/상단부터 시작 번호로 다시 부여",
+                                )
+                                .clicked()
+                            {
+                                self.push_numbering_undo(page_idx);
+                                let start = self.numbering_start_num;
+                                let list = self.numbering_pages.entry(page_idx).or_default();
+                                if let Some(last) =
+                                    assign_sequential_nearest_from_top_left(list, start, false)
+                                {
+                                    self.numbering_next_num = last.saturating_add(1);
+                                    self.status_message =
+                                        format!("전체 재번호 완료 ({start}~{last})");
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if ui
+                                .add_enabled(
+                                    has_gauge_items,
+                                    Button::new(RichText::new("계측기 칸 가져오기").size(11.0))
+                                        .min_size(Vec2::new(col_w, btn_h))
+                                        .fill(pal.surface_subtle)
+                                        .stroke(Stroke::new(1.0, pal.border)),
+                                )
+                                .on_hover_text("계측기 마킹을 비워 투명 테두리 빈 칸으로 변환")
+                                .clicked()
+                            {
+                                self.convert_gauge_boxes_to_cleared_numbering();
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(col_w, btn_h),
+                                    Button::new(
+                                        RichText::new("전체 초기화")
+                                            .size(11.0)
+                                            .color(pal.danger),
+                                    )
+                                    .fill(pal.card_bg)
+                                    .stroke(Stroke::new(1.0, pal.danger)),
+                                )
+                                .clicked()
+                            {
+                                self.push_numbering_undo(page_idx);
+                                self.numbering_pages.remove(&page_idx);
+                                self.selected_numbering_id = None;
+                                self.checked_numbering_ids.clear();
+                                self.numbering_next_num = self.numbering_start_num;
+                                self.numbering_validation_banner = None;
+                                self.status_message =
+                                    "현재 페이지 넘버링을 모두 지웠습니다.".to_owned();
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+
+                // 6. Font & Border Style Card
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("폰트 · 테두리").strong().size(12.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("기본값 저장").clicked() {
+                                    let fs = self.numbering_font_size;
+                                    let col = self.numbering_color;
+                                    self.save_numbering_style_default(fs, col);
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("크기").size(11.0).color(pal.muted));
+                            ui.add(
+                                Slider::new(&mut self.numbering_font_size, 8.0..=72.0)
+                                    .step_by(1.0)
+                                    .fixed_decimals(0),
+                            );
+                            ui.add(
+                                DragValue::new(&mut self.numbering_font_size)
+                                    .range(8.0..=72.0)
+                                    .speed(0.5)
+                                    .fixed_decimals(0),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("기본색").size(11.0).color(pal.muted));
+                            for (name, rgb) in NUMBERING_COLOR_PRESETS {
+                                let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                let active = self.numbering_color == rgb;
+                                let btn =
+                                    Button::new(RichText::new(name).size(10.0).color(Color32::WHITE))
+                                        .fill(c)
+                                        .stroke(if active {
+                                            Stroke::new(2.0, pal.selected)
+                                        } else {
+                                            Stroke::NONE
+                                        });
+                                if ui.add(btn).clicked() {
+                                    self.numbering_color = rgb;
+                                }
+                            }
+                            ui.color_edit_button_srgb(&mut self.numbering_color);
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        let gap = 4.0_f32;
+                        let third_w = ((ui.available_width() - gap * 2.0) / 3.0).max(60.0);
+                        ui.label(
+                            RichText::new("Shift+클릭 생성 테두리")
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (label, style) in [
+                                ("없음", NumberingStyle::PlainNoBackground),
+                                ("사각", NumberingStyle::BoxedTransparent),
+                                ("원형", NumberingStyle::CircleTransparent),
+                            ] {
+                                let active = self.numbering_create_style == style;
+                                let btn = Button::new(RichText::new(label).size(11.0).color(
+                                    if active {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text
+                                    },
+                                ))
+                                .fill(if active {
+                                    pal.accent
+                                } else {
+                                    pal.surface_subtle
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if active { pal.accent } else { pal.border },
+                                ));
+                                if ui.add_sized(Vec2::new(third_w, 22.0), btn).clicked() {
+                                    self.numbering_create_style = style;
+                                }
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("테두리 색상").size(11.0).color(pal.muted));
+                            ui.add_enabled_ui(!self.numbering_border_match_text, |ui| {
+                                ui.color_edit_button_srgb(&mut self.numbering_border_color);
+                            });
+                            ui.checkbox(&mut self.numbering_border_match_text, "글자색과 동일");
+                        });
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("테두리 적용 ({target_label})"))
+                                    .size(10.5)
+                                    .color(pal.muted),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (label, style) in [
+                                ("사각 테두리", NumberingStyle::BoxedTransparent),
+                                ("원형 테두리", NumberingStyle::CircleTransparent),
+                                ("테두리 제거", NumberingStyle::PlainNoBackground),
+                            ] {
+                                if ui
+                                    .add_enabled(
+                                        !target_ids.is_empty(),
+                                        Button::new(RichText::new(label).size(10.5))
+                                            .min_size(Vec2::new(third_w, 22.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_batch_style = Some(style);
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+
+                // 4. Per-item Color Checkbox & Group Assignment Card
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("색상 · 그룹 지정").strong().size(12.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(&target_label).size(10.5).color(pal.muted),
+                                );
+                            });
+                        });
+                        ui.checkbox(
+                            &mut self.numbering_per_item_color_enabled,
+                            "숫자별 개별 색상 지정",
+                        );
+                        if self.numbering_per_item_color_enabled {
+                            ui.horizontal_wrapped(|ui| {
+                                for (name, rgb) in NUMBERING_COLOR_PRESETS {
+                                    let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    let active = self.numbering_item_color_draft == rgb;
+                                    let btn = Button::new(
+                                        RichText::new(name).size(10.0).color(Color32::WHITE),
+                                    )
+                                    .fill(c)
+                                    .stroke(if active {
+                                        Stroke::new(2.0, pal.selected)
+                                    } else {
+                                        Stroke::NONE
+                                    });
+                                    if ui.add(btn).clicked() {
+                                        self.numbering_item_color_draft = rgb;
+                                    }
+                                }
+                                ui.color_edit_button_srgb(&mut self.numbering_item_color_draft);
+                            });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !target_ids.is_empty(),
+                                        Button::new("개별색 적용").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_batch_color = Some(Some(self.numbering_item_color_draft));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !target_ids.is_empty(),
+                                        Button::new("개별색 해제").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_batch_color = Some(None);
+                                }
+                            });
+                        }
+
+                        ui.add_space(3.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("그룹").size(11.0).color(pal.muted));
+                        let group_keys: Vec<(String, [u8; 3])> = self
+                            .numbering_groups
+                            .iter()
+                            .map(|(k, &v)| (k.clone(), v))
+                            .collect();
+                        ui.horizontal_wrapped(|ui| {
+                            let none_active = self.numbering_active_group.is_none();
+                            if ui.selectable_label(none_active, "없음").clicked() {
+                                self.numbering_active_group = None;
+                            }
+                            for (gname, grgb) in &group_keys {
+                                let cnt = current_items
+                                    .iter()
+                                    .filter(|it| it.group.as_deref() == Some(gname.as_str()))
+                                    .count();
+                                let active =
+                                    self.numbering_active_group.as_deref() == Some(gname.as_str());
+                                let gc = Color32::from_rgb(grgb[0], grgb[1], grgb[2]);
+                                let btn = Button::new(
+                                    RichText::new(format!("{gname} ({cnt})"))
+                                        .size(10.5)
+                                        .color(if active { Color32::WHITE } else { gc }),
+                                )
+                                .fill(if active { gc } else { pal.surface_subtle })
+                                .stroke(Stroke::new(if active { 1.8 } else { 1.0 }, gc));
+                                if ui.add(btn).clicked() {
+                                    self.numbering_active_group = Some(gname.clone());
+                                }
+                            }
+                        });
+                        if let Some(active_name) = self.numbering_active_group.clone() {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(rgb) = self.numbering_groups.get_mut(&active_name) {
+                                    ui.label(RichText::new("그룹색").size(10.5).color(pal.muted));
+                                    ui.color_edit_button_srgb(rgb);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !target_ids.is_empty(),
+                                        Button::new("그룹 지정").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_batch_group = Some(Some(active_name.clone()));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !target_ids.is_empty(),
+                                        Button::new("그룹 해제").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_batch_group = Some(None);
+                                }
+                                if ui.small_button("그룹 체크").clicked() {
+                                    check_group_members = Some(active_name.clone());
+                                }
+                                if ui.small_button("그룹 삭제").clicked() {
+                                    delete_group_name = Some(active_name.clone());
+                                }
+                            });
+                            ui.checkbox(
+                                &mut self.numbering_assign_group_on_create,
+                                format!("Shift+클릭 시 '{active_name}' 자동 지정"),
+                            );
+                        } else if !target_ids.is_empty() && ui.small_button("선택 그룹 해제").clicked()
+                        {
+                            apply_batch_group = Some(None);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut self.numbering_new_group_name)
+                                    .hint_text("새 그룹명...")
+                                    .desired_width((ui.available_width() - 90.0).max(80.0)),
+                            );
+                            ui.color_edit_button_srgb(&mut self.numbering_new_group_color);
+                            if ui.small_button("+ 추가").clicked() {
+                                let trimmed = self.numbering_new_group_name.trim().to_owned();
+                                if !trimmed.is_empty() {
+                                    add_group = Some((trimmed, self.numbering_new_group_color));
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+
+                // Verification panel (6-4, 6-6)
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "검증 ({}건 · 번호 {} / 빈 칸 {})",
+                                    validation.total_items,
+                                    validation.numbered_count,
+                                    validation.empty_count
+                                ))
+                                .strong()
+                                .size(12.0),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("번호 검증 실행").clicked() {
+                                    self.numbering_validation_banner = Some(validation.clone());
+                                    if validation.is_ok() && validation.total_items > 0 {
+                                        self.status_message =
+                                            "넘버링 검증 통과 — 중복·누락 없음".to_owned();
+                                    } else {
+                                        self.status_message = format!(
+                                            "검증 결과: 중복 {}건, 빈 숫자 {}건, 미입력 칸 {}건",
+                                            validation.duplicates.len(),
+                                            validation.missing.len(),
+                                            validation.empty_count
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                        if validation.total_items == 0 {
+                            ui.label(
+                                RichText::new("아직 넘버링 항목이 없습니다.")
+                                    .size(11.0)
+                                    .color(pal.muted),
+                            );
+                        } else if validation.is_ok() {
+                            ui.label(
+                                RichText::new("검증 통과 — 중복 및 중간 빈 숫자 없음")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(pal.confirmed),
+                            );
+                        } else {
+                            if !validation.duplicates.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("중복:")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(pal.danger),
+                                    );
+                                    for &dup in &validation.duplicates {
+                                        let btn = Button::new(
+                                            RichText::new(format!("{dup}"))
+                                                .strong()
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(255, 235, 59)),
+                                        )
+                                        .fill(Color32::from_rgb(220, 38, 38));
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_text("클릭하여 중복 위치로 이동")
+                                            .clicked()
+                                        {
+                                            focus_item_id = current_items
+                                                .iter()
+                                                .find(|it| it.number == Some(dup))
+                                                .map(|it| it.id);
+                                        }
+                                    }
+                                });
+                            }
+                            if !validation.missing.is_empty() {
+                                let sample: Vec<String> = validation
+                                    .missing
+                                    .iter()
+                                    .take(20)
+                                    .map(u32::to_string)
+                                    .collect();
+                                let suffix = if validation.missing.len() > 20 {
+                                    format!(" 외 {}개", validation.missing.len() - 20)
+                                } else {
+                                    String::new()
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "중간 빈 숫자: {}{suffix}",
+                                        sample.join(", ")
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.review),
+                                );
+                            }
+                            if validation.empty_count > 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "미입력 빈 칸: {}개",
+                                        validation.empty_count
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.review),
+                                );
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+
+                // Selection bar above numbering list
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!current_items.is_empty(), Button::new("전체 체크").small())
+                        .clicked()
+                    {
+                        self.checked_numbering_ids = current_items.iter().map(|it| it.id).collect();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.checked_numbering_ids.is_empty(),
+                            Button::new("체크 해제").small(),
+                        )
+                        .clicked()
+                    {
+                        self.checked_numbering_ids.clear();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.checked_numbering_ids.is_empty(),
+                            Button::new(RichText::new("체크 삭제").color(pal.danger)).small(),
+                        )
+                        .clicked()
+                    {
+                        delete_checked = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("체크 {}건", self.checked_numbering_ids.len()))
+                                .size(10.5)
+                                .color(pal.muted),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+
+                // Numbering list with checkbox, color swatch, inline color/group, edit & delete
+                Frame::NONE
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::ZERO)
+                    .show(ui, |ui| {
+                        for item in &current_items {
+                            let is_sel = self.selected_numbering_id == Some(item.id);
+                            let is_dup = item.number.is_some_and(|n| dup_set.contains(&n));
+                            let eff_rgb = resolve_numbering_color(
+                                item,
+                                &self.numbering_groups,
+                                self.numbering_color,
+                            );
+                            let eff_color = Color32::from_rgb(eff_rgb[0], eff_rgb[1], eff_rgb[2]);
+                            let row_bg = if is_dup {
+                                Color32::from_rgb(220, 38, 38)
+                            } else if is_sel {
+                                pal.accent_bg
+                            } else {
+                                pal.card_bg
+                            };
+                            let fg = if is_dup {
+                                Color32::from_rgb(255, 235, 59)
+                            } else {
+                                pal.text
+                            };
+                            ui.push_id(("num_row", item.id), |ui| {
+                                Frame::NONE
+                                    .fill(row_bg)
+                                    .inner_margin(Margin::symmetric(6, 3))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let mut checked =
+                                                self.checked_numbering_ids.contains(&item.id);
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    self.checked_numbering_ids.insert(item.id);
+                                                } else {
+                                                    self.checked_numbering_ids.remove(&item.id);
+                                                }
+                                            }
+                                            let (dot_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(10.0, 10.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(dot_rect, 2.0, eff_color);
+                                            let tag = match item.style {
+                                                NumberingStyle::BoxedTransparent => "사각",
+                                                NumberingStyle::CircleTransparent => "원형",
+                                                NumberingStyle::PlainNoBackground => "없음",
+                                            };
+                                            let num_label = item.number.map_or_else(
+                                                || "빈칸".to_owned(),
+                                                |n| format!("#{n}"),
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    is_sel,
+                                                    RichText::new(format!("{num_label} ({tag})"))
+                                                        .strong()
+                                                        .size(11.0)
+                                                        .color(fg),
+                                                )
+                                                .clicked()
+                                            {
+                                                focus_item_id = Some(item.id);
+                                            }
+                                            if let Some(gname) = item.group.as_deref() {
+                                                let g_col = self
+                                                    .numbering_groups
+                                                    .get(gname)
+                                                    .map_or(eff_color, |rgb| {
+                                                        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                                    });
+                                                Frame::NONE
+                                                    .fill(g_col)
+                                                    .corner_radius(CornerRadius::same(2))
+                                                    .inner_margin(Margin::symmetric(4, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(gname)
+                                                                .size(9.5)
+                                                                .color(Color32::WHITE),
+                                                        );
+                                                    });
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("×").clicked() {
+                                                        del_id = Some(item.id);
+                                                    }
+                                                    let mut val = item.number.unwrap_or(0);
+                                                    if ui
+                                                        .add(
+                                                            DragValue::new(&mut val)
+                                                                .range(0..=9999)
+                                                                .speed(0.2),
+                                                        )
+                                                        .on_hover_text("0 = 빈칸")
+                                                        .changed()
+                                                    {
+                                                        edit_num = Some((
+                                                            item.id,
+                                                            (val > 0).then_some(val),
+                                                        ));
+                                                    }
+                                                    if self.numbering_per_item_color_enabled {
+                                                        if item.custom_color.is_some()
+                                                            && ui
+                                                                .small_button("↺")
+                                                                .on_hover_text(
+                                                                    "개별 색상 해제 (그룹/기본색 복귀)",
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            edit_item_color = Some((item.id, None));
+                                                        }
+                                                        let mut c = eff_rgb;
+                                                        if ui
+                                                            .color_edit_button_srgb(&mut c)
+                                                            .changed()
+                                                        {
+                                                            edit_item_color =
+                                                                Some((item.id, Some(c)));
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                            });
+                        }
+                        if current_items.is_empty() {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("도면에서 Shift+클릭하거나 계측기 칸을 가져오세요.")
+                                    .size(11.0)
+                                    .color(pal.muted),
+                            );
+                        }
+                    });
+            });
+
+        if let Some((gname, grgb)) = add_group {
+            self.numbering_groups.insert(gname.clone(), grgb);
+            self.numbering_active_group = Some(gname.clone());
+            self.numbering_new_group_name.clear();
+            self.status_message = format!("넘버링 그룹 '{gname}' 추가 완료");
+        }
+        if let Some(gname) = check_group_members {
+            self.checked_numbering_ids = current_items
+                .iter()
+                .filter(|it| it.group.as_deref() == Some(gname.as_str()))
+                .map(|it| it.id)
+                .collect();
+            self.status_message = format!(
+                "그룹 '{gname}' {}건 체크 선택",
+                self.checked_numbering_ids.len()
+            );
+        }
+        if let Some(gname) = delete_group_name {
+            self.numbering_groups.remove(&gname);
+            if self.numbering_active_group.as_deref() == Some(gname.as_str()) {
+                self.numbering_active_group = None;
+            }
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx) {
+                for it in list.iter_mut() {
+                    if it.group.as_deref() == Some(gname.as_str()) {
+                        it.group = None;
+                    }
+                }
+            }
+            self.status_message = format!("넘버링 그룹 '{gname}' 삭제됨");
+        }
+        if let Some(color_opt) = apply_batch_color {
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx) {
+                let n = apply_numbering_color_to_ids(list, &target_ids, color_opt);
+                self.status_message = match color_opt {
+                    Some(_) => format!("넘버링 {n}건에 개별 색상 적용"),
+                    None => format!("넘버링 {n}건의 개별 색상 해제"),
+                };
+            }
+        }
+        if let Some(group_opt) = apply_batch_group {
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx) {
+                let n = apply_numbering_group_to_ids(list, &target_ids, group_opt.clone());
+                self.status_message = match group_opt {
+                    Some(g) => format!("넘버링 {n}건을 그룹 '{g}'으로 지정"),
+                    None => format!("넘버링 {n}건의 그룹 지정 해제"),
+                };
+            }
+        }
+        if let Some(style) = apply_batch_style {
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx) {
+                let n = apply_numbering_style_to_ids(list, &target_ids, style);
+                let sname = match style {
+                    NumberingStyle::BoxedTransparent => "사각 테두리",
+                    NumberingStyle::CircleTransparent => "원형 테두리",
+                    NumberingStyle::PlainNoBackground => "테두리 제거",
+                };
+                self.status_message = format!("넘버링 {n}건 → {sname}");
+            }
+        }
+        if let Some((id, c_opt)) = edit_item_color {
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx)
+                && let Some(it) = list.iter_mut().find(|x| x.id == id)
+            {
+                it.custom_color = c_opt;
+            }
+        }
+        if delete_checked {
+            self.push_numbering_undo(page_idx);
+            let removed_ids = self.checked_numbering_ids.clone();
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx) {
+                list.retain(|it| !removed_ids.contains(&it.id));
+            }
+            if self
+                .selected_numbering_id
+                .is_some_and(|sid| removed_ids.contains(&sid))
+            {
+                self.selected_numbering_id = None;
+            }
+            self.checked_numbering_ids.clear();
+            self.status_message =
+                format!("체크된 넘버링 {}건 삭제 (Ctrl+Z 복구)", removed_ids.len());
+        }
+        if let Some(id) = focus_item_id
+            && let Some(item) = current_items.iter().find(|it| it.id == id)
+        {
+            self.selected_numbering_id = Some(id);
+            let (bw, bh) = item.box_rect.map_or((80.0, 50.0), |(x0, y0, x1, y1)| {
+                ((x1 - x0).abs(), (y1 - y0).abs())
+            });
+            self.focus_image_point(item.x, item.y, bw, bh, self.auto_zoom_on_select);
+        }
+        if let Some((id, new_num)) = edit_num {
+            self.push_numbering_undo(page_idx);
+            if let Some(list) = self.numbering_pages.get_mut(&page_idx)
+                && let Some(it) = list.iter_mut().find(|x| x.id == id)
+            {
+                it.number = new_num;
+            }
+        }
+        if let Some(id) = del_id {
+            self.selected_numbering_id = Some(id);
+            self.delete_selected_numbering_item();
+        }
+
+        ui.add_space(6.0);
+        if ui
+            .add_sized(
+                Vec2::new(ui.available_width(), 28.0),
+                Button::new(
+                    RichText::new("넘버링 도면 저장 (PNG + CSV)")
+                        .strong()
+                        .color(pal.accent_text),
+                )
+                .fill(pal.accent),
+            )
+            .clicked()
+        {
+            self.pick_and_export_numbering();
+        }
     }
 
     fn render_right_pages_tab(&mut self, ui: &mut Ui, pal: Palette) {
@@ -4237,6 +5970,7 @@ impl FastOcrApp {
 
         let mut pick_rules = false;
         let mut save_rules = false;
+        let mut approve_rules = false;
         let mut revert_rules = false;
         let mut reset_rules_default = false;
         let mut open_log_dir = false;
@@ -4333,7 +6067,7 @@ impl FastOcrApp {
                     );
                     ui.label(
                         RichText::new(
-                            "아래 값을 수정하고 '저장 및 적용'을 누르면 YAML 파일과 도면 마킹에 즉시 반영됩니다.",
+                            "초안은 판정에 쓰이지 않습니다. FastOCR-Quality 담당자가 아래에서 변경 전후를 검토하고 승인하세요.",
                         )
                         .size(11.5)
                         .color(pal.muted),
@@ -4598,6 +6332,7 @@ impl FastOcrApp {
                     }
 
                     if edited {
+                        self.approval_review=None;
                         self.rule_editor_dirty = true;
                         self.rule_editor_error = None;
                     }
@@ -4605,7 +6340,7 @@ impl FastOcrApp {
                     ui.separator();
                     ui.horizontal(|ui| {
                         let save_btn = Button::new(
-                            RichText::new("저장 및 적용")
+                            RichText::new("품질 승인 검토")
                                 .strong()
                                 .color(pal.accent_text),
                         )
@@ -4620,6 +6355,26 @@ impl FastOcrApp {
                             reset_rules_default = true;
                         }
                     });
+                    if let Some((actor, previous, proposed)) = &self.approval_review {
+                        ui.label(format!("승인 담당자 {actor} · 현재 파일과 저장할 전체 기준서를 확인하세요."));
+                        ui.columns(2, |cols| {
+                            for (col, (heading, text)) in cols.iter_mut()
+                                .zip([("현재 파일", previous), ("저장할 초안", proposed)]) {
+                                col.strong(heading);
+                                ScrollArea::both().id_salt(heading).max_height(200.0)
+                                    .show(col, |ui| { ui.monospace(text); });
+                            }
+                        });
+                        ui.add(TextEdit::singleline(&mut self.approval_reason)
+                            .hint_text("승인 사유 (필수)").char_limit(256).desired_width(f32::INFINITY));
+                        if ui.add_enabled(!self.approval_reason.trim().is_empty() && !self.is_busy(),
+                            Button::new("검토 완료 · 승인 기록 후 저장 및 적용")).clicked() {
+                            approve_rules = true;
+                        }
+                    }
+                    if let Some(err) = &self.rule_editor_error {
+                        ui.colored_label(pal.danger, err);
+                    }
                 }
                 SettingsTab::Learning => {
                     let mut cfg_changed = false;
@@ -4635,7 +6390,7 @@ impl FastOcrApp {
                     );
                     ui.label(
                         RichText::new(
-                            "사용자가 계측기를 수정할 때마다 패턴을 누적 학습해 다음 마킹·재평가에 자동 반영합니다.",
+                            "확정한 일반치수 수정값을 개별 등록합니다. 후보와 기준서가 다르면 검토 대상으로 표시합니다.",
                         )
                         .size(11.5)
                         .color(pal.muted),
@@ -4645,7 +6400,7 @@ impl FastOcrApp {
                     if ui
                         .checkbox(
                             &mut self.learning_store.config.enabled,
-                            "계측기 수정 자동 학습 및 추론 반영 활성화",
+                            "학습 후보 등록 및 불일치 표시 사용 (기본 꺼짐)",
                         )
                         .changed()
                     {
@@ -4653,10 +6408,10 @@ impl FastOcrApp {
                     }
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("유형·공차 일반화 최소 누적:").size(12.0));
+                        ui.label(RichText::new("최소 일치 건수:").size(12.0));
                         let mut min_s = self.learning_store.config.min_samples;
                         if ui
-                            .add(DragValue::new(&mut min_s).range(1..=10).suffix("회"))
+                            .add(DragValue::new(&mut min_s).range(3..=20).suffix("회"))
                             .changed()
                         {
                             self.learning_store.config.min_samples = min_s;
@@ -4667,17 +6422,17 @@ impl FastOcrApp {
                         let mut conf_pct =
                             (self.learning_store.config.min_confidence * 100.0).round() as usize;
                         if ui
-                            .add(DragValue::new(&mut conf_pct).range(50..=100).suffix("%"))
+                            .add(DragValue::new(&mut conf_pct).range(75..=100).suffix("%"))
                             .changed()
                         {
                             self.learning_store.config.min_confidence =
-                                (conf_pct as f64 / 100.0).clamp(0.5, 1.0);
+                                (conf_pct as f64 / 100.0).clamp(0.75, 1.0);
                             cfg_changed = true;
                         }
                     });
                     ui.label(
                         RichText::new(
-                            "동일 원문 치수는 1회 수정부터 즉시 학습되고, 유사 치수 유형·공차 패턴은 위 누적 기준 충족 시 자동 일반화됩니다.",
+                            "동일 원문에도 위 기준을 적용합니다. 승인 전에는 후보가 계측기를 바꾸지 않습니다.",
                         )
                         .size(11.0)
                         .color(pal.muted),
@@ -4696,6 +6451,10 @@ impl FastOcrApp {
                             .size(12.0),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add_enabled(!self.learning_store.samples.is_empty(),Button::new("최근 등록 취소")).clicked(){
+                                self.learning_store.pop_recent(1);
+                                cfg_changed=true;
+                            }
                             if ui
                                 .add_enabled(
                                     !self.learning_store.samples.is_empty(),
@@ -4708,7 +6467,7 @@ impl FastOcrApp {
                             if ui
                                 .add_enabled(
                                     self.session.is_some(),
-                                    Button::new("현재 도면에 반영"),
+                                    Button::new("불일치 재검사"),
                                 )
                                 .clicked()
                             {
@@ -4757,7 +6516,7 @@ impl FastOcrApp {
                                             .size(11.5),
                                         );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.small_button("YAML 규칙에 반영").clicked() {
+                                            if ui.small_button("검토 초안에 추가").clicked() {
                                                 promote_suggestion = Some((
                                                     sug.kind,
                                                     sug.suggested_gauge.clone(),
@@ -4784,7 +6543,7 @@ impl FastOcrApp {
                                     if patterns.is_empty() {
                                         ui.label(
                                             RichText::new(
-                                                "아직 활성화된 학습 패턴이 없습니다. 도면에서 계측기를 변경하면 자동으로 축적됩니다.",
+                                                "확정된 수정값을 개별 등록하면 기준을 충족한 후보가 표시됩니다.",
                                             )
                                             .size(11.5)
                                             .color(pal.muted),
@@ -4860,7 +6619,7 @@ impl FastOcrApp {
                         }
                     } else if clear_learning {
                         self.learning_store.clear();
-                        self.learning_undo_entries.clear();
+
                         self.save_learning_store();
                         self.status_message = "자가 학습 데이터를 모두 초기화했습니다.".to_owned();
                         if self.session.is_some() {
@@ -4886,7 +6645,10 @@ impl FastOcrApp {
                                 note: Some("자가 학습 제안으로 YAML 반영".to_owned()),
                             });
                         }
-                        self.save_and_apply_rule_draft();
+                        self.approval_review=None;
+                        self.rule_editor_dirty=true;
+                        self.rule_editor_error=None;
+                        self.settings_tab=SettingsTab::Rules;
                     } else if apply_learning_now && self.session.is_some() {
                         let cur_rules = self.rules_path.clone();
                         self.reload_rules_from_path(cur_rules);
@@ -5066,6 +6828,147 @@ impl FastOcrApp {
                             self.save_wheel_default_step_pct(DEFAULT_WHEEL_ZOOM_STEP_PCT);
                         }
                     });
+                    ui.separator();
+                    ui.label(
+                        RichText::new("선택 시 자동 확대 배율 (계측기·도면 주변 시야)")
+                            .strong()
+                            .size(12.0),
+                    );
+                    ui.checkbox(&mut self.auto_zoom_on_select, "우측 목록 선택 시 자동 확대 적용");
+                    let prev_focus_pct = self.focus_zoom_pct;
+                    ui.add_enabled(
+                        self.auto_zoom_on_select,
+                        Slider::new(
+                            &mut self.focus_zoom_pct,
+                            MIN_FOCUS_ZOOM_PCT..=MAX_FOCUS_ZOOM_PCT,
+                        )
+                        .step_by(5.0)
+                        .fixed_decimals(0)
+                        .suffix("%"),
+                    );
+                    ui.label(
+                        RichText::new("← 주변 도면 넓게 표시  |  치수·계측기 크게 확대 →")
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, preset) in FOCUS_ZOOM_PRESETS {
+                            let active = (self.focus_zoom_pct - preset).abs() < 0.5;
+                            let btn = Button::new(
+                                RichText::new(format!("{label} {preset:.0}%"))
+                                    .size(11.5)
+                                    .color(if active { pal.accent_text } else { pal.text }),
+                            )
+                            .fill(if active {
+                                pal.accent
+                            } else {
+                                pal.surface_subtle
+                            });
+                            if ui.add_enabled(self.auto_zoom_on_select, btn).clicked() {
+                                self.focus_zoom_pct = preset;
+                            }
+                        }
+                    });
+                    self.focus_zoom_pct = self
+                        .focus_zoom_pct
+                        .clamp(MIN_FOCUS_ZOOM_PCT, MAX_FOCUS_ZOOM_PCT);
+                    if (self.focus_zoom_pct - prev_focus_pct).abs() > 0.1 {
+                        self.loupe_cache = None;
+                        if self.auto_zoom_on_select
+                            && self.session.as_ref().and_then(|s| s.selected_item()).is_some()
+                        {
+                            self.focus_selected_item();
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let auto_state = if self.auto_zoom_on_select {
+                        "켜짐"
+                    } else {
+                        "꺼짐"
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "시작 기본값: {:.0}% · 자동 확대 {auto_state} (저장 파일: gui_settings.json)",
+                            self.default_focus_zoom_pct
+                        ))
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                    ui.horizontal(|ui| {
+                        let cur_pct = self.focus_zoom_pct;
+                        let cur_auto = self.auto_zoom_on_select;
+                        if ui
+                            .button(format!("현재 값({cur_pct:.0}%)을 기본값으로 저장"))
+                            .clicked()
+                        {
+                            self.save_focus_zoom_defaults(cur_pct, cur_auto);
+                        }
+                        let differs =
+                            (self.focus_zoom_pct - self.default_focus_zoom_pct).abs() > 0.5;
+                        if ui.add_enabled(differs, Button::new("기본값 적용")).clicked() {
+                            self.focus_zoom_pct = self.default_focus_zoom_pct;
+                            self.loupe_cache = None;
+                            if self.auto_zoom_on_select
+                                && self.session.as_ref().and_then(|s| s.selected_item()).is_some()
+                            {
+                                self.focus_selected_item();
+                            }
+                        }
+                        if ui.button("초기값 복원 (150%)").clicked() {
+                            self.save_focus_zoom_defaults(DEFAULT_FOCUS_ZOOM_PCT, true);
+                        }
+                    });
+                    ui.separator();
+                    ui.label(
+                        RichText::new("마킹 크기 (배지 · 지시선 · 테두리 · 저장/인쇄 공통)")
+                            .strong()
+                            .size(12.0),
+                    );
+                    let mut m_pct = self.marking_scale * 100.0;
+                    ui.add(
+                        Slider::new(
+                            &mut m_pct,
+                            (MIN_MARKING_SCALE * 100.0)..=(MAX_MARKING_SCALE * 100.0),
+                        )
+                        .step_by(5.0)
+                        .fixed_decimals(0)
+                        .suffix("%"),
+                    );
+                    self.marking_scale =
+                        (m_pct / 100.0).clamp(MIN_MARKING_SCALE, MAX_MARKING_SCALE);
+                    ui.horizontal_wrapped(|ui| {
+                        for preset in MARKING_SCALE_PRESETS {
+                            let active = (self.marking_scale - preset).abs() < 0.01;
+                            let btn = Button::new(
+                                RichText::new(format!("{:.0}%", preset * 100.0))
+                                    .size(11.5)
+                                    .color(if active { pal.accent_text } else { pal.text }),
+                            )
+                            .fill(if active {
+                                pal.accent
+                            } else {
+                                pal.surface_subtle
+                            });
+                            if ui.add(btn).clicked() {
+                                self.marking_scale = preset;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let cur_ms = self.marking_scale;
+                        if ui
+                            .button(format!(
+                                "현재 크기({:.0}%)를 기본값으로 저장",
+                                cur_ms * 100.0
+                            ))
+                            .clicked()
+                        {
+                            self.save_marking_scale_default(cur_ms);
+                        }
+                        if ui.button("초기값 복원 (100%)").clicked() {
+                            self.save_marking_scale_default(DEFAULT_MARKING_SCALE);
+                        }
+                    });
                 }
                 SettingsTab::Logs => {
                     ui.label(RichText::new("진단 로그 (logs/)").strong().size(13.0));
@@ -5146,12 +7049,16 @@ impl FastOcrApp {
         if pick_rules {
             self.pick_and_load_rules();
         } else if save_rules {
-            self.save_and_apply_rule_draft();
+            self.review_rule_draft();
+        } else if approve_rules {
+            self.approve_rule_draft();
         } else if revert_rules {
+            self.approval_review = None;
             self.rule_editor_dirty = false;
             self.rule_editor_error = None;
             self.refresh_settings_cache();
         } else if reset_rules_default {
+            self.approval_review = None;
             self.rule_editor_draft = RuleConfig::default_preset();
             self.rule_editor_dirty = true;
             self.rule_editor_error = None;
@@ -5302,9 +7209,37 @@ impl FastOcrApp {
                     && !add_marking_starting
                     && self.marquee_drag.is_none()
                     && self.add_marking_drag.is_none()
+                    && self.exclusion_drag.is_none()
+                    && self.numbering_drag.is_none()
                     && response.dragged()
                 {
-                    self.pan += response.drag_delta();
+                    let allow_pan = if self.right_panel_tab == RightPanelTab::Numbering {
+                        !shift_down
+                    } else if self.show_exclusion_zones {
+                        let origin = ui.input(|i| i.pointer.press_origin());
+                        origin.is_none_or(|orig| {
+                            self.user_exclusions.get(&page_idx).is_none_or(|list| {
+                                !list.iter().any(|z| {
+                                    let srect = Rect::from_min_max(
+                                        Pos2::new(
+                                            img_rect_hint_x(avail_rect.center().x + self.pan.x, img_dims.0, self.zoom, z.x0),
+                                            img_rect_hint_y(avail_rect.center().y + self.pan.y, img_dims.1, self.zoom, z.y0),
+                                        ),
+                                        Pos2::new(
+                                            img_rect_hint_x(avail_rect.center().x + self.pan.x, img_dims.0, self.zoom, z.x1),
+                                            img_rect_hint_y(avail_rect.center().y + self.pan.y, img_dims.1, self.zoom, z.y1),
+                                        ),
+                                    );
+                                    hit_test_exclusion_handle(orig, srect, 9.0).is_some()
+                                })
+                            })
+                        })
+                    } else {
+                        true
+                    };
+                    if allow_pan {
+                        self.pan += response.drag_delta();
+                    }
                     self.canvas_badge_menu = None;
                 }
 
@@ -5358,10 +7293,11 @@ impl FastOcrApp {
                 }
 
                 let now = ui.ctx().input(|i| i.time);
+                let cur_zoom = self.zoom;
                 let to_screen = |x: f32, y: f32| {
                     Pos2::new(
-                        img_rect.min.x + x * self.zoom,
-                        img_rect.min.y + y * self.zoom,
+                        img_rect.min.x + x * cur_zoom,
+                        img_rect.min.y + y * cur_zoom,
                     )
                 };
 
@@ -5377,6 +7313,423 @@ impl FastOcrApp {
 
                 let mut prepared: Vec<PreparedOverlay> = Vec::new();
                 let mut hit_entries: Vec<(usize, Rect, Rect)> = Vec::new();
+                let numbering_mode = self.right_panel_tab == RightPanelTab::Numbering;
+
+                if numbering_mode {
+                    let img_pos_from_screen = |pos: Pos2| {
+                        (
+                            (pos.x - img_rect.min.x) / self.zoom,
+                            (pos.y - img_rect.min.y) / self.zoom,
+                        )
+                    };
+                    let mut items_snapshot = self
+                        .numbering_pages
+                        .get(&page_idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    let val_report = verify_numbering(&items_snapshot, self.numbering_start_num);
+                    let dup_set: HashSet<u32> = val_report.duplicates.iter().copied().collect();
+                    let img_font_px = numbering_image_font_px(self.numbering_font_size, img_dims.1);
+                    let screen_font_px = (img_font_px * self.zoom).clamp(9.0, 120.0);
+
+                    let mut num_hit_rects: Vec<(usize, Rect)> =
+                        Vec::with_capacity(items_snapshot.len());
+                    for item in &items_snapshot {
+                        let is_dup = item.number.is_some_and(|n| dup_set.contains(&n));
+                        let eff_rgb = resolve_numbering_color(
+                            item,
+                            &self.numbering_groups,
+                            self.numbering_color,
+                        );
+                        let item_text_color =
+                            Color32::from_rgb(eff_rgb[0], eff_rgb[1], eff_rgb[2]);
+                        let item_border_rgb = if self.numbering_border_match_text {
+                            eff_rgb
+                        } else {
+                            self.numbering_border_color
+                        };
+                        let item_border_color = Color32::from_rgb(
+                            item_border_rgb[0],
+                            item_border_rgb[1],
+                            item_border_rgb[2],
+                        );
+                        let label = item.number.map(|n| n.to_string());
+                        let galley = label.as_ref().map(|txt| {
+                            painter.layout_no_wrap(
+                                txt.clone(),
+                                FontId::proportional(screen_font_px),
+                                if is_dup {
+                                    Color32::from_rgb(255, 235, 59)
+                                } else {
+                                    item_text_color
+                                },
+                            )
+                        });
+                        let text_size = galley
+                            .as_ref()
+                            .map_or(Vec2::new(screen_font_px, screen_font_px), |g| g.size());
+                        let border_w = (screen_font_px * 0.06).clamp(1.0, 3.0);
+                        let circle_r = ((text_size.x.max(text_size.y) * 0.5)
+                            + screen_font_px * 0.30)
+                            .max(screen_font_px * 0.72);
+                        let draw_rect = match item.style {
+                            NumberingStyle::BoxedTransparent => {
+                                let pad_x = (screen_font_px * 0.28).max(4.0);
+                                let pad_y = (screen_font_px * 0.16).max(3.0);
+                                let min_w = (text_size.x + pad_x * 2.0).max(screen_font_px * 1.15);
+                                let min_h = (text_size.y + pad_y * 2.0).max(screen_font_px * 1.05);
+                                let mut r = if let Some((rx0, ry0, rx1, ry1)) = item.box_rect {
+                                    Rect::from_min_max(to_screen(rx0, ry0), to_screen(rx1, ry1))
+                                } else {
+                                    Rect::from_center_size(
+                                        to_screen(item.x, item.y),
+                                        Vec2::new(min_w, min_h),
+                                    )
+                                };
+                                if r.width() < min_w || r.height() < min_h {
+                                    r = Rect::from_center_size(
+                                        r.center(),
+                                        Vec2::new(r.width().max(min_w), r.height().max(min_h)),
+                                    );
+                                }
+                                r
+                            }
+                            NumberingStyle::CircleTransparent => Rect::from_center_size(
+                                to_screen(item.x, item.y),
+                                Vec2::splat(circle_r * 2.0),
+                            ),
+                            NumberingStyle::PlainNoBackground => Rect::from_center_size(
+                                to_screen(item.x, item.y),
+                                text_size + Vec2::new(6.0, 4.0),
+                            ),
+                        };
+                        num_hit_rects.push((item.id, draw_rect));
+
+                        if let Some((ax, ay)) = item.anchor {
+                            let a_pt = to_screen(ax, ay);
+                            if item.style == NumberingStyle::BoxedTransparent
+                                && !draw_rect.contains(a_pt)
+                            {
+                                let edge_pt = Pos2::new(
+                                    a_pt.x.clamp(draw_rect.min.x, draw_rect.max.x),
+                                    a_pt.y.clamp(draw_rect.min.y, draw_rect.max.y),
+                                );
+                                painter.line_segment(
+                                    [a_pt, edge_pt],
+                                    Stroke::new(1.2, Color32::from_rgb(30, 30, 30)),
+                                );
+                            } else if item.style == NumberingStyle::CircleTransparent {
+                                let center = draw_rect.center();
+                                let diff = a_pt - center;
+                                let dist = diff.length();
+                                if dist > circle_r + 1.0 {
+                                    let edge_pt = center + diff / dist * circle_r;
+                                    painter.line_segment(
+                                        [a_pt, edge_pt],
+                                        Stroke::new(1.2, Color32::from_rgb(30, 30, 30)),
+                                    );
+                                }
+                            }
+                        }
+                        match item.style {
+                            NumberingStyle::BoxedTransparent => {
+                                if is_dup {
+                                    painter.rect_filled(
+                                        draw_rect,
+                                        CornerRadius::ZERO,
+                                        Color32::from_rgb(220, 38, 38),
+                                    );
+                                }
+                                painter.rect_stroke(
+                                    draw_rect,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(border_w, item_border_color),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            NumberingStyle::CircleTransparent => {
+                                if is_dup {
+                                    painter.circle_filled(
+                                        draw_rect.center(),
+                                        circle_r,
+                                        Color32::from_rgb(220, 38, 38),
+                                    );
+                                }
+                                painter.circle_stroke(
+                                    draw_rect.center(),
+                                    circle_r,
+                                    Stroke::new(border_w, item_border_color),
+                                );
+                            }
+                            NumberingStyle::PlainNoBackground => {
+                                if is_dup {
+                                    painter.rect_filled(
+                                        draw_rect,
+                                        CornerRadius::ZERO,
+                                        Color32::from_rgb(220, 38, 38),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(g) = galley {
+                            let pos = draw_rect.center() - g.size() * 0.5;
+                            let fg = if is_dup {
+                                Color32::from_rgb(255, 235, 59)
+                            } else {
+                                item_text_color
+                            };
+                            painter.galley(pos, g, fg);
+                        }
+                        if self.checked_numbering_ids.contains(&item.id) {
+                            painter.rect_stroke(
+                                draw_rect.expand(4.5),
+                                CornerRadius::same(2),
+                                Stroke::new(1.2, pal.accent),
+                                StrokeKind::Outside,
+                            );
+                        }
+                        if self.selected_numbering_id == Some(item.id) {
+                            painter.rect_stroke(
+                                draw_rect.expand(2.5),
+                                CornerRadius::same(2),
+                                Stroke::new(1.8, pal.selected),
+                                StrokeKind::Outside,
+                            );
+                        }
+                    }
+
+                    // Shift+Click: place a new number with selected border style & optional group
+                    if shift_down
+                        && response.clicked()
+                        && let Some(pos) = response.interact_pointer_pos()
+                        && img_rect.contains(pos)
+                    {
+                        let (ix, iy) = img_pos_from_screen(pos);
+                        self.push_numbering_undo(page_idx);
+                        let id = self.next_numbering_id;
+                        self.next_numbering_id += 1;
+                        let assigned = self.numbering_next_num.max(1);
+                        self.numbering_next_num = assigned.saturating_add(1);
+                        let group = if self.numbering_assign_group_on_create {
+                            self.numbering_active_group.clone()
+                        } else {
+                            None
+                        };
+                        items_snapshot.push(NumberingItem {
+                            id,
+                            x: ix,
+                            y: iy,
+                            box_rect: None,
+                            anchor: None,
+                            number: Some(assigned),
+                            style: self.numbering_create_style,
+                            custom_color: None,
+                            group,
+                        });
+                        self.numbering_pages.insert(page_idx, items_snapshot);
+                        self.selected_numbering_id = Some(id);
+                        self.status_message = format!(
+                            "넘버링 #{assigned} 생성 (다음: {})",
+                            self.numbering_next_num
+                        );
+                    } else if response.drag_started_by(egui::PointerButton::Primary)
+                        && !shift_down
+                        && let Some(origin) = ui
+                            .input(|i| i.pointer.press_origin())
+                            .or_else(|| response.interact_pointer_pos())
+                        && let Some((hit_id, _)) = num_hit_rects
+                            .iter()
+                            .rev()
+                            .find(|(_, r)| r.expand(4.0).contains(origin))
+                            .copied()
+                        && let Some(it) = items_snapshot.iter().find(|x| x.id == hit_id)
+                    {
+                        self.push_numbering_undo(page_idx);
+                        self.selected_numbering_id = Some(hit_id);
+                        self.numbering_drag = Some((hit_id, (it.x, it.y), it.box_rect, origin));
+                    } else if response.clicked()
+                        && !shift_down
+                        && let Some(pos) = response.interact_pointer_pos()
+                    {
+                        let hit_id = num_hit_rects
+                            .iter()
+                            .rev()
+                            .find(|(_, r)| r.expand(4.0).contains(pos))
+                            .map(|(id, _)| *id);
+                        if ctrl_down {
+                            if let Some(id) = hit_id
+                                && !self.checked_numbering_ids.insert(id)
+                            {
+                                self.checked_numbering_ids.remove(&id);
+                            }
+                        } else {
+                            self.selected_numbering_id = hit_id;
+                            if let Some(id) = hit_id
+                                && let Some(it) = items_snapshot.iter().find(|x| x.id == id)
+                            {
+                                let (bw, bh) =
+                                    it.box_rect.map_or((80.0, 50.0), |(x0, y0, x1, y1)| {
+                                        ((x1 - x0).abs(), (y1 - y0).abs())
+                                    });
+                                self.focus_image_point(
+                                    it.x,
+                                    it.y,
+                                    bw,
+                                    bh,
+                                    self.auto_zoom_on_select,
+                                );
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
+
+                    if let Some((drag_id, orig_xy, orig_box, start_scr)) = self.numbering_drag {
+                        if ui.input(|i| i.pointer.primary_down()) {
+                            if let Some(cur) = ui.input(|i| i.pointer.latest_pos()) {
+                                let d = (cur - start_scr) / self.zoom;
+                                if let Some(list) = self.numbering_pages.get_mut(&page_idx)
+                                    && let Some(it) = list.iter_mut().find(|x| x.id == drag_id)
+                                {
+                                    it.x = (orig_xy.0 + d.x).clamp(0.0, img_dims.0);
+                                    it.y = (orig_xy.1 + d.y).clamp(0.0, img_dims.1);
+                                    if let Some((bx0, by0, bx1, by1)) = orig_box {
+                                        it.box_rect = Some((
+                                            (bx0 + d.x).clamp(0.0, img_dims.0),
+                                            (by0 + d.y).clamp(0.0, img_dims.1),
+                                            (bx1 + d.x).clamp(0.0, img_dims.0),
+                                            (by1 + d.y).clamp(0.0, img_dims.1),
+                                        ));
+                                    }
+                                }
+                            }
+                        } else {
+                            self.numbering_drag = None;
+                        }
+                    }
+
+                    // Bottom-right zoom/coordinate HUD
+                    let hud_text = match self.hover_canvas_coords {
+                        Some((cx, cy)) => format!("넘버링 · {:.0}% · {cx}, {cy} px", self.zoom * 100.0),
+                        None => format!("넘버링 · {:.0}%", self.zoom * 100.0),
+                    };
+                    let hud_galley = painter.layout_no_wrap(
+                        hud_text,
+                        FontId::monospace(11.0),
+                        Color32::WHITE,
+                    );
+                    let hud_rect = Rect::from_min_size(
+                        Pos2::new(
+                            avail_rect.max.x - hud_galley.size().x - 24.0,
+                            avail_rect.max.y - hud_galley.size().y - 18.0,
+                        ),
+                        hud_galley.size() + Vec2::new(14.0, 8.0),
+                    );
+                    painter.rect_filled(
+                        hud_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 200),
+                    );
+                    painter.galley(hud_rect.min + Vec2::new(7.0, 4.0), hud_galley, Color32::WHITE);
+                    return;
+                }
+
+                // Draw & interact with user-defined exclusion rectangles (4-1, 4-2)
+                if self.show_exclusion_zones {
+                    let excl_list = self
+                        .user_exclusions
+                        .get(&page_idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    let hover_pos = response.hover_pos();
+                    let mut hovered_excl: Option<(usize, RectDragHandle)> = None;
+                    if let Some(hp) = hover_pos
+                        && self.exclusion_drag.is_none()
+                    {
+                        for z in excl_list.iter().rev() {
+                            let srect =
+                                Rect::from_min_max(to_screen(z.x0, z.y0), to_screen(z.x1, z.y1));
+                            if let Some(handle) = hit_test_exclusion_handle(hp, srect, 9.0) {
+                                hovered_excl = Some((z.id, handle));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((_, handle)) = hovered_excl {
+                        let icon = match handle {
+                            RectDragHandle::Left | RectDragHandle::Right => {
+                                egui::CursorIcon::ResizeHorizontal
+                            }
+                            RectDragHandle::Top | RectDragHandle::Bottom => {
+                                egui::CursorIcon::ResizeVertical
+                            }
+                            RectDragHandle::TopLeft | RectDragHandle::BottomRight => {
+                                egui::CursorIcon::ResizeNwSe
+                            }
+                            RectDragHandle::TopRight | RectDragHandle::BottomLeft => {
+                                egui::CursorIcon::ResizeNeSw
+                            }
+                            RectDragHandle::Move => egui::CursorIcon::Grab,
+                        };
+                        ui.ctx().set_cursor_icon(icon);
+                    }
+                    if self.exclusion_drag.is_none()
+                        && !ctrl_down
+                        && !alt_down
+                        && !shift_down
+                        && response.drag_started_by(egui::PointerButton::Primary)
+                        && let Some(origin) = ui
+                            .input(|i| i.pointer.press_origin())
+                            .or_else(|| response.interact_pointer_pos())
+                    {
+                        for z in excl_list.iter().rev() {
+                            let srect =
+                                Rect::from_min_max(to_screen(z.x0, z.y0), to_screen(z.x1, z.y1));
+                            if let Some(handle) = hit_test_exclusion_handle(origin, srect, 9.0) {
+                                self.selected_exclusion_id = Some(z.id);
+                                self.exclusion_drag = Some((z.id, handle, z.as_tuple(), origin));
+                                self.canvas_badge_menu = None;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((drag_id, handle, orig_box, start_scr)) = self.exclusion_drag {
+                        if ui.input(|i| i.pointer.primary_down()) {
+                            if let Some(cur) = ui.input(|i| i.pointer.latest_pos()) {
+                                let delta_img = (cur - start_scr) / self.zoom;
+                                let next_box = apply_exclusion_drag(
+                                    orig_box,
+                                    handle,
+                                    delta_img,
+                                    img_dims,
+                                    16.0,
+                                );
+                                if let Some(list) = self.user_exclusions.get_mut(&page_idx)
+                                    && let Some(z) = list.iter_mut().find(|r| r.id == drag_id)
+                                {
+                                    z.x0 = next_box.0;
+                                    z.y0 = next_box.1;
+                                    z.x1 = next_box.2;
+                                    z.y1 = next_box.3;
+                                }
+                            }
+                        } else {
+                            self.exclusion_drag = None;
+                        }
+                    }
+                    for z in &excl_list {
+                        let srect =
+                            Rect::from_min_max(to_screen(z.x0, z.y0), to_screen(z.x1, z.y1));
+                        let is_sel = self.selected_exclusion_id == Some(z.id);
+                        let is_hov = hovered_excl.is_some_and(|(id, _)| id == z.id);
+                        paint_exclusion_rect(
+                            &painter,
+                            srect,
+                            &format!("미인식 #{}", z.id),
+                            is_sel,
+                            is_hov,
+                        );
+                    }
+                }
 
                 if let Some(session) = self.session.as_ref()
                     && let Some(page) = session.document.pages.get(page_idx)
@@ -5403,7 +7756,9 @@ impl FastOcrApp {
                         })
                         .collect();
 
-                    let font_size = (13.0 * self.zoom.clamp(0.7, 1.3)).clamp(11.0, 17.5);
+                    let ms = self.marking_scale.clamp(MIN_MARKING_SCALE, MAX_MARKING_SCALE);
+                    let font_size = (13.0 * self.zoom.clamp(0.7, 1.3) * ms).clamp(9.0, 38.0);
+                    let badge_pad = Vec2::new(10.0 * ms, 4.0 * ms);
                     let layout_bounds = img_rect.expand(56.0);
                     let mut placed_badges: Vec<Rect> = Vec::with_capacity(page.items.len());
                     let mut placed_leaders: Vec<(Pos2, Pos2)> =
@@ -5442,7 +7797,7 @@ impl FastOcrApp {
                             FontId::proportional(font_size),
                             Color32::WHITE,
                         );
-                        let badge_size = galley.size() + Vec2::new(10.0, 4.0);
+                        let badge_size = galley.size() + badge_pad;
                         let layout = compute_badge_layout(
                             screen_box,
                             badge_size,
@@ -5451,6 +7806,23 @@ impl FastOcrApp {
                             &dim_obstacles,
                             &placed_badges,
                             &placed_leaders,
+                        );
+                        let br = layout.badge_rect;
+                        let anc = layout.leader_pts.first().copied().unwrap_or(screen_box.center());
+                        self.last_placed_badges.insert(
+                            (page_idx, item.id),
+                            (
+                                (
+                                    (br.min.x - img_rect.min.x) / self.zoom,
+                                    (br.min.y - img_rect.min.y) / self.zoom,
+                                    (br.max.x - img_rect.min.x) / self.zoom,
+                                    (br.max.y - img_rect.min.y) / self.zoom,
+                                ),
+                                (
+                                    (anc.x - img_rect.min.x) / self.zoom,
+                                    (anc.y - img_rect.min.y) / self.zoom,
+                                ),
+                            ),
                         );
                         placed_badges.push(layout.badge_rect);
                         for seg in layout.leader_pts.windows(2) {
@@ -5477,7 +7849,7 @@ impl FastOcrApp {
                                 FontId::proportional(font_size),
                                 Color32::WHITE,
                             );
-                            let badge_size = galley.size() + Vec2::new(10.0, 4.0);
+                            let badge_size = galley.size() + badge_pad;
                             let layout = compute_badge_layout(
                                 screen_box,
                                 badge_size,
@@ -5506,6 +7878,7 @@ impl FastOcrApp {
                 }
 
                 // Handle Alt+Drag manual marking, Ctrl+Drag marquee, and click / right-click badge dropdown.
+                let mut skip_badge_menu_this_frame = false;
                 if add_marking_starting {
                     self.canvas_badge_menu = None;
                     self.marquee_drag = None;
@@ -5534,7 +7907,6 @@ impl FastOcrApp {
                     self.marquee_drag = Some((origin, cur, shift_down));
                 }
 
-                let mut just_added_item_id: Option<usize> = None;
                 if let Some((start, prev_cur)) = self.add_marking_drag {
                     let cur = response
                         .interact_pointer_pos()
@@ -5551,7 +7923,7 @@ impl FastOcrApp {
                         if let Some(img_bbox) =
                             screen_rect_to_image_bbox(srect, img_rect, self.zoom, raw_w, raw_h)
                         {
-                            let rules = RuleEngine::from_yaml_file(&self.rules_path).ok();
+                            let rules = RuleEngine::from_approved_file(&self.rules_path).ok();
                             let engine_ref: Option<&dyn OcrEngine> = self
                                 .cached_engine
                                 .as_ref()
@@ -5577,8 +7949,7 @@ impl FastOcrApp {
                                 self.loupe_cache = None;
                                 self.scroll_list_to_selected = true;
                                 self.right_panel_tab = RightPanelTab::Dimensions;
-                                self.canvas_badge_menu = Some((page_idx, outcome.item_id));
-                                just_added_item_id = Some(outcome.item_id);
+                                self.canvas_badge_menu = None;
                                 ui.ctx().request_repaint();
                                 if let Some(err) = &outcome.ocr_error {
                                     logger::log_warn(&format!(
@@ -5699,6 +8070,14 @@ impl FastOcrApp {
                                 session.select_single_item(Some(hit_id));
                             }
                             self.canvas_badge_menu = Some((page_idx, hit_id));
+                            let (prev_zoom, prev_pan) = (self.zoom, self.pan);
+                            self.focus_item_by_id(page_idx, hit_id, self.auto_zoom_on_select);
+                            if (self.zoom - prev_zoom).abs() > 1e-4
+                                || (self.pan - prev_pan).length() > 0.5
+                            {
+                                skip_badge_menu_this_frame = true;
+                                ui.ctx().request_repaint();
+                            }
                         }
                         self.draft_key = None;
                         self.scroll_list_to_selected = true;
@@ -5732,6 +8111,14 @@ impl FastOcrApp {
                             session.select_single_item(Some(hit_id));
                         }
                         self.canvas_badge_menu = Some((page_idx, hit_id));
+                        let (prev_zoom, prev_pan) = (self.zoom, self.pan);
+                        self.focus_item_by_id(page_idx, hit_id, self.auto_zoom_on_select);
+                        if (self.zoom - prev_zoom).abs() > 1e-4
+                            || (self.pan - prev_pan).length() > 0.5
+                        {
+                            skip_badge_menu_this_frame = true;
+                            ui.ctx().request_repaint();
+                        }
                         self.draft_key = None;
                         self.scroll_list_to_selected = true;
                         self.right_panel_tab = RightPanelTab::Dimensions;
@@ -5792,8 +8179,13 @@ impl FastOcrApp {
                             .is_some()
                         && let Some((bx0, by0, bx1, by1)) = finite_bbox(&sel_item.polygon)
                     {
-                        let focus_screen =
+                        let mut focus_screen =
                             Rect::from_min_max(to_screen(bx0, by0), to_screen(bx1, by1));
+                        if let Some(placed) =
+                            prepared.iter().find(|p| p.item.id == sel_item.id)
+                        {
+                            focus_screen = focus_screen.union(placed.layout.badge_rect);
+                        }
                         paint_spotlight_dim(&painter, img_rect, focus_screen, pal.dim_overlay);
                     }
 
@@ -5837,6 +8229,7 @@ impl FastOcrApp {
                                     false,
                                     is_dimmed,
                                     reveal,
+                                    self.marking_scale,
                                     pal,
                                     &to_screen,
                                 );
@@ -5856,6 +8249,7 @@ impl FastOcrApp {
                             false,
                             false,
                             entry.reveal,
+                            self.marking_scale,
                         );
                     }
                     // Layer 3: Normal pill badges cleanly above all leaders.
@@ -5870,6 +8264,7 @@ impl FastOcrApp {
                             entry.color,
                             false,
                             entry.reveal,
+                            self.marking_scale,
                             pal,
                         );
                     }
@@ -5895,6 +8290,7 @@ impl FastOcrApp {
                                 is_hov,
                                 false,
                                 entry.reveal,
+                                self.marking_scale,
                                 pal,
                                 &to_screen,
                             );
@@ -5905,6 +8301,7 @@ impl FastOcrApp {
                                 is_sel,
                                 is_hov,
                                 entry.reveal,
+                                self.marking_scale,
                             );
                             paint_item_badge(
                                 &painter,
@@ -5913,6 +8310,7 @@ impl FastOcrApp {
                                 entry.color,
                                 is_sel,
                                 entry.reveal,
+                                self.marking_scale,
                                 pal,
                             );
                         }
@@ -6039,8 +8437,14 @@ impl FastOcrApp {
                 }
 
                 // Direct dropdown menu anchored at the clicked canvas marking badge.
-                if let Some((menu_page, anchor_id)) = self.canvas_badge_menu {
+                if !skip_badge_menu_this_frame
+                    && let Some((menu_page, anchor_id)) = self.canvas_badge_menu
+                {
                     let selected_count = self.session.as_ref().map_or(0, |s| s.selected_count());
+                    let anchor_selected = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.is_item_selected(anchor_id));
                     let anchor_badge = hit_entries
                         .iter()
                         .find(|(id, _, _)| *id == anchor_id)
@@ -6050,7 +8454,8 @@ impl FastOcrApp {
                         || self.is_busy()
                         || self.scan_hud.is_some()
                         || selected_count == 0
-                        || (anchor_badge.is_none() && just_added_item_id != Some(anchor_id))
+                        || !anchor_selected
+                        || anchor_badge.is_none()
                     {
                         self.canvas_badge_menu = None;
                     } else if let Some(badge_rect) = anchor_badge {
@@ -6616,6 +9021,40 @@ impl FastOcrApp {
                 }
             }
         }
+
+        if self.post_save_numbering_modal {
+            let mut open = true;
+            let mut choice: Option<bool> = None;
+            egui::Window::new("다음 단계: 넘버링 진행 여부")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label("치수 계측기 저장이 완료되었습니다.");
+                    ui.label(
+                        "계측기 마킹 내용을 지우고 투명 배경 · 검은 테두리 칸으로 변환해 넘버링을 진행할까요?",
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("예, 넘버링 진행").strong().color(pal.accent))
+                            .clicked()
+                        {
+                            choice = Some(true);
+                        }
+                        if ui.button("아니오 (계측기 화면 유지)").clicked() {
+                            choice = Some(false);
+                        }
+                    });
+                });
+            if !open || choice == Some(false) {
+                self.post_save_numbering_modal = false;
+            } else if choice == Some(true) {
+                self.post_save_numbering_modal = false;
+                self.convert_gauge_boxes_to_cleared_numbering();
+            }
+        }
     }
 }
 
@@ -6676,6 +9115,7 @@ fn render_page_for_print(
     page_idx: usize,
     font: Option<&FontFace>,
     include_markings: bool,
+    marking_scale: f32,
 ) -> Result<image::RgbImage, String> {
     let raw = session
         .raw_pages
@@ -6692,7 +9132,10 @@ fn render_page_for_print(
             &raw.raw_image,
             &page_ann.items,
             face,
-            &RenderOptions::default(),
+            &RenderOptions {
+                badge_scale: marking_scale,
+                ..RenderOptions::default()
+            },
         ))
     } else {
         Ok((*raw.raw_image).clone())
@@ -6704,6 +9147,7 @@ fn write_print_job_file(
     font: Option<&FontFace>,
     all_pages: bool,
     include_markings: bool,
+    marking_scale: f32,
     out_dir: &Path,
 ) -> Result<PathBuf, String> {
     if session.raw_pages.is_empty() {
@@ -6721,7 +9165,8 @@ fn write_print_job_file(
     };
     if indices.len() == 1 {
         let path = out_dir.join("fastocr-print-page.png");
-        let img = render_page_for_print(session, indices[0], font, include_markings)?;
+        let img =
+            render_page_for_print(session, indices[0], font, include_markings, marking_scale)?;
         img.save_with_format(&path, ImageFormat::Png)
             .map_err(|e| format!("PNG 저장 실패: {e}"))?;
         Ok(path)
@@ -6730,7 +9175,7 @@ fn write_print_job_file(
         let file = File::create(&path).map_err(|e| format!("TIFF 생성 실패: {e}"))?;
         let mut encoder = TiffEncoder::new(file).map_err(|e| format!("TIFF 인코더 실패: {e}"))?;
         for pidx in indices {
-            let img = render_page_for_print(session, pidx, font, include_markings)?;
+            let img = render_page_for_print(session, pidx, font, include_markings, marking_scale)?;
             let (w, h) = img.dimensions();
             encoder
                 .write_image::<colortype::RGB8>(w, h, img.as_raw())
@@ -7102,6 +9547,15 @@ fn find_gauge_for_key(map: &BTreeMap<String, char>, key: Key) -> Option<&str> {
         .find_map(|(gauge, &ch)| (ch == target).then_some(gauge.as_str()))
 }
 
+fn find_gauge_for_shortcut_char<'a>(
+    map: &'a BTreeMap<String, char>,
+    text: &str,
+) -> Option<&'a str> {
+    let ch = parse_shortcut_char(text)?;
+    map.iter()
+        .find_map(|(gauge, &bound)| (bound == ch).then_some(gauge.as_str()))
+}
+
 fn shortcuts_config_path(rules_path: &Path) -> PathBuf {
     let candidate = rules_path.with_file_name("gauge_shortcuts.json");
     if candidate.as_os_str().is_empty() {
@@ -7121,9 +9575,9 @@ fn gui_settings_path(rules_path: &Path) -> PathBuf {
 }
 
 fn learning_config_path(rules_path: &Path) -> PathBuf {
-    let candidate = rules_path.with_file_name("gauge_learning.json");
+    let candidate = rules_path.with_file_name("gauge_learning_v2.json");
     if candidate.as_os_str().is_empty() {
-        PathBuf::from("gauge_learning.json")
+        PathBuf::from("gauge_learning_v2.json")
     } else {
         candidate
     }
@@ -7162,20 +9616,81 @@ fn count_gauges_from_iter<'a>(
     counts
 }
 
-fn load_default_wheel_zoom_step_pct(path: &Path) -> f32 {
+fn img_rect_hint_x(center_x: f32, img_w: f32, zoom: f32, x: f32) -> f32 {
+    center_x - img_w * zoom * 0.5 + x * zoom
+}
+
+fn img_rect_hint_y(center_y: f32, img_h: f32, zoom: f32, y: f32) -> f32 {
+    center_y - img_h * zoom * 0.5 + y * zoom
+}
+
+fn compute_focus_view(
+    bbox: (f32, f32, f32, f32),
+    img_dims: (f32, f32),
+    canvas_avail: Vec2,
+    focus_zoom_pct: f32,
+    auto_zoom: bool,
+    current_zoom: f32,
+) -> (f32, Vec2) {
+    let (min_x, min_y, max_x, max_y) = bbox;
+    let img_w = img_dims.0.max(1.0);
+    let img_h = img_dims.1.max(1.0);
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+
+    let zoom = if auto_zoom {
+        let avail_w = canvas_avail.x.max(200.0);
+        let avail_h = canvas_avail.y.max(160.0);
+        let fit_zoom = (((avail_w - 28.0).max(100.0) / img_w)
+            .min((avail_h - 28.0).max(100.0) / img_h))
+        .clamp(0.1, 4.0);
+        let desired_pct = if focus_zoom_pct.is_finite() {
+            focus_zoom_pct.clamp(MIN_FOCUS_ZOOM_PCT, MAX_FOCUS_ZOOM_PCT)
+        } else {
+            DEFAULT_FOCUS_ZOOM_PCT
+        };
+        let desired_zoom = desired_pct / 100.0;
+        let box_w = (max_x - min_x).max(60.0);
+        let box_h = (max_y - min_y).max(40.0);
+        let box_fit_zoom = ((avail_w * 0.80) / box_w).min((avail_h * 0.80) / box_h);
+        desired_zoom
+            .min(box_fit_zoom.max(fit_zoom))
+            .clamp(fit_zoom, 4.0)
+    } else {
+        current_zoom.clamp(0.1, 8.0)
+    };
+    let pan = Vec2::new((img_w * 0.5 - cx) * zoom, (img_h * 0.5 - cy) * zoom);
+    (zoom, pan)
+}
+
+fn read_gui_settings_map(path: &Path) -> BTreeMap<String, String> {
     let Ok(file) = fs::File::open(path) else {
-        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
+        return BTreeMap::new();
     };
     let mut bytes = Vec::new();
     if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
-        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
+        return BTreeMap::new();
     }
     let Ok(text) = String::from_utf8(bytes) else {
-        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
+        return BTreeMap::new();
     };
-    let Some(map) = decode_shortcuts_json(&text) else {
-        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
-    };
+    decode_shortcuts_json(&text).unwrap_or_default()
+}
+
+fn write_gui_settings_map(path: &Path, entries: &BTreeMap<String, String>) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("화면 설정 폴더 생성 실패 ({}): {err}", parent.display()))?;
+    }
+    let json = encode_shortcuts_json(entries);
+    fs::write(path, json.as_bytes())
+        .map_err(|err| format!("화면 설정 저장 실패 ({}): {err}", path.display()))
+}
+
+fn load_default_wheel_zoom_step_pct(path: &Path) -> f32 {
+    let map = read_gui_settings_map(path);
     map.get("default_wheel_zoom_step_pct")
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v >= 1.0)
@@ -7190,32 +9705,154 @@ fn save_default_wheel_zoom_step_pct(path: &Path, step_pct: f32) -> Result<(), St
     } else {
         DEFAULT_WHEEL_ZOOM_STEP_PCT
     };
-    let mut entries = fs::File::open(path)
-        .ok()
-        .and_then(|file| {
-            let mut bytes = Vec::new();
-            file.take(64 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .ok()
-                .filter(|_| bytes.len() <= 64 * 1024)?;
-            String::from_utf8(bytes)
-                .ok()
-                .and_then(|text| decode_shortcuts_json(&text))
-        })
-        .unwrap_or_default();
+    let mut entries = read_gui_settings_map(path);
     entries.insert(
         "default_wheel_zoom_step_pct".to_owned(),
         format!("{:.0}", clamped.round()),
     );
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("화면 설정 폴더 생성 실패 ({}): {err}", parent.display()))?;
+    write_gui_settings_map(path, &entries)
+}
+
+fn load_focus_zoom_settings(path: &Path) -> (f32, bool) {
+    let map = read_gui_settings_map(path);
+    let pct = map
+        .get("default_focus_zoom_pct")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(DEFAULT_FOCUS_ZOOM_PCT, |v| {
+            v.clamp(MIN_FOCUS_ZOOM_PCT, MAX_FOCUS_ZOOM_PCT)
+        });
+    let auto_zoom = map
+        .get("auto_zoom_on_select")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_none_or(|s| !matches!(s.as_str(), "false" | "0" | "off"));
+    (pct, auto_zoom)
+}
+
+fn save_focus_zoom_settings(path: &Path, pct: f32, auto_zoom: bool) -> Result<(), String> {
+    let clamped = if pct.is_finite() {
+        pct.clamp(MIN_FOCUS_ZOOM_PCT, MAX_FOCUS_ZOOM_PCT)
+    } else {
+        DEFAULT_FOCUS_ZOOM_PCT
+    };
+    let mut entries = read_gui_settings_map(path);
+    entries.insert("default_focus_zoom_pct".to_owned(), format!("{clamped:.0}"));
+    entries.insert(
+        "auto_zoom_on_select".to_owned(),
+        if auto_zoom { "true" } else { "false" }.to_owned(),
+    );
+    write_gui_settings_map(path, &entries)
+}
+
+fn load_marking_scale(path: &Path) -> f32 {
+    let map = read_gui_settings_map(path);
+    map.get("marking_scale")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(DEFAULT_MARKING_SCALE, |v| {
+            v.clamp(MIN_MARKING_SCALE, MAX_MARKING_SCALE)
+        })
+}
+
+fn save_marking_scale(path: &Path, scale: f32) -> Result<(), String> {
+    let clamped = if scale.is_finite() {
+        scale.clamp(MIN_MARKING_SCALE, MAX_MARKING_SCALE)
+    } else {
+        DEFAULT_MARKING_SCALE
+    };
+    let mut entries = read_gui_settings_map(path);
+    entries.insert("marking_scale".to_owned(), format!("{clamped:.2}"));
+    write_gui_settings_map(path, &entries)
+}
+
+fn load_default_exclusion(path: &Path) -> (Option<(f32, f32, f32, f32)>, bool) {
+    let map = read_gui_settings_map(path);
+    let norm = map.get("default_exclusion_norm").and_then(|s| {
+        let parts: Vec<f32> = s
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .collect();
+        if parts.len() == 4 && parts.iter().all(|v| v.is_finite()) {
+            Some((
+                parts[0].clamp(0.0, 1.0),
+                parts[1].clamp(0.0, 1.0),
+                parts[2].clamp(0.0, 1.0),
+                parts[3].clamp(0.0, 1.0),
+            ))
+        } else {
+            None
+        }
+    });
+    let auto = map
+        .get("auto_apply_default_exclusion")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "true" | "1" | "on"));
+    (norm, auto)
+}
+
+fn save_default_exclusion(
+    path: &Path,
+    norm: Option<(f32, f32, f32, f32)>,
+    auto_apply: bool,
+) -> Result<(), String> {
+    let mut entries = read_gui_settings_map(path);
+    match norm {
+        Some((x0, y0, x1, y1)) => {
+            entries.insert(
+                "default_exclusion_norm".to_owned(),
+                format!(
+                    "{:.4},{:.4},{:.4},{:.4}",
+                    x0.clamp(0.0, 1.0),
+                    y0.clamp(0.0, 1.0),
+                    x1.clamp(0.0, 1.0),
+                    y1.clamp(0.0, 1.0)
+                ),
+            );
+        }
+        None => {
+            entries.remove("default_exclusion_norm");
+        }
     }
-    let json = encode_shortcuts_json(&entries);
-    fs::write(path, json.as_bytes())
-        .map_err(|err| format!("화면 설정 저장 실패 ({}): {err}", path.display()))
+    entries.insert(
+        "auto_apply_default_exclusion".to_owned(),
+        if auto_apply { "true" } else { "false" }.to_owned(),
+    );
+    write_gui_settings_map(path, &entries)
+}
+
+fn load_numbering_style(path: &Path) -> (f32, [u8; 3]) {
+    let map = read_gui_settings_map(path);
+    let font_size = map
+        .get("numbering_font_size")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(DEFAULT_NUMBERING_FONT_SIZE, |v| v.clamp(8.0, 72.0));
+    let color = map
+        .get("numbering_color")
+        .and_then(|s| {
+            let parts: Vec<u8> = s
+                .split(',')
+                .filter_map(|p| p.trim().parse::<u8>().ok())
+                .collect();
+            (parts.len() == 3).then(|| [parts[0], parts[1], parts[2]])
+        })
+        .unwrap_or(DEFAULT_NUMBERING_COLOR);
+    (font_size, color)
+}
+
+fn save_numbering_style(path: &Path, font_size: f32, color: [u8; 3]) -> Result<(), String> {
+    let clamped = if font_size.is_finite() {
+        font_size.clamp(8.0, 72.0)
+    } else {
+        DEFAULT_NUMBERING_FONT_SIZE
+    };
+    let mut entries = read_gui_settings_map(path);
+    entries.insert("numbering_font_size".to_owned(), format!("{clamped:.0}"));
+    entries.insert(
+        "numbering_color".to_owned(),
+        format!("{},{},{}", color[0], color[1], color[2]),
+    );
+    write_gui_settings_map(path, &entries)
 }
 
 fn render_gauge_input_with_presets(
@@ -7362,6 +9999,7 @@ fn render_tolerance_rule_table(
 
 fn format_rule_error_korean(err: &RuleError) -> String {
     match err {
+        RuleError::Quality(msg) => msg.clone(),
         RuleError::EmptyGauge => {
             "계측기 이름이 비어 있거나 대형 치수 계측기가 지정되지 않았습니다.".to_owned()
         }
@@ -7533,6 +10171,9 @@ mod tests {
         assert_eq!(find_gauge_for_key(&map, Key::V), Some("V.C"));
         assert_eq!(find_gauge_for_key(&map, Key::J), Some("줄자"));
         assert_eq!(find_gauge_for_key(&map, Key::M), Some("M.M"));
+        assert_eq!(find_gauge_for_shortcut_char(&map, "3"), Some("3차원"));
+        assert_eq!(find_gauge_for_shortcut_char(&map, "v"), Some("V.C"));
+        assert_eq!(find_gauge_for_shortcut_char(&map, "r"), Some("R.G"));
     }
 
     #[test]
@@ -7607,6 +10248,60 @@ mod tests {
     }
 
     #[test]
+    fn focus_view_scales_monotonically_with_pct_and_respects_auto_zoom() {
+        let bbox = (2000.0, 1500.0, 2240.0, 1590.0);
+        let img = (9921.0, 7015.0);
+        let avail = Vec2::new(1200.0, 900.0);
+
+        let (z_wide, _) = compute_focus_view(bbox, img, avail, 50.0, true, 0.2);
+        let (z_mid, _) = compute_focus_view(bbox, img, avail, 100.0, true, 0.2);
+        let (z_default, _) = compute_focus_view(bbox, img, avail, 150.0, true, 0.2);
+        let (z_close, _) = compute_focus_view(bbox, img, avail, 250.0, true, 0.2);
+        assert!(z_wide < z_mid && z_mid < z_default && z_default < z_close);
+
+        let (z_keep, pan_keep) = compute_focus_view(bbox, img, avail, 150.0, false, 0.75);
+        assert!((z_keep - 0.75).abs() < 1e-5);
+        let cx = (bbox.0 + bbox.2) * 0.5;
+        let cy = (bbox.1 + bbox.3) * 0.5;
+        assert!((pan_keep.x - (img.0 * 0.5 - cx) * 0.75).abs() < 1e-3);
+        assert!((pan_keep.y - (img.1 * 0.5 - cy) * 0.75).abs() < 1e-3);
+    }
+
+    #[test]
+    fn gui_settings_persist_focus_marking_exclusion_and_numbering_style() {
+        let dir = std::env::temp_dir().join(format!("fastocr-focusset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui_settings.json");
+
+        assert_eq!(
+            load_focus_zoom_settings(&path),
+            (DEFAULT_FOCUS_ZOOM_PCT, true)
+        );
+        save_default_wheel_zoom_step_pct(&path, 10.0).unwrap();
+        save_focus_zoom_settings(&path, 200.0, false).unwrap();
+        save_marking_scale(&path, 1.5).unwrap();
+        save_default_exclusion(&path, Some((0.6, 0.7, 0.95, 0.95)), true).unwrap();
+        save_numbering_style(&path, 32.0, [255, 0, 0]).unwrap();
+
+        assert_eq!(load_default_wheel_zoom_step_pct(&path), 10.0);
+        assert_eq!(load_focus_zoom_settings(&path), (200.0, false));
+        assert!((load_marking_scale(&path) - 1.5).abs() < 1e-4);
+        assert_eq!(
+            load_default_exclusion(&path),
+            (Some((0.6, 0.7, 0.95, 0.95)), true)
+        );
+        assert_eq!(load_numbering_style(&path), (32.0, [255, 0, 0]));
+
+        save_focus_zoom_settings(&path, 999.0, true).unwrap();
+        assert_eq!(load_focus_zoom_settings(&path), (MAX_FOCUS_ZOOM_PCT, true));
+        save_focus_zoom_settings(&path, 5.0, true).unwrap();
+        assert_eq!(load_focus_zoom_settings(&path), (MIN_FOCUS_ZOOM_PCT, true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn gauge_visibility_filter_shows_only_checked_gauges() {
         let mut hidden = HashSet::new();
         assert!(gauge_is_visible(&hidden, Some("V.C")));
@@ -7655,7 +10350,7 @@ mod tests {
     fn learning_config_path_and_matched_by_label_work() {
         assert_eq!(
             learning_config_path(Path::new("config/gauge_rules.yaml")),
-            PathBuf::from("config/gauge_learning.json")
+            PathBuf::from("config/gauge_learning_v2.json")
         );
         assert_eq!(
             matched_by_korean(MatchedBy::LearnedFeedback),
@@ -7747,17 +10442,17 @@ mod tests {
             .and_then(Path::parent)
             .unwrap()
             .join("config/gauge_rules.yaml");
-        let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+        let rules = RuleEngine::from_approved_file(&rules_path).unwrap();
         let session =
             ReviewSession::open_unmarked_with_password(&tiff_path, rules_path, &rules, None)
                 .unwrap();
 
         let out_dir = dir.join("print_out");
-        let single = write_print_job_file(&session, None, false, false, &out_dir).unwrap();
+        let single = write_print_job_file(&session, None, false, false, 1.0, &out_dir).unwrap();
         assert!(single.ends_with("fastocr-print-page.png"));
         assert!(single.is_file());
 
-        let multi = write_print_job_file(&session, None, true, false, &out_dir).unwrap();
+        let multi = write_print_job_file(&session, None, true, false, 1.0, &out_dir).unwrap();
         assert!(multi.ends_with("fastocr-print-all.tif"));
         assert!(multi.is_file());
         let decoded = fastocr_preprocess::pages(File::open(&multi).unwrap())

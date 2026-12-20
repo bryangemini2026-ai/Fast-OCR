@@ -443,11 +443,19 @@ fn boxed_critical_dimension_never_selects_tape_measure_at_2mm_general_tolerance(
 }
 
 #[test]
-fn explicit_rules_default_to_tolerance_rules_when_omitted() {
+fn inherited_explicit_rules_cannot_assign_tape() {
     let yaml = "version: 1\ngeneral_tolerance:\n  default_plus_minus: 0.2\n  large_nominal_mm: 300.0\n  large_nominal_gauge: 줄자\ntolerance_rules:\n  - max_plus_minus: 0.5\n    gauge: V.C\n  - max_plus_minus: null\n    gauge: 줄자\n";
     let engine = RuleEngine::from_yaml_str(yaml).unwrap();
     let d = engine.evaluate_page(&[parse_ok("50±5")]);
-    assert_eq!(d[0].gauge.as_deref(), Some("줄자"));
+    assert_eq!(d[0].gauge, None);
+    assert!(d[0].review_reasons.contains(&DecisionReason::UnsafeGauge));
+    assert_eq!(d[0].status, ReviewStatus::NeedsReview);
+    assert_eq!(
+        engine.evaluate_page(&[parse_ok("50±0.2")])[0]
+            .gauge
+            .as_deref(),
+        Some("V.C")
+    );
 }
 
 #[test]
@@ -565,169 +573,299 @@ fn rule_config_rejects_invalid_edits_without_overwriting_disk() {
 }
 
 #[test]
-fn learning_store_learns_exact_callout_and_cancels_on_revert_feedback() {
+fn learning_requires_opt_in_distinct_votes_and_keeps_yaml() {
     let engine = draft_engine();
     let mut store = LearningStore::default();
+    assert!(!store.record_sample(vote(1, "R12", "3차원")));
+    store.config.enabled = true;
+    store.config.min_samples = 1;
+    store.config.min_confidence = 0.1;
+    assert!(store.record_sample(vote(1, "R12", "3차원")));
+    assert!(!store.record_sample(vote(1, "R12", "3차원")));
+    assert!(store.record_sample(vote(2, "R12", "3차원")));
+    let dim = parse_ok("R12");
     let ctx = RuleContext::default();
-    let dim = parse_ok("50.0 ±0.05");
+    let original = engine.evaluate(&dim, &ctx);
+    let mut decision = original.clone();
+    assert!(store.apply_to_decision(&dim, &ctx, &mut decision).is_none());
+    assert_eq!(decision, original);
+    assert!(store.summarize_patterns().is_empty());
+    assert!(store.record_sample(vote(3, "R12", "3차원")));
+    let pred = store.apply_to_decision(&dim, &ctx, &mut decision).unwrap();
+    assert_eq!(pred.tier, LearnedTier::ExactText);
+    assert_eq!(pred.gauge, "3차원");
+    assert_eq!(decision.gauge, original.gauge);
+    assert_eq!(decision.matched_by, MatchedBy::KindRule);
+    assert_eq!(decision.status, ReviewStatus::NeedsReview);
+    assert!(
+        decision
+            .review_reasons
+            .contains(&DecisionReason::LearningSuggestion)
+    );
+    assert!(store.record_sample(vote(4, "R12", "V.C")));
+    assert_eq!(
+        store.suggest_yaml_improvements(&engine.to_config())[0].confidence,
+        0.75
+    );
+    assert!(store.record_sample(vote(5, "R12", "V.C")));
+    assert!(
+        store
+            .suggest_yaml_improvements(&engine.to_config())
+            .is_empty()
+    );
+    assert!(store.summarize_patterns().is_empty());
+}
 
-    let mut d0 = engine.evaluate(&dim, &ctx);
-    assert_eq!(d0.gauge.as_deref(), Some("V.C"));
-    assert_eq!(d0.matched_by, MatchedBy::ToleranceRule);
-
-    // One exact-text user correction immediately overrides identical callout.
-    store.record_sample(FeedbackSample {
-        timestamp_ms: 1,
-        normalized_text: Some("50.0 ±0.05".to_owned()),
+fn vote(id: u64, raw: &str, gauge: &str) -> FeedbackSample {
+    let dim = parse_ok(raw);
+    let d = draft_engine().evaluate(&dim, &RuleContext::default());
+    FeedbackSample {
+        source_id: format!("{id:064x}"),
+        timestamp_ms: id,
+        normalized_text: Some(raw.to_owned()),
         kind: dim.kind,
         nominal: dim.nominal,
-        has_explicit_tolerance: true,
-        applied_tolerance_plus_minus: d0.applied_tolerance_plus_minus,
+        has_explicit_tolerance: dim.tolerance.is_some(),
+        applied_tolerance_plus_minus: d.applied_tolerance_plus_minus,
         is_boxed_critical: false,
-        base_gauge: d0.gauge.clone(),
-        chosen_gauge: "M.M".to_owned(),
-    });
-
-    let pred = store
-        .apply_to_decision(&parse_ok("  50.0  ±0.05 "), &ctx, &mut d0)
-        .expect("exact-text pattern should predict M.M");
-    assert_eq!(pred.tier, LearnedTier::ExactText);
-    assert_eq!(d0.gauge.as_deref(), Some("M.M"));
-    assert_eq!(d0.matched_by, MatchedBy::LearnedFeedback);
-
-    // Reverting back to YAML baseline twice outweighs the older override via recency decay.
-    for ts in [2, 3] {
-        store.record_sample(FeedbackSample {
-            timestamp_ms: ts,
-            normalized_text: Some("50.0 ±0.05".to_owned()),
-            kind: dim.kind,
-            nominal: dim.nominal,
-            has_explicit_tolerance: true,
-            applied_tolerance_plus_minus: Some(0.05),
-            is_boxed_critical: false,
-            base_gauge: Some("V.C".to_owned()),
-            chosen_gauge: "V.C".to_owned(),
-        });
+        base_gauge: d.gauge,
+        chosen_gauge: gauge.to_owned(),
     }
-    let mut d_reverted = engine.evaluate(&dim, &ctx);
-    assert!(
-        store
-            .apply_to_decision(&dim, &ctx, &mut d_reverted)
-            .is_none()
-    );
-    assert_eq!(d_reverted.gauge.as_deref(), Some("V.C"));
 }
 
 #[test]
-fn learning_store_generalizes_feature_buckets_and_never_relaxes_needs_review() {
+fn learning_rejects_risky_samples_and_predictions() {
+    let mut store = LearningStore::default();
+    store.config.enabled = true;
+    for raw in ["50±0.05", "M8×1.25", "020", "일반공차 ±0.5", "R12"] {
+        let mut sample = vote(1, raw, "줄자");
+        sample.is_boxed_critical = raw == "R12";
+        assert!(!store.record_sample(sample), "{raw}");
+    }
+    assert!(!store.record_sample(vote(1, "R12", "R.G")));
+    for (id, raw) in [(1, "Ø20"), (2, "Ø80"), (3, "Ø300")] {
+        assert!(store.record_sample(vote(id, raw, "3차원")));
+    }
     let engine = draft_engine();
-    let mut store = LearningStore::default();
     let ctx = RuleContext::default();
-
-    // Two corrections on Diameter ±0.05 in different nominal ranges teach CoarseFeature rule.
-    for (ts, raw) in [(1, "Ø20 ±0.05"), (2, "Ø80 ±0.05")] {
-        let parsed = parse_ok(raw);
-        let base = engine.evaluate(&parsed, &ctx);
-        store.record_sample(FeedbackSample {
-            timestamp_ms: ts,
-            normalized_text: Some(raw.to_owned()),
-            kind: parsed.kind,
-            nominal: parsed.nominal,
-            has_explicit_tolerance: true,
-            applied_tolerance_plus_minus: base.applied_tolerance_plus_minus,
-            is_boxed_critical: false,
-            base_gauge: base.gauge.clone(),
-            chosen_gauge: "3차원".to_owned(),
-        });
+    let dim = parse_ok("Ø120");
+    let mut decision = engine.evaluate(&dim, &ctx);
+    let hint = store.apply_to_decision(&dim, &ctx, &mut decision).unwrap();
+    assert_eq!(hint.tier, LearnedTier::CoarseFeature);
+    assert_eq!(decision.gauge.as_deref(), Some("V.C"));
+    for (dim, ctx) in [
+        (parse_dimension(Some("Ø120"), Some(0.99), Some(0.55)), ctx),
+        (
+            dim,
+            RuleContext {
+                is_boxed_critical: true,
+                ..ctx
+            },
+        ),
+        (parse_ok("Ø120±0.5"), ctx),
+    ] {
+        let original = engine.evaluate(&dim, &ctx);
+        let mut d = original.clone();
+        assert!(store.apply_to_decision(&dim, &ctx, &mut d).is_none());
+        assert_eq!(d, original);
     }
-
-    // Unseen Diameter ±0.05 generalizes to 3차원 via CoarseFeature, keeping low-confidence NeedsReview intact.
-    let unseen_low_conf = parse_dimension(Some("Ø120 ±0.05"), Some(0.95), Some(0.55));
-    let mut decision = engine.evaluate(&unseen_low_conf, &ctx);
-    assert_eq!(decision.status, ReviewStatus::NeedsReview);
-    let pred = store
-        .apply_to_decision(&unseen_low_conf, &ctx, &mut decision)
-        .expect("feature bucket should generalize across unseen nominals");
-    assert_eq!(pred.tier, LearnedTier::CoarseFeature);
-    assert_eq!(decision.gauge.as_deref(), Some("3차원"));
-    assert_eq!(decision.matched_by, MatchedBy::LearnedFeedback);
-    assert_eq!(decision.status, ReviewStatus::NeedsReview);
-
-    // Unknown kind never generalizes across unrelated texts.
-    for (ts, raw) in [(10, "020"), (11, "030")] {
-        let unk = parse_ok(raw);
-        store.record_sample(FeedbackSample {
-            timestamp_ms: ts,
-            normalized_text: Some(raw.to_owned()),
-            kind: unk.kind,
-            nominal: unk.nominal,
-            has_explicit_tolerance: false,
-            applied_tolerance_plus_minus: None,
-            is_boxed_critical: false,
-            base_gauge: None,
-            chosen_gauge: "V.C".to_owned(),
-        });
-    }
-    let unrelated = parse_ok("040");
-    let mut d_unk = engine.evaluate(&unrelated, &ctx);
-    assert!(
-        store
-            .apply_to_decision(&unrelated, &ctx, &mut d_unk)
-            .is_none()
-    );
 }
 
 #[test]
-fn learning_store_roundtrips_json_undoes_and_suggests_yaml_improvements() {
-    let dir = std::env::temp_dir().join(format!("fastocr-learn-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gauge_learning.json");
-
+fn learning_store_roundtrips_filters_old_schema_and_retracts_candidates() {
+    let path = std::env::temp_dir().join(format!("fastocr-feedback-{}.json", std::process::id()));
     let mut store = LearningStore::default();
-    for (ts, raw) in [(1, "M6×1.0"), (2, "M8×1.25"), (3, "M10×1.5")] {
-        store.record_sample(FeedbackSample {
-            timestamp_ms: ts,
-            normalized_text: Some(raw.to_owned()),
-            kind: Kind::Thread,
-            nominal: Some(8.0),
-            has_explicit_tolerance: false,
-            applied_tolerance_plus_minus: None,
-            is_boxed_critical: false,
-            base_gauge: Some("V.C".to_owned()),
-            chosen_gauge: "나사게이지".to_owned(),
-        });
+    store.config.enabled = true;
+    for (id, raw) in [(1, "R12"), (2, "R8"), (3, "R10")] {
+        assert!(store.record_sample(vote(id, raw, "3차원")));
     }
-
     store.save_file(&path).unwrap();
     let mut loaded = LearningStore::load_file(&path);
     assert_eq!(loaded, store);
-
-    let suggestions = loaded.suggest_yaml_improvements(&RuleConfig::default_preset());
+    let config = RuleConfig::default_preset();
+    let suggestions = loaded.suggest_yaml_improvements(&config);
     assert_eq!(suggestions.len(), 1);
-    assert_eq!(suggestions[0].kind, Kind::Thread);
-    assert_eq!(suggestions[0].current_gauge.as_deref(), Some("V.C"));
-    assert_eq!(suggestions[0].suggested_gauge, "나사게이지");
-    assert_eq!(suggestions[0].support, 3);
+    assert_eq!(suggestions[0].kind, Kind::Radius);
+    assert_eq!(suggestions[0].current_gauge.as_deref(), Some("R.G"));
+    let key = loaded.summarize_patterns()[0].pattern_key.clone();
+    assert!(loaded.remove_pattern(&key) > 0);
+    assert_eq!(loaded.pop_recent(1), 0);
+    store.config.enabled = false;
+    assert!(store.suggest_yaml_improvements(&config).is_empty());
+    store.version = 1;
+    store.save_file(&path).unwrap();
+    assert_eq!(LearningStore::load_file(&path), LearningStore::default());
+    std::fs::remove_file(path).unwrap();
+}
 
-    // pop_recent removes newest sample cleanly, and enabled=false bypasses prediction.
-    assert_eq!(loaded.pop_recent(1), 1);
-    assert_eq!(loaded.samples.len(), 2);
+#[test]
+fn bracketed_values_preserve_text_and_never_set_page_tolerance() {
+    for text in ["[310.0]", "［Ø310.0］"] {
+        let dim = parse_ok(text);
+        assert_eq!(dim.raw_text, Some(text));
+        assert_eq!(dim.nominal, Some(310.0));
+        let d = draft_engine().evaluate_page_with_general_tolerance(&[dim], Some(2.0));
+        assert_eq!(d[0].gauge.as_deref(), Some("V.C"));
+        assert!(d[0].review_reasons.contains(&DecisionReason::BoxedCritical));
+        assert_eq!(d[0].status, ReviewStatus::NeedsReview);
+    }
+    for raw in ["[±2.0]", "[310H7]", "[310.0"] {
+        assert_eq!(parse_ok(raw).kind, Kind::Unknown);
+    }
+}
 
-    let patterns = loaded.summarize_patterns();
-    assert!(!patterns.is_empty());
-    let first_key = patterns[0].pattern_key.clone();
-    assert!(loaded.remove_pattern(&first_key) > 0);
-
-    loaded.config.enabled = false;
-    let engine = draft_engine();
-    let thread_dim = parse_ok("M12×1.75");
-    let mut d = engine.evaluate(&thread_dim, &RuleContext::default());
-    assert!(
-        loaded
-            .apply_to_decision(&thread_dim, &RuleContext::default(), &mut d)
-            .is_none()
+#[test]
+fn protected_dimensions_use_shipped_limits_even_under_site_overrides() {
+    let mut cfg = draft_engine().to_config();
+    cfg.boxed_tolerance_rules.last_mut().unwrap().gauge = "줄자".into();
+    cfg.explicit_tolerance_rules.last_mut().unwrap().gauge = "줄자".into();
+    cfg.kind_rules.push(fastocr_rules::KindRuleConfig {
+        kind: Kind::Length,
+        gauge: "줄자".into(),
+        requires_review: false,
+        note: None,
+    });
+    let engine = RuleEngine::from_config(&cfg).unwrap();
+    for (raw, boxed) in [
+        ("310", true),
+        ("310±2.0", true),
+        ("310±2.0", false),
+        ("Ø100", true),
+    ] {
+        let d = engine.evaluate(
+            &parse_ok(raw),
+            &RuleContext {
+                is_boxed_critical: boxed,
+                ..Default::default()
+            },
+        );
+        assert_eq!(d.gauge, None, "{raw}");
+        assert_eq!(d.status, ReviewStatus::NeedsReview);
+        assert!(d.review_reasons.contains(&DecisionReason::UnsafeGauge));
+    }
+    let safe = draft_engine().evaluate_page_with_options(
+        &[parse_ok("310"), parse_ok("310")],
+        Some(2.0),
+        Some(&[true, false]),
     );
+    assert_eq!(safe[0].gauge.as_deref(), Some("V.C"));
+    assert_eq!(safe[0].status, ReviewStatus::NeedsReview);
+    assert_eq!(safe[1].gauge.as_deref(), Some("줄자"));
+    assert_eq!(safe[1].status, ReviewStatus::Auto);
+}
 
-    let _ = std::fs::remove_dir_all(&dir);
+#[test]
+fn cmm_three_d_is_allowed_on_protected_dimensions_while_tape_stays_blocked() {
+    use fastocr_rules::quality::gauge_allowed;
+    for (kind, boxed, explicit) in [
+        (Kind::Length, true, false),
+        (Kind::Length, true, true),
+        (Kind::Length, false, true),
+        (Kind::Diameter, true, true),
+        (Kind::Thread, false, false),
+        (Kind::GdtFrame, false, false),
+        (Kind::Radius, false, false),
+        (Kind::Chamfer, false, false),
+    ] {
+        assert!(
+            gauge_allowed(kind, boxed, explicit, "3차원"),
+            "3차원 should always be allowed for {kind:?} boxed={boxed} explicit={explicit}"
+        );
+    }
+    for (kind, boxed, explicit) in [
+        (Kind::Length, true, false),
+        (Kind::Length, false, true),
+        (Kind::Thread, false, false),
+        (Kind::GdtFrame, false, false),
+    ] {
+        assert!(
+            !gauge_allowed(kind, boxed, explicit, "줄자"),
+            "줄자 must stay blocked for {kind:?} boxed={boxed} explicit={explicit}"
+        );
+    }
+}
+
+#[test]
+fn tape_measure_is_freely_manual_but_auto_only_allows_tolerance_at_least_2mm() {
+    use fastocr_rules::quality::{auto_gauge_allowed, manual_gauge_allowed};
+    // Manual selection allows both 3차원 and 줄자 on every dimension kind/protection state.
+    for (kind, boxed, explicit) in [
+        (Kind::Length, true, false),
+        (Kind::Length, true, true),
+        (Kind::Length, false, true),
+        (Kind::Diameter, true, true),
+        (Kind::Thread, false, false),
+        (Kind::GdtFrame, false, false),
+        (Kind::Radius, false, false),
+        (Kind::Chamfer, false, false),
+    ] {
+        assert!(manual_gauge_allowed(kind, boxed, explicit, "줄자"));
+        assert!(manual_gauge_allowed(kind, boxed, explicit, "3차원"));
+    }
+    // Malformed strings remain blocked on protected dimensions.
+    assert!(!manual_gauge_allowed(Kind::Length, true, false, " 줄 자 "));
+
+    // Auto selection blocks 줄자 whenever applied tolerance < 2.0 or protected/non-linear kind.
+    assert!(!auto_gauge_allowed(
+        Kind::Length,
+        false,
+        false,
+        Some(0.5),
+        "줄자"
+    ));
+    assert!(!auto_gauge_allowed(
+        Kind::Length,
+        false,
+        false,
+        Some(1.99),
+        "줄자"
+    ));
+    assert!(auto_gauge_allowed(
+        Kind::Length,
+        false,
+        false,
+        Some(2.0),
+        "줄자"
+    ));
+    assert!(auto_gauge_allowed(
+        Kind::Diameter,
+        false,
+        false,
+        Some(3.0),
+        "줄자"
+    ));
+    assert!(!auto_gauge_allowed(
+        Kind::Length,
+        true,
+        false,
+        Some(2.0),
+        "줄자"
+    ));
+    assert!(!auto_gauge_allowed(
+        Kind::Length,
+        false,
+        true,
+        Some(2.0),
+        "줄자"
+    ));
+    assert!(!auto_gauge_allowed(
+        Kind::Radius,
+        false,
+        false,
+        Some(2.0),
+        "줄자"
+    ));
+
+    // Custom YAML assigning 줄자 to ±0.5 must be rejected by RuleEngine::evaluate.
+    let mut cfg = draft_engine().to_config();
+    cfg.tolerance_rules[1].gauge = "줄자".into();
+    let custom = RuleEngine::from_config(&cfg).unwrap();
+    let d = custom.evaluate_page_with_general_tolerance(&[parse_ok("50.0")], Some(0.5));
+    assert_eq!(d[0].gauge, None);
+    assert_eq!(d[0].status, ReviewStatus::NeedsReview);
+    assert!(d[0].review_reasons.contains(&DecisionReason::UnsafeGauge));
+
+    let d_ok = custom.evaluate_page_with_general_tolerance(&[parse_ok("50.0")], Some(2.0));
+    assert_eq!(d_ok[0].gauge.as_deref(), Some("줄자"));
+    assert_eq!(d_ok[0].status, ReviewStatus::Auto);
 }

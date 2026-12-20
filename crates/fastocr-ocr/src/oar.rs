@@ -93,15 +93,19 @@ impl OarEngine {
 
         let det_config = TextDetectionConfig::default()
             .with_score_threshold(0.3)
-            .with_box_threshold(0.55)
+            .with_box_threshold(0.48)
             .with_unclip_ratio(1.5)
             .with_max_candidates(3000)
             .with_limit_side_len(64)
             .with_limit_type(LimitType::Min)
-            .with_max_side_len(4000);
+            .with_max_side_len(5760);
         let detector = TextDetectionPredictor::builder()
             .with_config(det_config)
-            .tiling(DetectionTiling::default())
+            .tiling(
+                DetectionTiling::default()
+                    .with_window(1280)
+                    .with_overlap(256),
+            )
             .build(ModelSource::from(det_bytes))
             .map_err(init_error)?;
 
@@ -801,6 +805,259 @@ fn verify_slashed_diameter_glyphs(text: &str, crop: &RgbImage) -> String {
     out.into_iter().collect()
 }
 
+fn parse_clean_nominal_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits = trimmed
+        .strip_prefix(['Ø', 'ø', '⌀', '∅', 'Φ', 'φ', 'ϕ', 'R', 'r', 'C', 'c'])
+        .unwrap_or(trimmed)
+        .trim_start();
+    if digits.is_empty()
+        || digits.starts_with('.')
+        || digits.ends_with('.')
+        || digits.bytes().filter(|&b| b == b'.').count() > 1
+        || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let val = digits.parse::<f64>().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_deviation_text(text: &str) -> Option<(String, f64)> {
+    let normalized = text.trim().replace('−', "-").replace(['O', 'o'], "0");
+    if normalized.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = normalized.strip_prefix('+') {
+        (Some('+'), r.trim_start())
+    } else if let Some(r) = normalized.strip_prefix('-') {
+        (Some('-'), r.trim_start())
+    } else {
+        (None, normalized.as_str())
+    };
+    if rest.is_empty()
+        || rest.ends_with('.')
+        || rest.bytes().filter(|&b| b == b'.').count() > 1
+        || !rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let mag = rest.parse::<f64>().ok()?;
+    if !mag.is_finite() {
+        return None;
+    }
+    if sign.is_none() && mag != 0.0 {
+        return None;
+    }
+    if mag == 0.0 {
+        Some((rest.to_owned(), 0.0))
+    } else if sign == Some('-') {
+        Some((format!("-{rest}"), -mag))
+    } else {
+        Some((format!("+{rest}"), mag))
+    }
+}
+
+fn needs_stacked_tolerance_split(text: &str, conf: f32, cw: u32, ch: u32) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('±') || trimmed.contains('/') {
+        return false;
+    }
+    let first_ok = trimmed.chars().next().is_some_and(|c| {
+        c.is_ascii_digit() || matches!(c, 'Ø' | 'ø' | '⌀' | '∅' | 'Φ' | 'φ' | 'ϕ' | 'R' | 'C')
+    });
+    if !first_ok {
+        return false;
+    }
+    let dot_count = trimmed.bytes().filter(|&b| b == b'.').count();
+    let has_sign = trimmed.contains(['-', '+', '−']);
+    if dot_count >= 2 || has_sign {
+        return true;
+    }
+    let inner_w = cw.saturating_sub(2 * CROP_BORDER_PX).max(1) as f32;
+    let inner_h = ch.saturating_sub(2 * CROP_BORDER_PX).max(1) as f32;
+    conf < 0.90 && (inner_w / inner_h) >= 1.6
+}
+
+fn crop_tight_padded(
+    crop: &RgbImage,
+    luma: &[u8],
+    w: usize,
+    threshold: u8,
+    bounds: (usize, usize, usize, usize),
+) -> Option<RgbImage> {
+    let (x0, y0, x1, y1) = bounds;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (mut mx0, mut mx1, mut my0, mut my1) = (x1, x0, y1, y0);
+    let mut found = false;
+    for y in y0..y1 {
+        let row = &luma[y * w..(y + 1) * w];
+        for (x, &g) in row.iter().enumerate().take(x1).skip(x0) {
+            if g <= threshold {
+                found = true;
+                mx0 = mx0.min(x);
+                mx1 = mx1.max(x + 1);
+                my0 = my0.min(y);
+                my1 = my1.max(y + 1);
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let (img_w, img_h) = crop.dimensions();
+    let rx0 = mx0.saturating_sub(2) as u32;
+    let ry0 = my0.saturating_sub(2) as u32;
+    let rx1 = (mx1 + 2).min(img_w as usize) as u32;
+    let ry1 = (my1 + 2).min(img_h as usize) as u32;
+    let rw = rx1.saturating_sub(rx0);
+    let rh = ry1.saturating_sub(ry0);
+    if rw < 3 || rh < 3 {
+        return None;
+    }
+    let sub = imageops::crop_imm(crop, rx0, ry0, rw, rh).to_image();
+    Some(pad_border(&sub, CROP_BORDER_PX))
+}
+
+fn split_stacked_tolerance_crop(crop: &RgbImage) -> Option<(RgbImage, RgbImage, RgbImage)> {
+    let (w_u32, h_u32) = crop.dimensions();
+    if w_u32 < 48 || h_u32 < 22 {
+        return None;
+    }
+    let (luma, threshold, _) = to_luma_and_threshold(crop)?;
+    let w = w_u32 as usize;
+    let h = h_u32 as usize;
+
+    let mut col_cnt = vec![0usize; w];
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (w, 0usize, h, 0usize);
+    for y in 0..h {
+        let row = &luma[y * w..(y + 1) * w];
+        for (x, &g) in row.iter().enumerate() {
+            if g <= threshold {
+                col_cnt[x] += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    let ink_w = max_x - min_x + 1;
+    let ink_h = max_y - min_y + 1;
+    if ink_w < 36 || ink_h < 18 {
+        return None;
+    }
+
+    let x_lo = min_x + (ink_w * 35) / 100;
+    let x_hi = min_x + (ink_w * 80) / 100;
+    let mut best_split_x: Option<(usize, usize, usize)> = None; // (col_cnt, dist_from_pref, sx)
+    let pref_x = min_x + (ink_w * 62) / 100;
+
+    for sx in x_lo..=x_hi {
+        let right_w = max_x + 1 - sx;
+        if right_w < 10 {
+            continue;
+        }
+        // Left half must have tall vertical span (>= 55% of ink_h)
+        let (mut l_top, mut l_bot) = (h, 0usize);
+        for y in min_y..=max_y {
+            let row = &luma[y * w..(y + 1) * w];
+            if row[min_x..sx].iter().any(|&g| g <= threshold) {
+                l_top = l_top.min(y);
+                l_bot = l_bot.max(y);
+            }
+        }
+        if l_bot <= l_top || (l_bot - l_top + 1) * 100 < ink_h * 55 {
+            continue;
+        }
+        // Require a horizontal gap splitting right half into two distinct tolerance lines
+        let mut r_row_cnt = vec![0usize; ink_h];
+        for (ry, y) in (min_y..=max_y).enumerate() {
+            let row = &luma[y * w..(y + 1) * w];
+            r_row_cnt[ry] = row[sx..=max_x].iter().filter(|&&g| g <= threshold).count();
+        }
+        let y_lo = (ink_h * 28) / 100;
+        let y_hi = (ink_h * 72) / 100;
+        let Some((rel_sy, &min_r)) = r_row_cnt
+            .iter()
+            .enumerate()
+            .skip(y_lo)
+            .take(y_hi.saturating_sub(y_lo) + 1)
+            .min_by_key(|&(_, &c)| c)
+        else {
+            continue;
+        };
+        if min_r > 1 {
+            continue;
+        }
+        let up_active: Vec<usize> = r_row_cnt[..rel_sy]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c > 0).then_some(i))
+            .collect();
+        let lo_active: Vec<usize> = r_row_cnt[rel_sy + 1..]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c > 0).then_some(rel_sy + 1 + i))
+            .collect();
+        let (Some(&u0), Some(&u1), Some(&d0), Some(&d1)) = (
+            up_active.first(),
+            up_active.last(),
+            lo_active.first(),
+            lo_active.last(),
+        ) else {
+            continue;
+        };
+        let u_h = u1 - u0 + 1;
+        let d_h = d1 - d0 + 1;
+        if u_h < 5 || d_h < 5 || u_h * 100 > ink_h * 58 || d_h * 100 > ink_h * 58 {
+            continue;
+        }
+        let score = (col_cnt[sx], sx.abs_diff(pref_x), sx);
+        if best_split_x.is_none_or(|prev| score < prev) {
+            best_split_x = Some(score);
+        }
+    }
+
+    let (_, _, sx) = best_split_x?;
+    let mut r_row_cnt = vec![0usize; ink_h];
+    for (ry, y) in (min_y..=max_y).enumerate() {
+        let row = &luma[y * w..(y + 1) * w];
+        r_row_cnt[ry] = row[sx..=max_x].iter().filter(|&&g| g <= threshold).count();
+    }
+    let y_lo = (ink_h * 28) / 100;
+    let y_hi = (ink_h * 72) / 100;
+    let (rel_sy, _) = r_row_cnt
+        .iter()
+        .enumerate()
+        .skip(y_lo)
+        .take(y_hi.saturating_sub(y_lo) + 1)
+        .min_by_key(|&(_, &c)| c)?;
+    let split_y = min_y + rel_sy;
+
+    let nom_crop = crop_tight_padded(crop, &luma, w, threshold, (min_x, min_y, sx, max_y + 1))?;
+    let up_crop = crop_tight_padded(crop, &luma, w, threshold, (sx, min_y, max_x + 1, split_y))?;
+    let lo_crop = crop_tight_padded(
+        crop,
+        &luma,
+        w,
+        threshold,
+        (sx, split_y + 1, max_x + 1, max_y + 1),
+    )?;
+    Some((nom_crop, up_crop, lo_crop))
+}
+
 fn polygon_scan_key(points: &[OarPoint]) -> (i32, i32) {
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
@@ -1017,6 +1274,46 @@ impl OarEngine {
         // Phase 4: pixel-topology verification for slashed diameter glyphs (Ø / ø).
         for idx in 0..count {
             best_text[idx] = verify_slashed_diameter_glyphs(&best_text[idx], &best_crop[idx]);
+        }
+
+        // Phase 4b: recover stacked asymmetric tolerances inside Wide single-box crops.
+        let mut split_meta: Vec<usize> = Vec::new();
+        let mut split_crops: Vec<Arc<RgbImage>> = Vec::new();
+        for (idx, (_, kind)) in items.iter().enumerate() {
+            if *kind != OrientationKind::Wide {
+                continue;
+            }
+            let (cw, ch) = best_crop[idx].dimensions();
+            if needs_stacked_tolerance_split(&best_text[idx], best_conf[idx], cw, ch)
+                && let Some((nom_c, up_c, lo_c)) = split_stacked_tolerance_crop(&best_crop[idx])
+            {
+                split_meta.push(idx);
+                split_crops.push(Arc::new(nom_c));
+                split_crops.push(Arc::new(up_c));
+                split_crops.push(Arc::new(lo_c));
+            }
+        }
+        if !split_crops.is_empty() {
+            let split_results = recognize_batch(&self.recognizer, &split_crops)?;
+            for (meta_i, &idx) in split_meta.iter().enumerate() {
+                let base = meta_i * 3;
+                if let (Some((nom_t, nom_c)), Some((up_t, up_c)), Some((lo_t, lo_c))) = (
+                    split_results.get(base),
+                    split_results.get(base + 1),
+                    split_results.get(base + 2),
+                ) {
+                    let min_c = nom_c.min(*up_c).min(*lo_c);
+                    if min_c >= 0.65
+                        && let Some(nom_clean) = parse_clean_nominal_text(nom_t)
+                        && let Some((up_clean, up_val)) = parse_deviation_text(up_t)
+                        && let Some((lo_clean, lo_val)) = parse_deviation_text(lo_t)
+                        && lo_val < up_val
+                    {
+                        best_text[idx] = format!("{nom_clean} {up_clean}/{lo_clean}");
+                        best_conf[idx] = min_c;
+                    }
+                }
+            }
         }
 
         Ok((0..count)
@@ -1375,5 +1672,30 @@ mod tests {
         let k_top_left = polygon_scan_key(&box_at(20.0, 10.0));
         assert!(k_top_left < k_top_right);
         assert!(k_top_right < k_low);
+    }
+
+    #[test]
+    fn split_stacked_tolerance_crop_detects_stacked_and_ignores_single_line() {
+        let white = Rgb([255, 255, 255]);
+        let black = Rgb([10, 10, 10]);
+        let draw_block = |img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    img.put_pixel(x, y, black);
+                }
+            }
+        };
+
+        // Synthetic stacked crop: tall nominal on left, two distinct stacked lines on right.
+        let mut stacked = RgbImage::from_pixel(120, 48, white);
+        draw_block(&mut stacked, 10, 8, 52, 40);
+        draw_block(&mut stacked, 62, 8, 104, 20);
+        draw_block(&mut stacked, 62, 28, 104, 40);
+        assert!(split_stacked_tolerance_crop(&stacked).is_some());
+
+        // Single-line negative control -> None.
+        let mut single = RgbImage::from_pixel(120, 48, white);
+        draw_block(&mut single, 10, 12, 104, 36);
+        assert!(split_stacked_tolerance_crop(&single).is_none());
     }
 }

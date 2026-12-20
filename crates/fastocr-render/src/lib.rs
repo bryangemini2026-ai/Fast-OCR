@@ -14,9 +14,12 @@ use fastocr_rules::{Decision, DecisionReason, MatchedBy, ReviewStatus};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use export::{CSV_HEADERS, write_csv, write_csv_file};
+pub use export::{CSV_HEADERS, write_csv, write_csv_file, write_numbering_csv_file};
 pub use font::{FontFace, read_system_malgun_bytes, system_malgun_path};
-pub use overlay::{RenderOptions, gauge_rgb, render_page_overlay};
+pub use overlay::{
+    NumberingOverlayItem, NumberingRenderOptions, NumberingStyle, RenderOptions, gauge_rgb,
+    render_numbering_overlay, render_page_overlay,
+};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const ADVISORY_NOTICE: &str =
