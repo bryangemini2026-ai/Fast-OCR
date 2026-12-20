@@ -1,5 +1,7 @@
 //! Engine-neutral recognition of RGB images and display-oriented TIFF pages.
+mod drawing;
 mod oar;
+pub use drawing::{analyze_regions, keep_dimension, parse_drawing_region};
 
 use fastocr_preprocess::{PageError, pages};
 use image::RgbImage;
@@ -402,7 +404,8 @@ pub fn is_non_dimension_cad_graphic(
         return true;
     }
 
-    has_solid_section_arrow(image, x0, y0, x1, y1) || has_circled_balloon(image, x0, y0, x1, y1)
+    has_solid_section_arrow(image, x0, y0, x1, y1)
+        || (has_circled_balloon(image, x0, y0, x1, y1) && enclosing_cell(image, polygon).is_none())
 }
 
 /// Returns `true` when OCR text is explicitly wrapped in critical-dimension brackets (`[310.0]`
@@ -427,18 +430,24 @@ pub fn is_boxed_critical_dimension(
     polygon: &[Point],
     raw_text: Option<&str>,
 ) -> bool {
-    if is_bracketed_critical_text(raw_text) {
-        return true;
-    }
+    is_bracketed_critical_text(raw_text) || enclosing_cell(image, polygon).is_some()
+}
 
+#[derive(Clone, Copy)]
+struct Cell {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+fn enclosing_cell(image: &RgbImage, polygon: &[Point]) -> Option<Cell> {
     let (img_w, img_h) = image.dimensions();
-    let Some((x0, y0, x1, y1)) = polygon_clamped_bbox(polygon, img_w, img_h) else {
-        return false;
-    };
+    let (x0, y0, x1, y1) = polygon_clamped_bbox(polygon, img_w, img_h)?;
     let bw = x1.saturating_sub(x0);
     let bh = y1.saturating_sub(y0);
     if bw < 12 || bh < 12 {
-        return false;
+        return None;
     }
 
     let pad = 4_u32.max(((bw.min(bh) as f32) * 0.50).round() as u32);
@@ -449,7 +458,7 @@ pub fn is_boxed_critical_dimension(
     let cw = cx1.saturating_sub(cx0) as usize;
     let ch = cy1.saturating_sub(cy0) as usize;
     if cw < 16 || ch < 16 || u64::from(cw as u32) * u64::from(ch as u32) > 500_000 {
-        return false;
+        return None;
     }
 
     let mut dark = vec![false; cw * ch];
@@ -523,7 +532,7 @@ pub fn is_boxed_critical_dimension(
     let mid_x0 = (lx0 + (bw_us * 12) / 100).min(cw - 1);
     let mid_x1 = lx1.saturating_sub((bw_us * 12) / 100).min(cw - 1);
     if mid_x1 <= mid_x0 {
-        return false;
+        return None;
     }
 
     let min_half_h = ((bh as f32 * 0.18).round() as usize).max(4);
@@ -538,7 +547,7 @@ pub fn is_boxed_critical_dimension(
         .filter(|&y| h_cov(y, mid_x0, mid_x1) >= 0.84)
         .collect();
     if top_ys.is_empty() || bot_ys.is_empty() {
-        return false;
+        return None;
     }
 
     let min_fh = ((bh as f32 * 0.45).round() as usize).max(10);
@@ -562,7 +571,12 @@ pub fn is_boxed_critical_dimension(
             let mut best_lc = 0.0_f32;
             for x in 0..=left_end {
                 let c = v_cov(x, ty, by);
-                if c > best_lc {
+                // An unrelated extension line can have the same coverage.
+                // Break ties toward the text boundary, not the search margin.
+                if c > best_lc
+                    || (c == best_lc
+                        && best_lx.is_some_and(|old: usize| x.abs_diff(lx0) < old.abs_diff(lx0)))
+                {
                     best_lc = c;
                     best_lx = Some(x);
                 }
@@ -575,7 +589,10 @@ pub fn is_boxed_critical_dimension(
             let mut best_rc = 0.0_f32;
             for x in right_start..cw {
                 let c = v_cov(x, ty, by);
-                if c > best_rc {
+                if c > best_rc
+                    || (c == best_rc
+                        && best_rx.is_some_and(|old: usize| x.abs_diff(lx1) < old.abs_diff(lx1)))
+                {
                     best_rc = c;
                     best_rx = Some(x);
                 }
@@ -614,11 +631,16 @@ pub fn is_boxed_critical_dimension(
                 }
             }
 
-            return true;
+            return Some(Cell {
+                left: cx0 + lx as u32,
+                top: cy0 + ty as u32,
+                right: cx0 + rx as u32,
+                bottom: cy0 + by as u32,
+            });
         }
     }
 
-    false
+    None
 }
 
 fn polygon_clamped_bbox(polygon: &[Point], img_w: u32, img_h: u32) -> Option<(u32, u32, u32, u32)> {

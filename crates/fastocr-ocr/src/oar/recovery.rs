@@ -1,0 +1,288 @@
+//! Re-read ambiguous small CAD labels from the unrotated source. Never infer
+//! a dimension from its neighbors or assign a gauge here.
+use super::*;
+use crate::{enclosing_cell, polygon_clamped_bbox};
+
+type Rect = (u32, u32, u32, u32);
+
+fn crop(image: &RgbImage, (x0, y0, x1, y1): Rect) -> RgbImage {
+    imageops::crop_imm(image, x0, y0, x1 - x0, y1 - y0).to_image()
+}
+
+// The OCR orientation classifier may prefer 180 degrees on isolated digits.
+// In drawing coordinates a 6 has its loop below the center (right on vertical
+// dimensions read bottom-to-top). A 9 has it above. Reject open or double loops.
+fn loop_digit(image: &RgbImage) -> Option<(&'static str, bool)> {
+    let (luma, level, _) = to_luma_and_threshold(image)?;
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let glyph = extract_ink_clusters(&luma, w, h, level)
+        .into_iter()
+        .max_by_key(|c| c.width() * c.height())?;
+    let (gw, gh) = (glyph.width(), glyph.height());
+    let (short, long) = (gw.min(gh), gw.max(gh));
+    if short < 5 || long * 2 < w.max(h) || short * 10 > long * 9 || short * 3 < long {
+        return None;
+    }
+    let (holes, _) = glyph_cavities(&luma, w, glyph, level);
+    let hole = holes.first()?;
+    if hole.area * 18 < gw * gh || holes.get(1).is_some_and(|other| other.area * 8 > hole.area) {
+        return None;
+    }
+    let vertical = gw > gh;
+    let offset = (if vertical { hole.cx } else { hole.cy }) / (long - 1) as f32;
+    if (0.58..=0.82).contains(&offset) {
+        Some(("6", vertical))
+    } else if (0.18..=0.42).contains(&offset) {
+        Some(("9", vertical))
+    } else {
+        None
+    }
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
+}
+
+// A colon may be a scale ratio. Accept a decimal only in a rectangular
+// dimension and only when one isolated dot is present at the baseline.
+fn boxed_decimal(image: &RgbImage, region: &Region, text: &str) -> Option<String> {
+    let (a, b) = text.split_once(':')?;
+    if !digits(a) || !digits(b) {
+        return None;
+    }
+    let c = enclosing_cell(image, &region.polygon)?;
+    let pad = (c.bottom - c.top) / 9;
+    if pad < 2 || c.right - c.left <= 2 * pad {
+        return None;
+    }
+    let interior = crop(
+        image,
+        (c.left + pad, c.top + pad, c.right - pad, c.bottom - pad),
+    );
+    let (luma, t, _) = to_luma_and_threshold(&interior)?;
+    let (w, h) = (interior.width() as usize, interior.height() as usize);
+    // Ignore faint scan speckles. Two dark dots in one column merge into a
+    // tall cluster and fail the baseline/height checks below.
+    let clusters = extract_ink_clusters(&luma, w, h, t - t / 3);
+    if clusters.len() != a.len() + 1 + b.len() {
+        return None;
+    }
+    let dot = clusters[a.len()];
+    if dot.min_y * 5 < h * 3
+        || dot.height() * 4 > h
+        || dot.width() * 4 > h
+        || dot.width() < 2
+        || dot.height() < 2
+        || clusters
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i != a.len() && c.height() * 2 < h)
+    {
+        return None;
+    }
+    Some(format!("{a}.{b}"))
+}
+
+fn decimal(s: &str) -> bool {
+    s.split_once('.')
+        .is_some_and(|(a, b)| digits(a) && digits(b))
+}
+
+// Detect a wide column of white space between two decimal strings. Ignore
+// the bottom of the crop, where a dimension line or its arrowhead may intrude.
+fn decimal_pair(image: &RgbImage, rect: Rect, text: &str) -> Option<[(Rect, String); 2]> {
+    let (a, b) = text.split_once(',')?;
+    let (a, b) = (a.trim(), b.trim());
+    if !decimal(a) || !decimal(b) {
+        return None;
+    }
+    let (x0, y0, x1, y1) = rect;
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w < 2 * h || h < 16 {
+        return None;
+    }
+    let mut start = x0 + w / 4;
+    let mut gap = (start, start);
+    for x in x0 + w / 4..x1 - w / 4 {
+        if (y0 + h / 6..y1 - h / 5).any(|y| crate::is_dark_pixel(image, x, y, 145)) {
+            start = x + 1;
+        } else if x + 1 - start > gap.1 - gap.0 {
+            gap = (start, x + 1);
+        }
+    }
+    if (gap.1 - gap.0) * 3 < h {
+        return None;
+    }
+    let pad = h / 16;
+    Some([
+        ((x0, y0, gap.0 + pad, y1), a.to_owned()),
+        ((gap.1 - pad, y0, x1, y1), b.to_owned()),
+    ])
+}
+
+impl OarEngine {
+    pub(super) fn refine_scan(
+        &self,
+        image: &RgbImage,
+        regions: &mut Vec<Region>,
+    ) -> Result<(), OcrError> {
+        for idx in (0..regions.len()).rev() {
+            let region = &mut regions[idx];
+            let Some(text) = region.text.as_deref() else {
+                continue;
+            };
+            let Some(rect @ (x0, y0, x1, y1)) =
+                polygon_clamped_bbox(&region.polygon, image.width(), image.height())
+            else {
+                continue;
+            };
+            let (w, h) = (x1 - x0, y1 - y0);
+            if w.min(h) < 8 || w.max(h) > 1024 {
+                continue;
+            }
+            if matches!(text, "6" | "9") {
+                let sub = crop(image, rect);
+                if let Some((expected, vertical)) = loop_digit(&sub)
+                    && expected != text
+                {
+                    let oriented = if vertical {
+                        imageops::rotate90(&sub)
+                    } else {
+                        sub
+                    };
+                    let input = Arc::new(pad_border(&oriented, CROP_BORDER_PX));
+                    if let Some((retry, score)) = recognize_batch(&self.recognizer, &[input])?.pop()
+                        && retry.trim() == expected
+                        && score >= MIN_UPRIGHT_CONFIDENCE
+                    {
+                        region.text = Some(expected.to_owned());
+                        region.recognition_confidence = Some(score);
+                    }
+                }
+            } else if let Some(suffix) = text.strip_prefix(['-', '.'])
+                && suffix.starts_with('M')
+            {
+                let pad = w.min(h) / 10;
+                let sub = crop(image, (x0 + pad, y0 + pad, x1 - pad, y1 - pad));
+                if let Some((retry, score)) = self.recognize_crop(&sub)?
+                    && retry == suffix
+                    && score >= MIN_PRIMARY_CONFIDENCE
+                {
+                    region.text = Some(retry);
+                    region.recognition_confidence = Some(score);
+                }
+            } else if let Some(value) = boxed_decimal(image, region, text) {
+                region.text = Some(value);
+                region.recognition_confidence = None;
+            } else if let Some(pair) = decimal_pair(image, rect, text) {
+                let mut parts = Vec::new();
+                for ((l, t, r, b), expected) in pair {
+                    let sub = crop(image, (l, t, r, b - h / 10));
+                    if let Some((value, score)) = self.recognize_crop(&sub)?
+                        && value == expected
+                        && score >= MIN_PRIMARY_CONFIDENCE
+                    {
+                        parts.push(Region {
+                            text: Some(value),
+                            recognition_confidence: Some(score),
+                            detection_confidence: None,
+                            polygon: [(l, t), (r, t), (r, b), (l, b)]
+                                .map(|(x, y)| Point {
+                                    x: x as f32,
+                                    y: y as f32,
+                                })
+                                .to_vec(),
+                        });
+                    }
+                }
+                if parts.len() == 2 {
+                    regions.splice(idx..=idx, parts);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn loop_position_follows_the_drawing_not_the_best_rotation() {
+        let mut digit = RgbImage::from_pixel(36, 56, Rgb([255; 3]));
+        for y in 5..51 {
+            for x in 6..30 {
+                if x < 10 || (y >= 25 && (x >= 26 || !(29..47).contains(&y))) {
+                    digit.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+        }
+        assert_eq!(loop_digit(&digit), Some(("6", false)));
+        assert_eq!(loop_digit(&imageops::rotate180(&digit)), Some(("9", false)));
+        assert_eq!(loop_digit(&imageops::rotate270(&digit)), Some(("6", true)));
+        assert_eq!(loop_digit(&imageops::rotate90(&digit)), Some(("9", true)));
+        for y in 47..51 {
+            digit.put_pixel(17, y, Rgb([255; 3]));
+        }
+        assert!(loop_digit(&digit).is_none());
+        assert!(loop_digit(&RgbImage::new(28, 28)).is_none());
+    }
+
+    #[test]
+    fn only_a_single_baseline_dot_inside_a_frame_can_replace_a_colon() {
+        let mut im = RgbImage::from_pixel(200, 150, Rgb([255; 3]));
+        let r = Region {
+            polygon: [(50, 40), (146, 40), (146, 100), (50, 100)]
+                .map(|(x, y)| Point {
+                    x: x as f32,
+                    y: y as f32,
+                })
+                .to_vec(),
+            text: Some("2:1".into()),
+            detection_confidence: None,
+            recognition_confidence: None,
+        };
+        for y in 48..90 {
+            for x in (60..84).chain(112..136) {
+                im.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        for x in 94..100 {
+            for y in 84..90 {
+                im.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        assert!(boxed_decimal(&im, &r, "2:1").is_none());
+        for x in 43..154 {
+            for y in 33..108 {
+                if !(46..151).contains(&x) || !(36..105).contains(&y) {
+                    im.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+        }
+        assert_eq!(boxed_decimal(&im, &r, "2:1").as_deref(), Some("2.1"));
+        for x in 94..100 {
+            for y in 56..62 {
+                im.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        assert!(boxed_decimal(&im, &r, "2:1").is_none());
+    }
+
+    #[test]
+    fn split_requires_two_valid_decimals_and_a_wide_gap() {
+        let mut im = RgbImage::from_pixel(150, 44, Rgb([255; 3]));
+        for y in 8..38 {
+            for x in 6..145 {
+                if !(57..91).contains(&x) {
+                    im.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+        }
+        let r = (0, 0, 150, 44);
+        assert!(decimal_pair(&im, r, "12.3 ,4.5").is_some());
+        assert!(decimal_pair(&im, r, "12.3 ,M4").is_none());
+        assert!(decimal_pair(&im, r, "12,300").is_none());
+        assert!(decimal_pair(&RgbImage::new(150, 44), r, "12.3 ,4.5").is_none());
+    }
+}

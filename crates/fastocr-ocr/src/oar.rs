@@ -22,6 +22,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{OcrEngine, OcrError, OcrProgress, Point, Region};
 
+mod recovery;
+
 const DET_MODEL: &str = "pp-ocrv6_small_det.onnx";
 const REC_MODEL: &str = "pp-ocrv6_small_rec.onnx";
 const REC_DICT: &str = "ppocrv6_dict.txt";
@@ -576,16 +578,16 @@ struct Cavity {
     cy: f32,
 }
 
-fn check_slashed_topology_at_threshold(
+fn glyph_cavities(
     luma: &[u8],
     img_w: usize,
     cluster: InkCluster,
     threshold: u8,
-) -> bool {
+) -> (Vec<Cavity>, Vec<bool>) {
     let pw = cluster.width();
     let ph = cluster.height();
     if pw < 5 || ph < 5 {
-        return false;
+        return (Vec::new(), Vec::new());
     }
     let gw = pw + 2;
     let gh = ph + 2;
@@ -656,6 +658,18 @@ fn check_slashed_topology_at_threshold(
     let min_area = if pw * ph < 120 { 1 } else { 2 };
     cavities.retain(|c| c.area >= min_area);
     cavities.sort_by_key(|a| std::cmp::Reverse(a.area));
+    (cavities, is_ink)
+}
+
+fn check_slashed_topology_at_threshold(
+    luma: &[u8],
+    img_w: usize,
+    cluster: InkCluster,
+    threshold: u8,
+) -> bool {
+    let (pw, ph) = (cluster.width(), cluster.height());
+    let (gw, gh) = (pw + 2, ph + 2);
+    let (cavities, is_ink) = glyph_cavities(luma, img_w, cluster, threshold);
     if cavities.len() < 2 || cavities[1].area * 5 < cavities[0].area {
         return false;
     }
@@ -1432,8 +1446,9 @@ impl OcrEngine for OarEngine {
         let mut all_regions = Vec::with_capacity(total);
         let mut processed = 0usize;
         for chunk in valid_items.chunks(STREAM_CHUNK_SIZE) {
-            let chunk_regions = self.recognize_chunk(chunk)?;
-            processed += chunk_regions.len();
+            let mut chunk_regions = self.recognize_chunk(chunk)?;
+            self.refine_scan(image, &mut chunk_regions)?;
+            processed += chunk.len();
             all_regions.extend(chunk_regions.iter().cloned());
             on_progress(OcrProgress::Batch {
                 regions: chunk_regions,

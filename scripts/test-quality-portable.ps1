@@ -22,8 +22,13 @@ if ((Get-FileHash -LiteralPath "$copy\SHA256SUMS.txt").Hash -ne (Get-FileHash -L
 }
 & $cli update --bundle $copy --verify-only
 if ($LASTEXITCODE) { throw 'ZIP contents failed verification' }
-$gui = Start-Process -FilePath "$copy\Fast-OCR.exe" -ArgumentList '--help' -WindowStyle Hidden -Wait -PassThru
-if ($gui.ExitCode) {throw 'GUI startup failed'}
+# Piping waits for the GUI binary itself and captures its usage text.
+# Start-Process -Wait can also wait for unrelated shell descendants.
+$guiHelp = & "$copy\Fast-OCR.exe" --help | Out-String
+if ($LASTEXITCODE -or $guiHelp -notmatch 'Fast-OCR GUI' -or $guiHelp -notmatch '--open') {
+    throw 'GUI help failed'
+}
+Write-Output 'Extracted GUI help verified'
 $cli = Join-Path $copy 'fastocr.exe'
 $rules = Join-Path $copy 'config\gauge_rules.yaml'
 $assets = Join-Path $copy 'assets'
