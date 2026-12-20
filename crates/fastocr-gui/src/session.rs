@@ -226,6 +226,36 @@ impl ReviewSession {
         filter_non_dimensions: bool,
         general_tolerance_override: Option<f64>,
         learning: Option<&LearningStore>,
+        on_update: F,
+    ) -> Result<(PageAnnotation, usize)>
+    where
+        F: FnMut(PageStreamUpdate),
+    {
+        Self::recognize_page_streaming_with_learning_and_exclusions(
+            page,
+            dpi,
+            rules,
+            engine,
+            filter_non_dimensions,
+            general_tolerance_override,
+            learning,
+            &[],
+            on_update,
+        )
+    }
+
+    /// Like `recognize_page_streaming_with_learning`, unconditionally skipping regions whose
+    /// polygon center lies inside any zone in `user_exclusions`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recognize_page_streaming_with_learning_and_exclusions<F>(
+        page: &LoadedPage,
+        dpi: Option<(f64, f64)>,
+        rules: &RuleEngine,
+        engine: &dyn OcrEngine,
+        filter_non_dimensions: bool,
+        general_tolerance_override: Option<f64>,
+        learning: Option<&LearningStore>,
+        user_exclusions: &[ExclusionZone],
         mut on_update: F,
     ) -> Result<(PageAnnotation, usize)>
     where
@@ -319,13 +349,15 @@ impl ReviewSession {
 
                     let mut new_items = Vec::new();
                     for (region, parsed) in regions.iter().zip(chunk_parsed.iter()) {
-                        if !should_keep_region(
-                            &page.raw_image,
-                            region,
-                            parsed,
-                            filter_non_dimensions,
-                            &live_notes_zones,
-                        ) {
+                        if region_center_in_zones(region, user_exclusions)
+                            || !should_keep_region(
+                                &page.raw_image,
+                                region,
+                                parsed,
+                                filter_non_dimensions,
+                                &live_notes_zones,
+                            )
+                        {
                             continue;
                         }
                         let mut item_ctx = live_ctx;
@@ -413,13 +445,15 @@ impl ReviewSession {
         for ((region, parsed), decision) in
             regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
         {
-            if !should_keep_region(
-                &page.raw_image,
-                region,
-                parsed,
-                filter_non_dimensions,
-                &notes_zones,
-            ) {
+            if region_center_in_zones(region, user_exclusions)
+                || !should_keep_region(
+                    &page.raw_image,
+                    region,
+                    parsed,
+                    filter_non_dimensions,
+                    &notes_zones,
+                )
+            {
                 filtered_out += 1;
                 continue;
             }
@@ -1649,12 +1683,68 @@ impl ReviewSession {
         best.map(|(_, id)| id)
     }
 
+    /// Remove all existing items on `page_idx` whose polygon center lies inside any zone.
+    pub fn remove_items_in_zones(&mut self, page_idx: usize, zones: &[ExclusionZone]) -> usize {
+        if zones.is_empty() {
+            return 0;
+        }
+        let ids: Vec<usize> = self
+            .document
+            .pages
+            .get(page_idx)
+            .map(|page| {
+                page.items
+                    .iter()
+                    .filter(|item| {
+                        let Some((x0, y0, x1, y1)) = finite_bbox(&item.polygon) else {
+                            return false;
+                        };
+                        let cx = (x0 + x1) * 0.5;
+                        let cy = (y0 + y1) * 0.5;
+                        zones.iter().any(|z| z.contains_center(cx, cy))
+                    })
+                    .map(|item| item.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return 0;
+        }
+        self.push_undo_snapshot(format!("미인식 영역 내 마킹 제거 ({}건)", ids.len()));
+        let id_set: BTreeSet<usize> = ids.iter().copied().collect();
+        let Some(page) = self.document.pages.get_mut(page_idx) else {
+            return 0;
+        };
+        let before = page.items.len();
+        page.items.retain(|it| !id_set.contains(&it.id));
+        let removed = before.saturating_sub(page.items.len());
+        if removed > 0 {
+            self.dirty = true;
+            self.selected_item_ids.retain(|id| !id_set.contains(id));
+            if self.selected_item_id.is_some_and(|id| id_set.contains(&id)) {
+                self.selected_item_id = self.selected_item_ids.first().copied();
+            }
+        }
+        removed
+    }
+
     /// Export updated overlay PNGs, UTF-8 BOM CSV, and JSON sidecar into `out_dir`.
     pub fn export_to_dir(
         &mut self,
         out_dir: &Path,
         font: &FontFace,
         force: bool,
+    ) -> Result<ExportSummary> {
+        self.export_to_dir_with_options(out_dir, font, force, &RenderOptions::default())
+    }
+
+    /// Export updated overlay PNGs with explicit `RenderOptions`, UTF-8 BOM CSV, and JSON sidecar into `out_dir`.
+    pub fn export_to_dir_with_options(
+        &mut self,
+        out_dir: &Path,
+        font: &FontFace,
+        force: bool,
+        render_options: &RenderOptions,
     ) -> Result<ExportSummary> {
         ensure_writable_dir(out_dir, force)?;
         if self.document.pages.len() != self.raw_pages.len() {
@@ -1668,7 +1758,6 @@ impl ReviewSession {
         let mut guard = CleanupGuard::new();
         guard.ensure_dir(out_dir)?;
 
-        let render_options = RenderOptions::default();
         let mut total_items = 0usize;
         let mut confirmed_items = 0usize;
         let mut exported_doc = self.document.clone();
@@ -1683,7 +1772,7 @@ impl ReviewSession {
             let image_name = format!("page-{:04}.png", page_ann.page);
             let image_path = out_dir.join(&image_name);
             let overlay =
-                render_page_overlay(&raw.raw_image, &page_ann.items, font, &render_options);
+                render_page_overlay(&raw.raw_image, &page_ann.items, font, render_options);
             overlay
                 .save_with_format(&image_path, ImageFormat::Png)
                 .with_context(|| format!("PNG 저장 실패: {}", image_path.display()))?;
@@ -2011,6 +2100,16 @@ fn region_bbox_tuple(polygon: &[fastocr_ocr::Point]) -> (f32, f32, f32, f32) {
     } else {
         (0.0, 0.0, 0.0, 0.0)
     }
+}
+
+fn region_center_in_zones(region: &Region, zones: &[ExclusionZone]) -> bool {
+    if zones.is_empty() || region.polygon.is_empty() {
+        return false;
+    }
+    let n = region.polygon.len() as f32;
+    let cx = region.polygon.iter().map(|p| p.x).sum::<f32>() / n;
+    let cy = region.polygon.iter().map(|p| p.y).sum::<f32>() / n;
+    zones.iter().any(|z| z.contains_center(cx, cy))
 }
 
 fn should_keep_region(

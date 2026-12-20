@@ -20,6 +20,9 @@ pub fn gauge_allowed(kind: Kind, boxed: bool, explicit: bool, gauge: &str) -> bo
     if gauge.trim().is_empty() {
         return false;
     }
+    if gauge.trim() == "3차원" {
+        return true;
+    }
     if !boxed && !explicit && !matches!(kind, Kind::Thread | Kind::GdtFrame) {
         return true;
     }

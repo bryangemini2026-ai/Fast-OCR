@@ -807,9 +807,15 @@ pub fn paint_item_polygon(
     hovered: bool,
     dimmed: bool,
     reveal: f32,
+    marking_scale: f32,
     pal: Palette,
     to_screen: &dyn Fn(f32, f32) -> Pos2,
 ) {
+    let ms = if marking_scale.is_finite() {
+        marking_scale.clamp(0.5, 2.5)
+    } else {
+        1.0
+    };
     let clamped_reveal = reveal.clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - clamped_reveal).powi(3);
     if ease <= 0.01 {
@@ -829,7 +835,10 @@ pub fn paint_item_polygon(
     if dimmed && !selected && !hovered {
         if points.len() >= 2 {
             let faint = scale_color_alpha(base_color, 0.27 * ease);
-            painter.add(egui::Shape::closed_line(points, Stroke::new(1.2, faint)));
+            painter.add(egui::Shape::closed_line(
+                points,
+                Stroke::new(1.2 * ms, faint),
+            ));
         }
         return;
     }
@@ -856,13 +865,13 @@ pub fn paint_item_polygon(
     }
 
     if points.len() >= 2 {
-        let width = if selected {
+        let width = (if selected {
             3.2
         } else if hovered {
             2.6
         } else {
             1.8
-        };
+        }) * ms;
         painter.add(egui::Shape::closed_line(
             points,
             Stroke::new(width, draw_color),
@@ -915,10 +924,16 @@ pub fn paint_item_leader(
     selected: bool,
     hovered: bool,
     reveal: f32,
+    marking_scale: f32,
 ) {
     if leader_pts.len() < 2 {
         return;
     }
+    let ms = if marking_scale.is_finite() {
+        marking_scale.clamp(0.5, 2.5)
+    } else {
+        1.0
+    };
     let clamped_reveal = reveal.clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - clamped_reveal).powi(3);
     if ease <= 0.05 {
@@ -926,13 +941,13 @@ pub fn paint_item_leader(
     }
 
     let anchor = leader_pts[0];
-    let stroke_w = if selected {
+    let stroke_w = (if selected {
         2.4
     } else if hovered {
         2.0
     } else {
         1.6
-    };
+    }) * ms;
     let halo_color = scale_color_alpha(Color32::WHITE, 0.9 * ease);
     let line_color = scale_color_alpha(base_color, 0.95 * ease);
 
@@ -953,16 +968,17 @@ pub fn paint_item_leader(
         } else {
             break;
         };
-        painter.line_segment([seg[0], end], Stroke::new(stroke_w + 1.8, halo_color));
+        painter.line_segment([seg[0], end], Stroke::new(stroke_w + 1.8 * ms, halo_color));
         painter.line_segment([seg[0], end], Stroke::new(stroke_w, line_color));
         drawn += seg_len;
     }
 
-    painter.circle_filled(anchor, 3.8, halo_color);
-    painter.circle_filled(anchor, 2.5, line_color);
+    painter.circle_filled(anchor, 3.8 * ms, halo_color);
+    painter.circle_filled(anchor, 2.5 * ms, line_color);
 }
 
 /// Layer 3: draw pill badge on top of all leader lines.
+#[expect(clippy::too_many_arguments)]
 pub fn paint_item_badge(
     painter: &egui::Painter,
     badge_rect: Rect,
@@ -970,8 +986,14 @@ pub fn paint_item_badge(
     base_color: Color32,
     selected: bool,
     reveal: f32,
+    marking_scale: f32,
     pal: Palette,
 ) {
+    let ms = if marking_scale.is_finite() {
+        marking_scale.clamp(0.5, 2.5)
+    } else {
+        1.0
+    };
     let clamped_reveal = reveal.clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - clamped_reveal).powi(3);
     if ease <= 0.05 {
@@ -983,8 +1005,8 @@ pub fn paint_item_badge(
     if clamped_reveal < 0.999 {
         let glow_a = ((180.0 * (1.0 - ease)).round().clamp(0.0, 255.0)) as u8;
         painter.rect_stroke(
-            badge_rect.expand(3.0),
-            CornerRadius::same(5),
+            badge_rect.expand(3.0 * ms),
+            CornerRadius::same((5.0 * ms).round().clamp(2.0, 12.0) as u8),
             Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 229, 255, glow_a)),
             StrokeKind::Outside,
         );
@@ -998,9 +1020,82 @@ pub fn paint_item_badge(
         },
         ease,
     );
-    painter.rect_filled(badge_rect.expand(1.2), CornerRadius::same(4), border_color);
-    painter.rect_filled(badge_rect, CornerRadius::same(3), draw_color);
-    painter.galley(badge_rect.min + Vec2::new(5.0, 2.0), galley, text_color);
+    let r_out = (4.0 * ms).round().clamp(2.0, 10.0) as u8;
+    let r_in = (3.0 * ms).round().clamp(1.0, 8.0) as u8;
+    painter.rect_filled(
+        badge_rect.expand(1.2 * ms),
+        CornerRadius::same(r_out),
+        border_color,
+    );
+    painter.rect_filled(badge_rect, CornerRadius::same(r_in), draw_color);
+    painter.galley(
+        badge_rect.min + Vec2::new(5.0 * ms, 2.0 * ms),
+        galley,
+        text_color,
+    );
+}
+
+/// Paint a user-defined OCR exclusion rectangle with label pill and 8 resize handles when selected/hovered.
+pub fn paint_exclusion_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    selected: bool,
+    hovered: bool,
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let fill = Color32::from_rgba_unmultiplied(220, 38, 38, if selected { 48 } else { 32 });
+    let stroke_col = Color32::from_rgb(220, 38, 38);
+    let stroke_w = if selected {
+        2.2
+    } else if hovered {
+        1.8
+    } else {
+        1.4
+    };
+    painter.rect_filled(rect, CornerRadius::ZERO, fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(stroke_w, stroke_col),
+        StrokeKind::Outside,
+    );
+    let galley =
+        painter.layout_no_wrap(label.to_owned(), FontId::proportional(11.0), Color32::WHITE);
+    let pill_size = galley.size() + Vec2::new(10.0, 4.0);
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x, (rect.min.y - pill_size.y).max(rect.min.y)),
+        pill_size,
+    );
+    painter.rect_filled(pill_rect, CornerRadius::same(2), stroke_col);
+    painter.galley(pill_rect.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+
+    if selected || hovered {
+        let mid_x = rect.center().x;
+        let mid_y = rect.center().y;
+        let pts = [
+            rect.left_top(),
+            Pos2::new(mid_x, rect.min.y),
+            rect.right_top(),
+            Pos2::new(rect.max.x, mid_y),
+            rect.right_bottom(),
+            Pos2::new(mid_x, rect.max.y),
+            rect.left_bottom(),
+            Pos2::new(rect.min.x, mid_y),
+        ];
+        for pt in pts {
+            let hr = Rect::from_center_size(pt, Vec2::splat(8.0));
+            painter.rect_filled(hr, CornerRadius::ZERO, Color32::WHITE);
+            painter.rect_stroke(
+                hr,
+                CornerRadius::ZERO,
+                Stroke::new(1.5, stroke_col),
+                StrokeKind::Outside,
+            );
+        }
+    }
 }
 
 fn scale_color_alpha(c: Color32, mul: f32) -> Color32 {

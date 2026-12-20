@@ -215,6 +215,7 @@ fn adjacent_items_avoid_stacking_badges_in_same_spot() {
     let opts = RenderOptions {
         draw_legend: false,
         font_size_px: Some(18.0),
+        badge_scale: 1.0,
     };
 
     let item1 = sample_item(
@@ -414,6 +415,7 @@ fn dense_adjacent_dimensions_avoid_neighbor_boxes_and_draw_leader_lines() {
     let opts = RenderOptions {
         draw_legend: false,
         font_size_px: Some(18.0),
+        badge_scale: 1.0,
     };
 
     // 4 tightly stacked dimension boxes at the center.
@@ -466,4 +468,72 @@ fn dense_adjacent_dimensions_avoid_neighbor_boxes_and_draw_leader_lines() {
         leader_side_pixels >= 20 && offset_colored_pixels > 400,
         "expected visible leader lines ({leader_side_pixels}) and offset badges ({offset_colored_pixels}) outside dim boxes"
     );
+}
+
+#[test]
+fn numbering_overlay_supports_transparent_boxed_plain_and_duplicates() {
+    use fastocr_render::{
+        NumberingOverlayItem, NumberingRenderOptions, NumberingStyle, render_numbering_overlay,
+        write_numbering_csv_file,
+    };
+    let font = load_test_font();
+    let canvas = RgbImage::from_pixel(400, 200, Rgb([230, 240, 250]));
+    let items = vec![
+        NumberingOverlayItem {
+            x: 80.0,
+            y: 100.0,
+            box_rect: Some((40.0, 70.0, 120.0, 130.0)),
+            anchor: Some((80.0, 150.0)),
+            number: Some(1),
+            style: NumberingStyle::BoxedTransparent,
+            is_duplicate: false,
+        },
+        NumberingOverlayItem {
+            x: 200.0,
+            y: 100.0,
+            box_rect: None,
+            anchor: None,
+            number: Some(2),
+            style: NumberingStyle::PlainNoBackground,
+            is_duplicate: false,
+        },
+        NumberingOverlayItem {
+            x: 320.0,
+            y: 100.0,
+            box_rect: Some((280.0, 70.0, 360.0, 130.0)),
+            anchor: None,
+            number: Some(2),
+            style: NumberingStyle::BoxedTransparent,
+            is_duplicate: true,
+        },
+    ];
+    let opts = NumberingRenderOptions {
+        font_size_px: 28.0,
+        text_rgb: [0, 0, 255],
+    };
+    let rendered = render_numbering_overlay(&canvas, &items, &font, &opts);
+    // BoxedTransparent top border is black and interior background remains transparent (light blue)
+    assert_eq!(rendered.get_pixel(80, 70).0, [0, 0, 0]);
+    assert_eq!(rendered.get_pixel(45, 76).0, [230, 240, 250]);
+    // Duplicate box has red background and yellow text pixels
+    let has_red = (285..355)
+        .flat_map(|x| (75..125).map(move |y| (x, y)))
+        .any(|(x, y)| rendered.get_pixel(x, y).0[0] > 200 && rendered.get_pixel(x, y).0[1] < 80);
+    let has_yellow = (285..355)
+        .flat_map(|x| (75..125).map(move |y| (x, y)))
+        .any(|(x, y)| rendered.get_pixel(x, y).0[0] > 220 && rendered.get_pixel(x, y).0[1] > 200);
+    assert!(
+        has_red && has_yellow,
+        "expected red bg + yellow text on duplicate"
+    );
+
+    let csv_path = std::env::temp_dir().join(format!("fastocr-num-{}.csv", std::process::id()));
+    write_numbering_csv_file(&csv_path, &[(1, items)]).unwrap();
+    let bytes = std::fs::read(&csv_path).unwrap();
+    let _ = std::fs::remove_file(&csv_path);
+    assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+    let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+    assert!(text.contains("투명테두리박스"));
+    assert!(text.contains("배경없음숫자"));
+    assert!(text.contains("중복"));
 }

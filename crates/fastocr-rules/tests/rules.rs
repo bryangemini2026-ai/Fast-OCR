@@ -753,3 +753,34 @@ fn protected_dimensions_use_shipped_limits_even_under_site_overrides() {
     assert_eq!(safe[1].gauge.as_deref(), Some("줄자"));
     assert_eq!(safe[1].status, ReviewStatus::Auto);
 }
+
+#[test]
+fn cmm_three_d_is_allowed_on_protected_dimensions_while_tape_stays_blocked() {
+    use fastocr_rules::quality::gauge_allowed;
+    for (kind, boxed, explicit) in [
+        (Kind::Length, true, false),
+        (Kind::Length, true, true),
+        (Kind::Length, false, true),
+        (Kind::Diameter, true, true),
+        (Kind::Thread, false, false),
+        (Kind::GdtFrame, false, false),
+        (Kind::Radius, false, false),
+        (Kind::Chamfer, false, false),
+    ] {
+        assert!(
+            gauge_allowed(kind, boxed, explicit, "3차원"),
+            "3차원 should always be allowed for {kind:?} boxed={boxed} explicit={explicit}"
+        );
+    }
+    for (kind, boxed, explicit) in [
+        (Kind::Length, true, false),
+        (Kind::Length, false, true),
+        (Kind::Thread, false, false),
+        (Kind::GdtFrame, false, false),
+    ] {
+        assert!(
+            !gauge_allowed(kind, boxed, explicit, "줄자"),
+            "줄자 must stay blocked for {kind:?} boxed={boxed} explicit={explicit}"
+        );
+    }
+}

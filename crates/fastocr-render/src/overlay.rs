@@ -1,6 +1,7 @@
 //! Overlay bounding-box and Korean badge rendering with local collision avoidance.
 use ab_glyph::{Font, PxScale, ScaleFont, point};
 use image::{Rgb, RgbImage};
+use serde::{Deserialize, Serialize};
 
 use crate::{AnnotationItem, FontFace, InspectionStatus, Point};
 
@@ -42,6 +43,7 @@ pub fn gauge_rgb(gauge: Option<&str>) -> [u8; 3] {
 pub struct RenderOptions {
     pub draw_legend: bool,
     pub font_size_px: Option<f32>,
+    pub badge_scale: f32,
 }
 
 impl Default for RenderOptions {
@@ -49,6 +51,41 @@ impl Default for RenderOptions {
         Self {
             draw_legend: true,
             font_size_px: None,
+            badge_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NumberingStyle {
+    /// Step 5-1: transparent background with black border.
+    BoxedTransparent,
+    /// Step 6-2: no background, no border (Shift+Click).
+    PlainNoBackground,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NumberingOverlayItem {
+    pub x: f32,
+    pub y: f32,
+    pub box_rect: Option<(f32, f32, f32, f32)>,
+    pub anchor: Option<(f32, f32)>,
+    pub number: Option<u32>,
+    pub style: NumberingStyle,
+    pub is_duplicate: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NumberingRenderOptions {
+    pub font_size_px: f32,
+    pub text_rgb: [u8; 3],
+}
+
+impl Default for NumberingRenderOptions {
+    fn default() -> Self {
+        Self {
+            font_size_px: 32.0,
+            text_rgb: [0, 0, 0],
         }
     }
 }
@@ -137,11 +174,20 @@ pub fn render_page_overlay(
         return canvas;
     }
 
+    let badge_scale = if options.badge_scale.is_finite() {
+        options.badge_scale.clamp(0.5, 2.5)
+    } else {
+        1.0
+    };
     let font_size = options
         .font_size_px
         .filter(|s| s.is_finite() && *s > 0.0)
         .unwrap_or_else(|| (img_h as f32 * 0.016).clamp(18.0, 28.0).round());
+    let font_size = (font_size * badge_scale).clamp(10.0, 72.0);
     let scale = PxScale::from(font_size);
+    let pad_x = (7.0 * badge_scale).round().max(2.0) as i32;
+    let pad_y = (3.0 * badge_scale).round().max(1.0) as i32;
+    let line_thickness = (2.0 * badge_scale).round().clamp(1.0, 5.0) as i32;
 
     let item_boxes: Vec<Option<Rect>> = items
         .iter()
@@ -187,8 +233,6 @@ pub fn render_page_overlay(
         };
         let label = badge_label(item);
         let (text_w, text_h) = measure_text(font.as_font(), scale, &label);
-        let pad_x = 7;
-        let pad_y = 3;
         let bw = (text_w + pad_x * 2).min((img_w - 4).max(8));
         let bh = (text_h + pad_y * 2).min((img_h - 4).max(8));
 
@@ -233,7 +277,7 @@ pub fn render_page_overlay(
                     seg[1].0,
                     seg[1].1,
                     WHITE,
-                    3,
+                    line_thickness + 1,
                 );
             }
             for seg in entry.leader.windows(2) {
@@ -244,12 +288,18 @@ pub fn render_page_overlay(
                     seg[1].0,
                     seg[1].1,
                     entry.color,
-                    2,
+                    line_thickness,
                 );
             }
             let anchor = entry.leader[0];
-            draw_filled_circle(&mut canvas, anchor.0, anchor.1, 4, WHITE);
-            draw_filled_circle(&mut canvas, anchor.0, anchor.1, 3, entry.color);
+            draw_filled_circle(&mut canvas, anchor.0, anchor.1, line_thickness + 2, WHITE);
+            draw_filled_circle(
+                &mut canvas,
+                anchor.0,
+                anchor.1,
+                line_thickness + 1,
+                entry.color,
+            );
         }
     }
 
@@ -263,13 +313,152 @@ pub fn render_page_overlay(
             font.as_font(),
             scale,
             &entry.label,
-            entry.badge.x0 + 7,
-            entry.badge.y0 + 3,
+            entry.badge.x0 + pad_x,
+            entry.badge.y0 + pad_y,
             WHITE,
         );
     }
 
     canvas
+}
+
+/// Render inspection numbering items onto a copy of `image`.
+/// - `BoxedTransparent`: transparent background with black border (or red fill + yellow text on duplicates).
+/// - `PlainNoBackground`: pure text with no background/border (or red fill + yellow text on duplicates).
+pub fn render_numbering_overlay(
+    image: &RgbImage,
+    items: &[NumberingOverlayItem],
+    font: &FontFace,
+    options: &NumberingRenderOptions,
+) -> RgbImage {
+    let mut canvas = image.clone();
+    let img_w = i32::try_from(canvas.width()).unwrap_or(i32::MAX);
+    let img_h = i32::try_from(canvas.height()).unwrap_or(i32::MAX);
+    if img_w <= 0 || img_h <= 0 {
+        return canvas;
+    }
+    let font_px = if options.font_size_px.is_finite() {
+        options.font_size_px.clamp(10.0, 240.0)
+    } else {
+        32.0
+    };
+    let scale = PxScale::from(font_px);
+    let border_t = (font_px * 0.06).round().clamp(1.0, 4.0) as i32;
+    let black = Rgb([0, 0, 0]);
+    let leader_rgb = Rgb([30, 30, 30]);
+    let dup_bg = Rgb([220, 38, 38]);
+    let dup_fg = Rgb([255, 235, 59]);
+    let text_rgb = Rgb(options.text_rgb);
+
+    for item in items {
+        let label = item.number.map(|n| n.to_string());
+        let (tw, th) = match label.as_deref() {
+            Some(txt) => measure_text(font.as_font(), scale, txt),
+            None => (0, 0),
+        };
+        match item.style {
+            NumberingStyle::BoxedTransparent => {
+                let pad_x = (font_px * 0.28).round().max(4.0) as i32;
+                let pad_y = (font_px * 0.16).round().max(3.0) as i32;
+                let min_w = (tw + pad_x * 2).max((font_px * 1.15).round() as i32);
+                let min_h = (th + pad_y * 2).max((font_px * 1.05).round() as i32);
+                let (mut bx0, mut by0, mut bx1, mut by1) =
+                    if let Some((rx0, ry0, rx1, ry1)) = item.box_rect {
+                        (
+                            rx0.min(rx1).floor() as i32,
+                            ry0.min(ry1).floor() as i32,
+                            rx0.max(rx1).ceil() as i32,
+                            ry0.max(ry1).ceil() as i32,
+                        )
+                    } else {
+                        let cx = item.x.round() as i32;
+                        let cy = item.y.round() as i32;
+                        (
+                            cx - min_w / 2,
+                            cy - min_h / 2,
+                            cx + min_w / 2,
+                            cy + min_h / 2,
+                        )
+                    };
+                if bx1 - bx0 < min_w {
+                    let mid = (bx0 + bx1) / 2;
+                    bx0 = mid - min_w / 2;
+                    bx1 = bx0 + min_w;
+                }
+                if by1 - by0 < min_h {
+                    let mid = (by0 + by1) / 2;
+                    by0 = mid - min_h / 2;
+                    by1 = by0 + min_h;
+                }
+                let bx0 = bx0.clamp(0, img_w - 1);
+                let by0 = by0.clamp(0, img_h - 1);
+                let bx1 = bx1.clamp(bx0 + 1, img_w);
+                let by1 = by1.clamp(by0 + 1, img_h);
+                let rect = Rect {
+                    x0: bx0,
+                    y0: by0,
+                    x1: bx1,
+                    y1: by1,
+                };
+                if let Some((ax, ay)) = item.anchor {
+                    let aix = ax.round().clamp(0.0, (img_w - 1) as f32) as i32;
+                    let aiy = ay.round().clamp(0.0, (img_h - 1) as f32) as i32;
+                    if aix < rect.x0 || aix > rect.x1 || aiy < rect.y0 || aiy > rect.y1 {
+                        let nx = aix.clamp(rect.x0, rect.x1);
+                        let ny = aiy.clamp(rect.y0, rect.y1);
+                        draw_thick_line(&mut canvas, aix, aiy, nx, ny, leader_rgb, 1);
+                    }
+                }
+                if item.is_duplicate {
+                    fill_rect_alpha(&mut canvas, rect, dup_bg, 0.96);
+                }
+                stroke_rect_thick(&mut canvas, rect, black, border_t);
+                if let Some(txt) = label.as_deref() {
+                    let tx = rect.x0 + (rect.width() - tw) / 2;
+                    let ty = rect.y0 + (rect.height() - th) / 2;
+                    let fg = if item.is_duplicate { dup_fg } else { text_rgb };
+                    draw_text(&mut canvas, font.as_font(), scale, txt, tx, ty, fg);
+                }
+            }
+            NumberingStyle::PlainNoBackground => {
+                let Some(txt) = label.as_deref() else {
+                    continue;
+                };
+                let cx = item.x.round() as i32;
+                let cy = item.y.round() as i32;
+                let tx = cx - tw / 2;
+                let ty = cy - th / 2;
+                if item.is_duplicate {
+                    let pad = (font_px * 0.16).round().max(3.0) as i32;
+                    let rect = Rect {
+                        x0: (tx - pad).clamp(0, img_w - 1),
+                        y0: (ty - pad).clamp(0, img_h - 1),
+                        x1: (tx + tw + pad).clamp(1, img_w),
+                        y1: (ty + th + pad).clamp(1, img_h),
+                    };
+                    fill_rect_alpha(&mut canvas, rect, dup_bg, 0.96);
+                    draw_text(&mut canvas, font.as_font(), scale, txt, tx, ty, dup_fg);
+                } else {
+                    draw_text(&mut canvas, font.as_font(), scale, txt, tx, ty, text_rgb);
+                }
+            }
+        }
+    }
+
+    canvas
+}
+
+fn stroke_rect_thick(canvas: &mut RgbImage, rect: Rect, color: Rgb<u8>, thickness: i32) {
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return;
+    }
+    let t = thickness.max(1);
+    let x1 = rect.x1 - 1;
+    let y1 = rect.y1 - 1;
+    draw_thick_line(canvas, rect.x0, rect.y0, x1, rect.y0, color, t);
+    draw_thick_line(canvas, x1, rect.y0, x1, y1, color, t);
+    draw_thick_line(canvas, x1, y1, rect.x0, y1, color, t);
+    draw_thick_line(canvas, rect.x0, y1, rect.x0, rect.y0, color, t);
 }
 
 fn badge_label(item: &AnnotationItem) -> String {
