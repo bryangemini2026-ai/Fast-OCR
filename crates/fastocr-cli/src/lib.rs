@@ -8,13 +8,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::{
-    OcrEngine, is_boxed_critical_dimension, is_non_dimension_cad_graphic,
+    OcrEngine, analyze_regions, is_boxed_critical_dimension, keep_dimension,
     merge_adjacent_stacked_tolerances,
 };
-use fastocr_parse::{
-    ParsedDimension, TextRegionBox, detect_notes_zones, is_border_position_label,
-    is_dimension_related, parse_dimension, promote_adjacent_gdt_frames,
-};
+use fastocr_parse::detect_notes_zones;
 use fastocr_preprocess::pages_with_password;
 use fastocr_render::{
     ADVISORY_NOTICE, AnnotationItem, DocumentAnnotation, FontFace, InspectionStatus,
@@ -475,44 +472,9 @@ fn process_single_document(
             .with_context(|| format!("{}페이지 OCR 실패", page.number))?;
         let regions = merge_adjacent_stacked_tolerances(regions);
 
-        let all_boxes: Vec<TextRegionBox<'_>> = regions
-            .iter()
-            .map(|r| {
-                let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-                    f32::INFINITY,
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                    f32::NEG_INFINITY,
-                );
-                let mut any = false;
-                for pt in &r.polygon {
-                    if pt.x.is_finite() && pt.y.is_finite() {
-                        any = true;
-                        min_x = min_x.min(pt.x);
-                        min_y = min_y.min(pt.y);
-                        max_x = max_x.max(pt.x);
-                        max_y = max_y.max(pt.y);
-                    }
-                }
-                let bbox = if any {
-                    (min_x, min_y, max_x, max_y)
-                } else {
-                    (0.0, 0.0, 0.0, 0.0)
-                };
-                (r.text.as_deref(), bbox)
-            })
-            .collect();
-        let mut parsed_dims: Vec<ParsedDimension<'_>> = regions
-            .iter()
-            .map(|r| {
-                parse_dimension(
-                    r.text.as_deref(),
-                    r.detection_confidence,
-                    r.recognition_confidence,
-                )
-            })
-            .collect();
-        promote_adjacent_gdt_frames(&all_boxes, &mut parsed_dims);
+        let analysis = analyze_regions(&page.image, &regions);
+        let parsed_dims = analysis.parsed;
+        let all_boxes = analysis.boxes;
         let boxed_flags: Vec<bool> = regions
             .iter()
             .map(|r| is_boxed_critical_dimension(&page.image, &r.polygon, r.text.as_deref()))
@@ -525,28 +487,18 @@ fn process_single_document(
         );
 
         let mut items = Vec::with_capacity(regions.len());
-        for ((region, parsed), decision) in
-            regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
+        for (idx, ((region, parsed), decision)) in regions
+            .iter()
+            .zip(parsed_dims.iter())
+            .zip(decisions.iter())
+            .enumerate()
         {
-            let n = region.polygon.len().max(1) as f64;
-            let cx = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
-            let cy = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
-            if notes_zones
-                .iter()
-                .any(|zone| zone.contains_center(cx as f32, cy as f32))
-                || !is_dimension_related(parsed)
-                || is_non_dimension_cad_graphic(
-                    &page.image,
-                    &region.polygon,
-                    region.text.as_deref(),
-                )
-                || is_border_position_label(
-                    region.text.as_deref(),
-                    cx,
-                    cy,
-                    f64::from(page.image.width()),
-                    f64::from(page.image.height()),
-                )
+            let n = region.polygon.len().max(1) as f32;
+            let cx = region.polygon.iter().map(|p| p.x).sum::<f32>() / n;
+            let cy = region.polygon.iter().map(|p| p.y).sum::<f32>() / n;
+            if analysis.symbol_only[idx]
+                || notes_zones.iter().any(|zone| zone.contains_center(cx, cy))
+                || !keep_dimension(&page.image, region, parsed)
             {
                 continue;
             }

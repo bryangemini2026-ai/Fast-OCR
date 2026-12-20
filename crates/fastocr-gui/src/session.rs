@@ -8,13 +8,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::{
-    OcrEngine, OcrProgress, Point as OcrPoint, Region, is_boxed_critical_dimension,
-    is_bracketed_critical_text, is_non_dimension_cad_graphic, merge_adjacent_stacked_tolerances,
+    OcrEngine, OcrProgress, Point as OcrPoint, Region, analyze_regions,
+    is_boxed_critical_dimension, is_bracketed_critical_text, keep_dimension,
+    merge_adjacent_stacked_tolerances, parse_drawing_region,
 };
 use fastocr_parse::{
-    ExclusionZone, Kind, ParsedDimension, ReviewReason, TextRegionBox, Tolerance,
-    detect_notes_zones, is_border_position_label, is_dimension_related, parse_dimension,
-    promote_adjacent_gdt_frames,
+    ExclusionZone, Kind, ParsedDimension, ReviewReason, Tolerance, detect_notes_zones,
 };
 use fastocr_preprocess::{pages, pages_with_password};
 use fastocr_render::{
@@ -303,21 +302,9 @@ impl ReviewSession {
                 } => {
                     let batch_start = stream_regions.len();
                     stream_regions.extend(regions.iter().cloned());
-                    let all_boxes: Vec<TextRegionBox<'_>> = stream_regions
-                        .iter()
-                        .map(|r| (r.text.as_deref(), region_bbox_tuple(&r.polygon)))
-                        .collect();
-                    let mut all_parsed: Vec<ParsedDimension<'_>> = stream_regions
-                        .iter()
-                        .map(|r| {
-                            parse_dimension(
-                                r.text.as_deref(),
-                                r.detection_confidence,
-                                r.recognition_confidence,
-                            )
-                        })
-                        .collect();
-                    promote_adjacent_gdt_frames(&all_boxes, &mut all_parsed);
+                    let analysis = analyze_regions(&page.raw_image, &stream_regions);
+                    let all_boxes = analysis.boxes;
+                    let all_parsed = analysis.parsed;
                     let live_notes_zones = if filter_non_dimensions {
                         detect_notes_zones(&all_boxes, pw as f32, ph as f32)
                     } else {
@@ -348,8 +335,11 @@ impl ReviewSession {
                     }
 
                     let mut new_items = Vec::new();
-                    for (region, parsed) in regions.iter().zip(chunk_parsed.iter()) {
-                        if region_center_in_zones(region, user_exclusions)
+                    for (idx, (region, parsed)) in
+                        regions.iter().zip(chunk_parsed.iter()).enumerate()
+                    {
+                        if analysis.symbol_only[batch_start + idx]
+                            || region_center_in_zones(region, user_exclusions)
                             || !should_keep_region(
                                 &page.raw_image,
                                 region,
@@ -398,21 +388,9 @@ impl ReviewSession {
             .with_context(|| format!("도면 {}페이지 OCR 실패", page.page))?;
 
         let regions = merge_adjacent_stacked_tolerances(regions);
-        let all_boxes: Vec<TextRegionBox<'_>> = regions
-            .iter()
-            .map(|r| (r.text.as_deref(), region_bbox_tuple(&r.polygon)))
-            .collect();
-        let mut parsed_dims: Vec<ParsedDimension<'_>> = regions
-            .iter()
-            .map(|r| {
-                parse_dimension(
-                    r.text.as_deref(),
-                    r.detection_confidence,
-                    r.recognition_confidence,
-                )
-            })
-            .collect();
-        promote_adjacent_gdt_frames(&all_boxes, &mut parsed_dims);
+        let analysis = analyze_regions(&page.raw_image, &regions);
+        let all_boxes = analysis.boxes;
+        let parsed_dims = analysis.parsed;
         let boxed_flags: Vec<bool> = regions
             .iter()
             .map(|r| is_boxed_critical_dimension(&page.raw_image, &r.polygon, r.text.as_deref()))
@@ -442,10 +420,14 @@ impl ReviewSession {
 
         let mut items = Vec::with_capacity(regions.len());
         let mut filtered_out = 0usize;
-        for ((region, parsed), decision) in
-            regions.iter().zip(parsed_dims.iter()).zip(decisions.iter())
+        for (idx, ((region, parsed), decision)) in regions
+            .iter()
+            .zip(parsed_dims.iter())
+            .zip(decisions.iter())
+            .enumerate()
         {
-            if region_center_in_zones(region, user_exclusions)
+            if analysis.symbol_only[idx]
+                || region_center_in_zones(region, user_exclusions)
                 || !should_keep_region(
                     &page.raw_image,
                     region,
@@ -863,7 +845,7 @@ impl ReviewSession {
         {
             return None;
         }
-        let parsed = parse_dimension(
+        let parsed = parse_drawing_region(
             item.raw_text.as_deref(),
             item.detection_confidence,
             item.recognition_confidence,
@@ -1447,13 +1429,19 @@ impl ReviewSession {
         }
 
         let item = if let (Some((text, conf)), Some(rule_engine)) = (ocr_result.as_ref(), rules) {
-            let parsed = parse_dimension(Some(text.as_str()), Some(1.0), Some(*conf));
-            let ocr_poly: Vec<OcrPoint> = polygon
-                .iter()
-                .map(|pt| OcrPoint { x: pt.x, y: pt.y })
-                .collect();
+            let selected = [Region {
+                text: Some(text.clone()),
+                polygon: polygon
+                    .iter()
+                    .map(|pt| OcrPoint { x: pt.x, y: pt.y })
+                    .collect(),
+                detection_confidence: Some(1.0),
+                recognition_confidence: Some(*conf),
+            }];
+            let analysis = analyze_regions(&raw_img, &selected);
+            let parsed = &analysis.parsed[0];
             let is_boxed_critical =
-                is_boxed_critical_dimension(&raw_img, &ocr_poly, Some(text.as_str()));
+                is_boxed_critical_dimension(&raw_img, &selected[0].polygon, Some(text.as_str()));
             let ctx = match general_tolerance_override.filter(|v| v.is_finite() && *v > 0.0) {
                 Some(hw) => RuleContext {
                     general_tolerance: Some(Tolerance {
@@ -1488,9 +1476,9 @@ impl ReviewSession {
                     ctx
                 }
             };
-            let mut decision = rule_engine.evaluate(&parsed, &ctx);
+            let mut decision = rule_engine.evaluate(parsed, &ctx);
             if let Some(store) = learning {
-                store.apply_to_decision(&parsed, &ctx, &mut decision);
+                store.apply_to_decision(parsed, &ctx, &mut decision);
             }
             AnnotationItem::from_evaluated(
                 next_id,
@@ -1499,7 +1487,7 @@ impl ReviewSession {
                 Some(text.clone()),
                 Some(1.0),
                 Some(*conf),
-                &parsed,
+                parsed,
                 &decision,
             )
         } else {
@@ -1931,7 +1919,7 @@ fn first_selectable_id(doc: &DocumentAnnotation, page_idx: usize) -> Option<usiz
 }
 
 fn reparse_item(item: &AnnotationItem) -> ParsedDimension<'_> {
-    let mut parsed = parse_dimension(
+    let mut parsed = parse_drawing_region(
         item.raw_text.as_deref(),
         item.detection_confidence,
         item.recognition_confidence,
@@ -2109,28 +2097,6 @@ impl Drop for CleanupGuard {
     }
 }
 
-fn region_bbox_tuple(polygon: &[fastocr_ocr::Point]) -> (f32, f32, f32, f32) {
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    let mut any = false;
-    for pt in polygon {
-        if pt.x.is_finite() && pt.y.is_finite() {
-            any = true;
-            min_x = min_x.min(pt.x);
-            min_y = min_y.min(pt.y);
-            max_x = max_x.max(pt.x);
-            max_y = max_y.max(pt.y);
-        }
-    }
-    if any {
-        (min_x, min_y, max_x, max_y)
-    } else {
-        (0.0, 0.0, 0.0, 0.0)
-    }
-}
-
 fn region_center_in_zones(region: &Region, zones: &[ExclusionZone]) -> bool {
     if zones.is_empty() || region.polygon.is_empty() {
         return false;
@@ -2151,23 +2117,5 @@ fn should_keep_region(
     if !filter_non_dimensions {
         return true;
     }
-    let (img_w, img_h) = raw_image.dimensions();
-    let n = region.polygon.len().max(1) as f64;
-    let cx = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
-    let cy = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
-    if notes_zones
-        .iter()
-        .any(|zone| zone.contains_center(cx as f32, cy as f32))
-    {
-        return false;
-    }
-    is_dimension_related(parsed)
-        && !is_non_dimension_cad_graphic(raw_image, &region.polygon, region.text.as_deref())
-        && !is_border_position_label(
-            region.text.as_deref(),
-            cx,
-            cy,
-            f64::from(img_w),
-            f64::from(img_h),
-        )
+    !region_center_in_zones(region, notes_zones) && keep_dimension(raw_image, region, parsed)
 }
