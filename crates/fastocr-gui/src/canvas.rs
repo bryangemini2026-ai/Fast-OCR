@@ -25,23 +25,29 @@ pub struct LoupeCrop {
     pub meta: LoupeCropMeta,
 }
 
-/// Compute a generous, image-clamped crop rectangle `(x0, y0, w, h)` around `bbox`.
-pub fn compute_loupe_crop_rect(
+/// Compute a range-scaled, image-clamped crop rectangle `(x0, y0, w, h)` around `bbox`.
+pub fn compute_loupe_crop_rect_with_range(
     img_w: u32,
     img_h: u32,
     bbox: (f32, f32, f32, f32),
+    range_scale: f32,
 ) -> (u32, u32, u32, u32) {
     let w_total = img_w.max(1);
     let h_total = img_h.max(1);
     let (min_x, min_y, max_x, max_y) = bbox;
     let bw = (max_x - min_x).max(4.0);
     let bh = (max_y - min_y).max(4.0);
-    let pad = (bw.max(bh) * 0.45).max(44.0);
+    let scale = if range_scale.is_finite() {
+        range_scale.clamp(0.45, 3.5)
+    } else {
+        1.0
+    };
+    let pad = (bw.max(bh) * 0.45).max(44.0) * scale;
 
     let cx = (min_x + max_x) * 0.5;
     let cy = (min_y + max_y) * 0.5;
-    let want_w = (bw + pad * 2.0).max(220.0).min(w_total as f32);
-    let want_h = (bh + pad * 1.6).max(84.0).min(h_total as f32);
+    let want_w = (bw + pad * 2.0).max(220.0 * scale).min(w_total as f32);
+    let want_h = (bh + pad * 1.6).max(84.0 * scale).min(h_total as f32);
 
     let max_x0 = (w_total as f32 - want_w).max(0.0);
     let max_y0 = (h_total as f32 - want_h).max(0.0);
@@ -56,16 +62,28 @@ pub fn compute_loupe_crop_rect(
     (x0, y0, cw, ch)
 }
 
-/// Extract a cropped region centered on `bbox`, scaling down proportionally only if it exceeds `(max_w, max_h)`.
-pub fn build_loupe_crop(
+/// Compute a generous, image-clamped crop rectangle `(x0, y0, w, h)` around `bbox`.
+#[cfg(test)]
+pub fn compute_loupe_crop_rect(
+    img_w: u32,
+    img_h: u32,
+    bbox: (f32, f32, f32, f32),
+) -> (u32, u32, u32, u32) {
+    compute_loupe_crop_rect_with_range(img_w, img_h, bbox, 1.0)
+}
+
+/// Extract a range-scaled cropped region centered on `bbox`, scaling down proportionally only if it exceeds `(max_w, max_h)`.
+pub fn build_loupe_crop_with_range(
     image: &RgbImage,
     bbox: (f32, f32, f32, f32),
     max_w: u32,
     max_h: u32,
+    range_scale: f32,
 ) -> LoupeCrop {
     let img_w = image.width().max(1);
     let img_h = image.height().max(1);
-    let (crop_x, crop_y, crop_w, crop_h) = compute_loupe_crop_rect(img_w, img_h, bbox);
+    let (crop_x, crop_y, crop_w, crop_h) =
+        compute_loupe_crop_rect_with_range(img_w, img_h, bbox, range_scale);
 
     let scale_w = max_w.max(1) as f32 / crop_w.max(1) as f32;
     let scale_h = max_h.max(1) as f32 / crop_h.max(1) as f32;
@@ -96,6 +114,17 @@ pub fn build_loupe_crop(
             scale: out_w as f32 / crop_w.max(1) as f32,
         },
     }
+}
+
+/// Extract a cropped region centered on `bbox`, scaling down proportionally only if it exceeds `(max_w, max_h)`.
+#[cfg(test)]
+pub fn build_loupe_crop(
+    image: &RgbImage,
+    bbox: (f32, f32, f32, f32),
+    max_w: u32,
+    max_h: u32,
+) -> LoupeCrop {
+    build_loupe_crop_with_range(image, bbox, max_w, max_h, 1.0)
 }
 
 /// Maximum OpenGL texture edge used when uploading huge CAD scans to the viewport.
@@ -1219,6 +1248,22 @@ mod tests {
         let (rx0, ry0, rcw, rch) = compute_loupe_crop_rect(800, 600, (760.0, 560.0, 795.0, 595.0));
         assert_eq!(rx0 + rcw, 800);
         assert_eq!(ry0 + rch, 600);
+    }
+
+    #[test]
+    fn loupe_crop_rect_with_range_scales_padding_monotonically() {
+        let bbox = (900.0, 600.0, 1020.0, 650.0);
+        let (_, _, w_tight, h_tight) = compute_loupe_crop_rect_with_range(2000, 1400, bbox, 0.5);
+        let (_, _, w_mid, h_mid) = compute_loupe_crop_rect_with_range(2000, 1400, bbox, 1.0);
+        let (_, _, w_wide, h_wide) = compute_loupe_crop_rect_with_range(2000, 1400, bbox, 2.5);
+        assert!(w_tight < w_mid && w_mid < w_wide);
+        assert!(h_tight < h_mid && h_mid < h_wide);
+
+        let (ex0, ey0, ecw, ech) =
+            compute_loupe_crop_rect_with_range(2000, 1400, (1950.0, 1360.0, 1995.0, 1395.0), 3.0);
+        assert!(ex0 + ecw <= 2000);
+        assert!(ey0 + ech <= 1400);
+        assert!(ecw > 0 && ech > 0);
     }
 
     #[test]

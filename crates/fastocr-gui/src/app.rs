@@ -39,11 +39,12 @@ use tiff::encoder::{TiffEncoder, colortype};
 use crate::{
     args::GuiArgs,
     canvas::{
-        LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PlacedBadge, ScanHudState, build_loupe_crop,
-        compute_badge_dropdown_pos, compute_badge_layout, format_overlay_label,
-        hit_test_screen_markings, make_display_texture_image, make_thumbnail, markings_in_marquee,
-        paint_add_marking_box, paint_cyber_scan_overlay, paint_item_badge, paint_item_leader,
-        paint_item_polygon, paint_marquee_box, paint_spotlight_dim, screen_rect_to_image_bbox,
+        LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PlacedBadge, ScanHudState,
+        build_loupe_crop_with_range, compute_badge_dropdown_pos, compute_badge_layout,
+        format_overlay_label, hit_test_screen_markings, make_display_texture_image, make_thumbnail,
+        markings_in_marquee, paint_add_marking_box, paint_cyber_scan_overlay, paint_item_badge,
+        paint_item_leader, paint_item_polygon, paint_marquee_box, paint_spotlight_dim,
+        screen_rect_to_image_bbox,
     },
     logger,
     session::{PageStreamUpdate, ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
@@ -54,6 +55,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_WHEEL_ZOOM_STEP_PCT: f32 = 25.0;
 const MAX_WHEEL_ZOOM_STEP_PCT: f32 = 50.0;
 const WHEEL_ZOOM_PRESETS: [f32; 5] = [1.0, 5.0, 10.0, 25.0, 50.0];
+const MIN_FOCUS_ZOOM_RANGE: f32 = 1.0;
+const DEFAULT_FOCUS_ZOOM_RANGE: f32 = 3.0;
+const MAX_FOCUS_ZOOM_RANGE: f32 = 12.0;
+const FOCUS_ZOOM_RANGE_PRESETS: [(&str, f32); 5] = [
+    ("크게", 1.5),
+    ("좁게", 3.0),
+    ("보통", 5.0),
+    ("넓게", 8.0),
+    ("아주 넓게", 12.0),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightPanelTab {
@@ -160,7 +171,7 @@ pub struct FastOcrApp {
     main_texture: Option<(usize, TextureHandle)>,
     scaled_texture_logged_page: Option<(usize, u32)>,
     thumb_textures: Vec<Option<TextureHandle>>,
-    loupe_cache: Option<((usize, usize), TextureHandle, LoupeCropMeta)>,
+    loupe_cache: Option<((usize, usize, u32), TextureHandle, LoupeCropMeta)>,
     canvas_avail_size: Vec2,
     zoom: f32,
     pan: Vec2,
@@ -194,6 +205,9 @@ pub struct FastOcrApp {
     wheel_point_accum_y: f32,
     wheel_zoom_step_pct: f32,
     default_wheel_zoom_step_pct: f32,
+    focus_zoom_range: f32,
+    default_focus_zoom_range: f32,
+    auto_zoom_on_select: bool,
     marquee_drag: Option<(Pos2, Pos2, bool)>,
     add_marking_drag: Option<(Pos2, Pos2)>,
     gauge_shortcuts: BTreeMap<String, char>,
@@ -231,8 +245,9 @@ impl FastOcrApp {
         apply_theme(&cc.egui_ctx, theme_mode);
 
         let initial_shortcuts = load_gauge_shortcuts(&shortcuts_config_path(&args.rules_path));
-        let initial_wheel_default =
-            load_default_wheel_zoom_step_pct(&gui_settings_path(&args.rules_path));
+        let settings_path = gui_settings_path(&args.rules_path);
+        let initial_wheel_default = load_default_wheel_zoom_step_pct(&settings_path);
+        let (initial_focus_range, initial_auto_zoom) = load_focus_zoom_settings(&settings_path);
         let initial_learning = LearningStore::load_file(learning_config_path(&args.rules_path));
 
         let mut app = Self {
@@ -303,6 +318,9 @@ impl FastOcrApp {
             wheel_point_accum_y: 0.0,
             wheel_zoom_step_pct: initial_wheel_default,
             default_wheel_zoom_step_pct: initial_wheel_default,
+            focus_zoom_range: initial_focus_range,
+            default_focus_zoom_range: initial_focus_range,
+            auto_zoom_on_select: initial_auto_zoom,
             marquee_drag: None,
             add_marking_drag: None,
             gauge_shortcuts: initial_shortcuts,
@@ -1388,6 +1406,14 @@ impl FastOcrApp {
     }
 
     fn focus_selected_item(&mut self) {
+        self.focus_selected_item_with_zoom(self.auto_zoom_on_select);
+    }
+
+    fn focus_selected_item_force_zoom(&mut self) {
+        self.focus_selected_item_with_zoom(true);
+    }
+
+    fn focus_selected_item_with_zoom(&mut self, auto_zoom: bool) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -1397,26 +1423,23 @@ impl FastOcrApp {
         let Some(item) = session.selected_item() else {
             return;
         };
-        let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon) else {
+        let Some(bbox) = finite_bbox(&item.polygon) else {
             return;
         };
-        let img_w = raw.raw_image.width().max(1) as f32;
-        let img_h = raw.raw_image.height().max(1) as f32;
-        let cx = (min_x + max_x) * 0.5;
-        let cy = (min_y + max_y) * 0.5;
-
-        if self.zoom < 0.85 {
-            let box_w = (max_x - min_x).max(80.0);
-            let box_h = (max_y - min_y).max(40.0);
-            let target_zoom = ((self.canvas_avail_size.x * 0.32) / box_w)
-                .min((self.canvas_avail_size.y * 0.32) / box_h)
-                .clamp(0.85, 2.4);
-            self.zoom = target_zoom;
-        }
-        self.pan = Vec2::new(
-            (img_w * 0.5 - cx) * self.zoom,
-            (img_h * 0.5 - cy) * self.zoom,
+        let img_dims = (
+            raw.raw_image.width().max(1) as f32,
+            raw.raw_image.height().max(1) as f32,
         );
+        let (zoom, pan) = compute_focus_view(
+            bbox,
+            img_dims,
+            self.canvas_avail_size,
+            self.focus_zoom_range,
+            auto_zoom,
+            self.zoom,
+        );
+        self.zoom = zoom;
+        self.pan = pan;
     }
 
     fn switch_page(&mut self, next_idx: usize) {
@@ -1641,6 +1664,34 @@ impl FastOcrApp {
                 self.last_error = None;
                 self.status_message =
                     format!("마우스 휠 줌 기본값을 {clamped:.0}%로 저장했습니다.");
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    fn save_focus_zoom_defaults(&mut self, range: f32, auto_zoom: bool) {
+        let clamped = range.clamp(MIN_FOCUS_ZOOM_RANGE, MAX_FOCUS_ZOOM_RANGE);
+        let path = gui_settings_path(&self.rules_path);
+        match save_focus_zoom_settings(&path, clamped, auto_zoom) {
+            Ok(()) => {
+                self.default_focus_zoom_range = clamped;
+                self.focus_zoom_range = clamped;
+                self.auto_zoom_on_select = auto_zoom;
+                self.loupe_cache = None;
+                if auto_zoom
+                    && self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.selected_item())
+                        .is_some()
+                {
+                    self.focus_selected_item();
+                }
+                self.last_error = None;
+                let auto_label = if auto_zoom { "켜짐" } else { "꺼짐" };
+                self.status_message = format!(
+                    "선택 확대 기본값을 {clamped:.1}배(자동 확대 {auto_label})로 저장했습니다."
+                );
             }
             Err(err) => self.set_error(err),
         }
@@ -1931,7 +1982,7 @@ impl FastOcrApp {
             self.show_text_with_gauge = !self.show_text_with_gauge;
         }
         if ctx.input(|i| i.key_pressed(Key::F)) {
-            self.focus_selected_item();
+            self.focus_selected_item_force_zoom();
         }
         if ctx.input(|i| i.key_pressed(Key::Num0)) {
             self.fit_next_frame = true;
@@ -2183,9 +2234,10 @@ impl FastOcrApp {
                             )
                             .clicked()
                         {
-                            self.focus_selected_item();
+                            self.focus_selected_item_force_zoom();
                         }
                         ui.separator();
+                        ui.checkbox(&mut self.auto_zoom_on_select, "우측 목록 선택 시 자동 확대");
                         ui.checkbox(&mut self.show_overlay, "계측기 마킹 표시 (O)");
                         ui.checkbox(&mut self.spotlight_selected, "선택 치수 집중 강조 (H)");
                         ui.checkbox(&mut self.show_text_with_gauge, "배지에 원문 함께 표시 (T)");
@@ -2529,6 +2581,30 @@ impl FastOcrApp {
                         );
                         self.wheel_zoom_step_pct =
                             self.wheel_zoom_step_pct.clamp(1.0, MAX_WHEEL_ZOOM_STEP_PCT);
+                        ui.label(RichText::new("선택확대").size(11.0).color(pal.muted))
+                            .on_hover_text(format!(
+                                "우측 목록에서 치수 선택 시 도면·계측기가 확대되는 주변 범위 ({MIN_FOCUS_ZOOM_RANGE:.1}~{MAX_FOCUS_ZOOM_RANGE:.1}배 · 작을수록 크게 확대, 클수록 주변 넓게 표시, 기본 {:.1}배)",
+                                self.default_focus_zoom_range
+                            ));
+                        let prev_focus_range = self.focus_zoom_range;
+                        ui.add(
+                            DragValue::new(&mut self.focus_zoom_range)
+                                .range(MIN_FOCUS_ZOOM_RANGE..=MAX_FOCUS_ZOOM_RANGE)
+                                .speed(0.1)
+                                .fixed_decimals(1)
+                                .suffix("배"),
+                        );
+                        self.focus_zoom_range = self
+                            .focus_zoom_range
+                            .clamp(MIN_FOCUS_ZOOM_RANGE, MAX_FOCUS_ZOOM_RANGE);
+                        if (self.focus_zoom_range - prev_focus_range).abs() > 1e-4 {
+                            self.loupe_cache = None;
+                            if self.auto_zoom_on_select
+                                && self.session.as_ref().and_then(|s| s.selected_item()).is_some()
+                            {
+                                self.focus_selected_item();
+                            }
+                        }
 
                         ui.separator();
                         for (flag, label, tip) in [
@@ -3611,7 +3687,8 @@ impl FastOcrApp {
         if self.show_loupe_preview
             && let Some(bbox_coords) = bbox
         {
-            let key = (page_idx, item_id);
+            let range_key = (self.focus_zoom_range * 10.0).round() as u32;
+            let key = (page_idx, item_id, range_key);
             if self
                 .loupe_cache
                 .as_ref()
@@ -3622,9 +3699,11 @@ impl FastOcrApp {
                     .and_then(|s| s.current_raw_page())
                     .map(|p| Arc::clone(&p.raw_image))
             {
-                let crop = build_loupe_crop(&raw_img, bbox_coords, 360, 86);
+                let loupe_scale =
+                    (self.focus_zoom_range / DEFAULT_FOCUS_ZOOM_RANGE).clamp(0.45, 3.5);
+                let crop = build_loupe_crop_with_range(&raw_img, bbox_coords, 360, 86, loupe_scale);
                 let handle = ui.ctx().load_texture(
-                    format!("fastocr-loupe-{page_idx}-{item_id}"),
+                    format!("fastocr-loupe-{page_idx}-{item_id}-{range_key}"),
                     crop.image,
                     TextureOptions::LINEAR,
                 );
@@ -3692,7 +3771,10 @@ impl FastOcrApp {
                                 }
                                 if ui
                                     .small_button("도면 중심 (F)")
-                                    .on_hover_text("우측 도면에서 이 치수를 중앙 확대")
+                                    .on_hover_text(format!(
+                                        "도면에서 이 치수와 계측기를 중앙 확대 (확대 범위 {:.1}배)",
+                                        self.focus_zoom_range
+                                    ))
                                     .clicked()
                                 {
                                     focus_requested = true;
@@ -4005,7 +4087,7 @@ impl FastOcrApp {
             self.apply_gauge_to_selected(Some(custom));
         }
         if focus_requested {
-            self.focus_selected_item();
+            self.focus_selected_item_force_zoom();
         }
         if delete_requested {
             self.delete_selected_immediately();
@@ -5063,6 +5145,96 @@ impl FastOcrApp {
                             self.save_wheel_default_step_pct(DEFAULT_WHEEL_ZOOM_STEP_PCT);
                         }
                     });
+                    ui.separator();
+                    ui.label(
+                        RichText::new("선택 시 자동 확대 범위 (계측기·도면 주변 시야)")
+                            .strong()
+                            .size(12.0),
+                    );
+                    ui.checkbox(&mut self.auto_zoom_on_select, "우측 목록 선택 시 자동 확대 적용");
+                    let prev_focus_range = self.focus_zoom_range;
+                    ui.add_enabled(
+                        self.auto_zoom_on_select,
+                        Slider::new(
+                            &mut self.focus_zoom_range,
+                            MIN_FOCUS_ZOOM_RANGE..=MAX_FOCUS_ZOOM_RANGE,
+                        )
+                        .step_by(0.5)
+                        .fixed_decimals(1)
+                        .suffix("배"),
+                    );
+                    ui.label(
+                        RichText::new("← 크게 확대 (치수 집중)  |  주변 도면 넓게 표시 →")
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, preset) in FOCUS_ZOOM_RANGE_PRESETS {
+                            let active = (self.focus_zoom_range - preset).abs() < 0.05;
+                            let btn = Button::new(
+                                RichText::new(format!("{label} {preset:.1}배"))
+                                    .size(11.5)
+                                    .color(if active { pal.accent_text } else { pal.text }),
+                            )
+                            .fill(if active {
+                                pal.accent
+                            } else {
+                                pal.surface_subtle
+                            });
+                            if ui.add_enabled(self.auto_zoom_on_select, btn).clicked() {
+                                self.focus_zoom_range = preset;
+                            }
+                        }
+                    });
+                    self.focus_zoom_range = self
+                        .focus_zoom_range
+                        .clamp(MIN_FOCUS_ZOOM_RANGE, MAX_FOCUS_ZOOM_RANGE);
+                    if (self.focus_zoom_range - prev_focus_range).abs() > 1e-4 {
+                        self.loupe_cache = None;
+                        if self.auto_zoom_on_select
+                            && self.session.as_ref().and_then(|s| s.selected_item()).is_some()
+                        {
+                            self.focus_selected_item();
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let auto_state = if self.auto_zoom_on_select {
+                        "켜짐"
+                    } else {
+                        "꺼짐"
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "시작 기본값: {:.1}배 · 자동 확대 {auto_state} (저장 파일: gui_settings.json)",
+                            self.default_focus_zoom_range
+                        ))
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                    ui.horizontal(|ui| {
+                        let cur_range = self.focus_zoom_range;
+                        let cur_auto = self.auto_zoom_on_select;
+                        if ui
+                            .button(format!("현재 값({cur_range:.1}배)을 기본값으로 저장"))
+                            .clicked()
+                        {
+                            self.save_focus_zoom_defaults(cur_range, cur_auto);
+                        }
+                        let differs =
+                            (self.focus_zoom_range - self.default_focus_zoom_range).abs() > 0.05;
+                        if ui.add_enabled(differs, Button::new("기본값 적용")).clicked() {
+                            self.focus_zoom_range = self.default_focus_zoom_range;
+                            self.loupe_cache = None;
+                            if self.auto_zoom_on_select
+                                && self.session.as_ref().and_then(|s| s.selected_item()).is_some()
+                            {
+                                self.focus_selected_item();
+                            }
+                        }
+                        if ui.button("초기값 복원 (3.0배)").clicked() {
+                            self.save_focus_zoom_defaults(DEFAULT_FOCUS_ZOOM_RANGE, true);
+                        }
+                    });
                 }
                 SettingsTab::Logs => {
                     ui.label(RichText::new("진단 로그 (logs/)").strong().size(13.0));
@@ -5791,8 +5963,13 @@ impl FastOcrApp {
                             .is_some()
                         && let Some((bx0, by0, bx1, by1)) = finite_bbox(&sel_item.polygon)
                     {
-                        let focus_screen =
+                        let mut focus_screen =
                             Rect::from_min_max(to_screen(bx0, by0), to_screen(bx1, by1));
+                        if let Some(placed) =
+                            prepared.iter().find(|p| p.item.id == sel_item.id)
+                        {
+                            focus_screen = focus_screen.union(placed.layout.badge_rect);
+                        }
                         paint_spotlight_dim(&painter, img_rect, focus_screen, pal.dim_overlay);
                     }
 
@@ -7161,20 +7338,75 @@ fn count_gauges_from_iter<'a>(
     counts
 }
 
-fn load_default_wheel_zoom_step_pct(path: &Path) -> f32 {
+fn compute_focus_view(
+    bbox: (f32, f32, f32, f32),
+    img_dims: (f32, f32),
+    canvas_avail: Vec2,
+    focus_zoom_range: f32,
+    auto_zoom: bool,
+    current_zoom: f32,
+) -> (f32, Vec2) {
+    let (min_x, min_y, max_x, max_y) = bbox;
+    let img_w = img_dims.0.max(1.0);
+    let img_h = img_dims.1.max(1.0);
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+
+    let zoom = if auto_zoom {
+        let avail_w = canvas_avail.x.max(200.0);
+        let avail_h = canvas_avail.y.max(160.0);
+        let fit_zoom = (((avail_w - 28.0).max(100.0) / img_w)
+            .min((avail_h - 28.0).max(100.0) / img_h))
+        .clamp(0.1, 4.0);
+        let scope = if focus_zoom_range.is_finite() {
+            focus_zoom_range.clamp(MIN_FOCUS_ZOOM_RANGE, MAX_FOCUS_ZOOM_RANGE)
+        } else {
+            DEFAULT_FOCUS_ZOOM_RANGE
+        };
+        let box_w = (max_x - min_x).max(80.0);
+        let box_h = (max_y - min_y).max(40.0);
+        let unit = (box_h * 1.4).max(box_w * 0.35).max(56.0);
+        let target_w = box_w + unit * scope * 2.4;
+        let target_h = box_h + unit * scope * 1.5;
+        let max_focus_zoom = 3.5_f32.max(fit_zoom);
+        (avail_w / target_w)
+            .min(avail_h / target_h)
+            .clamp(fit_zoom, max_focus_zoom)
+    } else {
+        current_zoom.clamp(0.1, 8.0)
+    };
+    let pan = Vec2::new((img_w * 0.5 - cx) * zoom, (img_h * 0.5 - cy) * zoom);
+    (zoom, pan)
+}
+
+fn read_gui_settings_map(path: &Path) -> BTreeMap<String, String> {
     let Ok(file) = fs::File::open(path) else {
-        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
+        return BTreeMap::new();
     };
     let mut bytes = Vec::new();
     if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
-        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
+        return BTreeMap::new();
     }
     let Ok(text) = String::from_utf8(bytes) else {
-        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
+        return BTreeMap::new();
     };
-    let Some(map) = decode_shortcuts_json(&text) else {
-        return DEFAULT_WHEEL_ZOOM_STEP_PCT;
-    };
+    decode_shortcuts_json(&text).unwrap_or_default()
+}
+
+fn write_gui_settings_map(path: &Path, entries: &BTreeMap<String, String>) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("화면 설정 폴더 생성 실패 ({}): {err}", parent.display()))?;
+    }
+    let json = encode_shortcuts_json(entries);
+    fs::write(path, json.as_bytes())
+        .map_err(|err| format!("화면 설정 저장 실패 ({}): {err}", path.display()))
+}
+
+fn load_default_wheel_zoom_step_pct(path: &Path) -> f32 {
+    let map = read_gui_settings_map(path);
     map.get("default_wheel_zoom_step_pct")
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v >= 1.0)
@@ -7189,32 +7421,46 @@ fn save_default_wheel_zoom_step_pct(path: &Path, step_pct: f32) -> Result<(), St
     } else {
         DEFAULT_WHEEL_ZOOM_STEP_PCT
     };
-    let mut entries = fs::File::open(path)
-        .ok()
-        .and_then(|file| {
-            let mut bytes = Vec::new();
-            file.take(64 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .ok()
-                .filter(|_| bytes.len() <= 64 * 1024)?;
-            String::from_utf8(bytes)
-                .ok()
-                .and_then(|text| decode_shortcuts_json(&text))
-        })
-        .unwrap_or_default();
+    let mut entries = read_gui_settings_map(path);
     entries.insert(
         "default_wheel_zoom_step_pct".to_owned(),
         format!("{:.0}", clamped.round()),
     );
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("화면 설정 폴더 생성 실패 ({}): {err}", parent.display()))?;
-    }
-    let json = encode_shortcuts_json(&entries);
-    fs::write(path, json.as_bytes())
-        .map_err(|err| format!("화면 설정 저장 실패 ({}): {err}", path.display()))
+    write_gui_settings_map(path, &entries)
+}
+
+fn load_focus_zoom_settings(path: &Path) -> (f32, bool) {
+    let map = read_gui_settings_map(path);
+    let range = map
+        .get("default_focus_zoom_range")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(DEFAULT_FOCUS_ZOOM_RANGE, |v| {
+            v.clamp(MIN_FOCUS_ZOOM_RANGE, MAX_FOCUS_ZOOM_RANGE)
+        });
+    let auto_zoom = map
+        .get("auto_zoom_on_select")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_none_or(|s| !matches!(s.as_str(), "false" | "0" | "off"));
+    (range, auto_zoom)
+}
+
+fn save_focus_zoom_settings(path: &Path, range: f32, auto_zoom: bool) -> Result<(), String> {
+    let clamped = if range.is_finite() {
+        range.clamp(MIN_FOCUS_ZOOM_RANGE, MAX_FOCUS_ZOOM_RANGE)
+    } else {
+        DEFAULT_FOCUS_ZOOM_RANGE
+    };
+    let mut entries = read_gui_settings_map(path);
+    entries.insert(
+        "default_focus_zoom_range".to_owned(),
+        format!("{clamped:.1}"),
+    );
+    entries.insert(
+        "auto_zoom_on_select".to_owned(),
+        if auto_zoom { "true" } else { "false" }.to_owned(),
+    );
+    write_gui_settings_map(path, &entries)
 }
 
 fn render_gauge_input_with_presets(
@@ -7602,6 +7848,56 @@ mod tests {
         assert_eq!(load_default_wheel_zoom_step_pct(&path), 15.0);
         save_default_wheel_zoom_step_pct(&path, 99.0).unwrap();
         assert_eq!(load_default_wheel_zoom_step_pct(&path), 50.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_view_scales_monotonically_with_range_and_respects_auto_zoom() {
+        let bbox = (2000.0, 1500.0, 2240.0, 1590.0);
+        let img = (9921.0, 7015.0);
+        let avail = Vec2::new(1200.0, 900.0);
+
+        let (z_tight, _) = compute_focus_view(bbox, img, avail, 1.5, true, 0.2);
+        let (z_default, _) = compute_focus_view(bbox, img, avail, 3.0, true, 0.2);
+        let (z_wide, _) = compute_focus_view(bbox, img, avail, 8.0, true, 0.2);
+        let (z_very_wide, _) = compute_focus_view(bbox, img, avail, 12.0, true, 0.2);
+        assert!(z_tight > z_default && z_default > z_wide && z_wide > z_very_wide);
+
+        let (z_keep, pan_keep) = compute_focus_view(bbox, img, avail, 1.5, false, 0.75);
+        assert!((z_keep - 0.75).abs() < 1e-5);
+        let cx = (bbox.0 + bbox.2) * 0.5;
+        let cy = (bbox.1 + bbox.3) * 0.5;
+        assert!((pan_keep.x - (img.0 * 0.5 - cx) * 0.75).abs() < 1e-3);
+        assert!((pan_keep.y - (img.1 * 0.5 - cy) * 0.75).abs() < 1e-3);
+    }
+
+    #[test]
+    fn focus_zoom_range_and_auto_zoom_persist_alongside_wheel_default() {
+        let dir = std::env::temp_dir().join(format!("fastocr-focusset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui_settings.json");
+
+        assert_eq!(
+            load_focus_zoom_settings(&path),
+            (DEFAULT_FOCUS_ZOOM_RANGE, true)
+        );
+        save_default_wheel_zoom_step_pct(&path, 10.0).unwrap();
+        save_focus_zoom_settings(&path, 6.5, false).unwrap();
+        assert_eq!(load_default_wheel_zoom_step_pct(&path), 10.0);
+        assert_eq!(load_focus_zoom_settings(&path), (6.5, false));
+
+        save_focus_zoom_settings(&path, 99.0, true).unwrap();
+        assert_eq!(
+            load_focus_zoom_settings(&path),
+            (MAX_FOCUS_ZOOM_RANGE, true)
+        );
+        save_focus_zoom_settings(&path, 0.1, true).unwrap();
+        assert_eq!(
+            load_focus_zoom_settings(&path),
+            (MIN_FOCUS_ZOOM_RANGE, true)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
