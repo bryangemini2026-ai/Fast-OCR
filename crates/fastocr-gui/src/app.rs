@@ -5535,7 +5535,6 @@ impl FastOcrApp {
                     self.marquee_drag = Some((origin, cur, shift_down));
                 }
 
-                let mut just_added_item_id: Option<usize> = None;
                 if let Some((start, prev_cur)) = self.add_marking_drag {
                     let cur = response
                         .interact_pointer_pos()
@@ -5578,8 +5577,7 @@ impl FastOcrApp {
                                 self.loupe_cache = None;
                                 self.scroll_list_to_selected = true;
                                 self.right_panel_tab = RightPanelTab::Dimensions;
-                                self.canvas_badge_menu = Some((page_idx, outcome.item_id));
-                                just_added_item_id = Some(outcome.item_id);
+                                self.canvas_badge_menu = None;
                                 ui.ctx().request_repaint();
                                 if let Some(err) = &outcome.ocr_error {
                                     logger::log_warn(&format!(
@@ -6051,7 +6049,7 @@ impl FastOcrApp {
                         || self.is_busy()
                         || self.scan_hud.is_some()
                         || selected_count == 0
-                        || (anchor_badge.is_none() && just_added_item_id != Some(anchor_id))
+                        || anchor_badge.is_none()
                     {
                         self.canvas_badge_menu = None;
                     } else if let Some(badge_rect) = anchor_badge {

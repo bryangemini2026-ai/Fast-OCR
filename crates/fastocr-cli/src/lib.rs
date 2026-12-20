@@ -7,7 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use fastocr_ocr::{OcrEngine, is_boxed_critical_dimension, is_non_dimension_cad_graphic};
+use fastocr_ocr::{
+    OcrEngine, is_boxed_critical_dimension, is_non_dimension_cad_graphic,
+    merge_adjacent_stacked_tolerances,
+};
 use fastocr_parse::{
     ParsedDimension, TextRegionBox, detect_notes_zones, is_border_position_label,
     is_dimension_related, parse_dimension, promote_adjacent_gdt_frames,
@@ -470,6 +473,7 @@ fn process_single_document(
         let regions = engine
             .recognize(&page.image)
             .with_context(|| format!("{}페이지 OCR 실패", page.number))?;
+        let regions = merge_adjacent_stacked_tolerances(regions);
 
         let all_boxes: Vec<TextRegionBox<'_>> = regions
             .iter()

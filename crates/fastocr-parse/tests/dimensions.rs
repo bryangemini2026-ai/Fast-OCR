@@ -441,3 +441,163 @@ fn notes_zone_detector_excludes_notes_block_and_preserves_body() {
     assert!(!zones[0].contains_center(8836.0, 6587.0));
     assert!(!zones[0].contains_center(1800.0, 2427.0));
 }
+
+#[test]
+fn five_or_more_integer_digits_are_excluded_but_four_digits_and_decimals_stay() {
+    for big in [
+        "10000",
+        "12345",
+        "12345.0",
+        "Ø12345",
+        "12345±0.5",
+        "01234",
+        "123456",
+    ] {
+        let parsed = parse_dimension(Some(big), Some(0.95), Some(0.95));
+        assert!(
+            !is_dimension_related(&parsed),
+            "expected 5+ digit number '{big}' to be excluded"
+        );
+    }
+    for ok in ["9999", "120.00", "882.50", "2500.0", "10.0005"] {
+        let parsed = parse_dimension(Some(ok), Some(0.95), Some(0.95));
+        assert!(
+            is_dimension_related(&parsed),
+            "expected valid dimension '{ok}' to be kept"
+        );
+    }
+}
+
+#[test]
+fn notes_zone_does_not_cascade_into_right_side_cad_dimensions() {
+    // Modeled on test2.tif where 주기 ends near y=1670 and CAD dimensions start around y=2200.
+    let regions = vec![
+        (Some("주기"), (7200.0, 1020.0, 7560.0, 1140.0)),
+        (Some("1. 보호피막처리"), (7250.0, 1210.0, 7900.0, 1280.0)),
+        (
+            Some("가. 아연도금 : KS D 8304, 2종, 4급"),
+            (7360.0, 1300.0, 8800.0, 1370.0),
+        ),
+        (
+            Some("4. 전 길이에 대한 진직도는 1.0 이내일 것"),
+            (7250.0, 1590.0, 8600.0, 1660.0),
+        ),
+        (Some("9.5"), (7920.0, 2190.0, 8070.0, 2295.0)),
+        (Some("C0.5"), (8320.0, 2255.0, 8500.0, 2345.0)),
+        (Some("C1.0"), (8855.0, 2225.0, 9040.0, 2315.0)),
+        (Some("4개소"), (8855.0, 2300.0, 9040.0, 2375.0)),
+        (Some("2개소"), (8320.0, 2320.0, 8500.0, 2395.0)),
+        (Some("5.0"), (7310.0, 2310.0, 7450.0, 2410.0)),
+        (Some("1.6a"), (7600.0, 2460.0, 7800.0, 2540.0)),
+        (Some("16.0"), (8870.0, 2615.0, 9120.0, 2725.0)),
+        (Some("-A-"), (8870.0, 2810.0, 9080.0, 2890.0)),
+        (Some("15.0"), (7910.0, 4400.0, 8080.0, 4500.0)),
+    ];
+    let zones = detect_notes_zones(&regions, 9921.0, 7015.0);
+    assert_eq!(zones.len(), 1);
+    assert!(zones[0].contains_center(7500.0, 1245.0));
+    assert!(zones[0].contains_center(7800.0, 1625.0));
+    for (text, (x0, y0, x1, y1)) in &regions[4..] {
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        assert!(
+            !zones[0].contains_center(cx, cy),
+            "CAD dimension '{text:?}' must NOT be swallowed by notes zone"
+        );
+    }
+}
+
+#[test]
+fn korean_cad_suffixes_chains_and_depth_callouts_parse_cleanly() {
+    let c = read("C1.0, 2개소");
+    assert_eq!(c.kind, Kind::Chamfer);
+    assert_eq!(c.nominal, Some(1.0));
+    assert_eq!(c.status, Status::Parsed);
+    assert!(is_dimension_related(&c));
+
+    let d = read("Ø10.0±0.05,4개소");
+    assert_eq!(d.kind, Kind::Diameter);
+    assert_eq!(d.nominal, Some(10.0));
+    assert_eq!(
+        d.tolerance,
+        Some(Tolerance {
+            lower: -0.05,
+            upper: 0.05
+        })
+    );
+    assert_eq!(d.status, Status::Parsed);
+
+    let l = read("1.40±0.05,4개소");
+    assert_eq!(l.kind, Kind::Length);
+    assert_eq!(l.nominal, Some(1.4));
+    assert_eq!(
+        l.tolerance,
+        Some(Tolerance {
+            lower: -0.05,
+            upper: 0.05
+        })
+    );
+    assert_eq!(l.status, Status::Parsed);
+
+    let r = read("R0.4이하");
+    assert_eq!(r.kind, Kind::Radius);
+    assert_eq!(r.nominal, Some(0.4));
+    assert_eq!(r.status, Status::Parsed);
+
+    let ch = read("217.0X2 = 434.0");
+    assert_eq!(ch.kind, Kind::Length);
+    assert_eq!(ch.nominal, Some(434.0));
+    assert_eq!(ch.status, Status::Parsed);
+
+    let bch = read("[217.0X2 = 434.0]");
+    assert_eq!(bch.kind, Kind::Length);
+    assert_eq!(bch.nominal, Some(434.0));
+    assert!(bch.review_reasons.contains(&ReviewReason::BoxedCritical));
+    assert!(is_dimension_related(&bch));
+
+    let th = read("M6, 탭깊이 8.0 이상, 4개소");
+    assert_eq!(th.kind, Kind::Thread);
+    assert_eq!(th.nominal, Some(6.0));
+    assert_eq!(th.status, Status::NeedsReview);
+    assert!(th.review_reasons.contains(&ReviewReason::RequiresContext));
+
+    let dp = read("엔드밀깊이 : 9.0 +0.5/-0.0, 관통하지 말것");
+    assert_eq!(dp.kind, Kind::Length);
+    assert_eq!(dp.nominal, Some(9.0));
+    assert_eq!(
+        dp.tolerance,
+        Some(Tolerance {
+            lower: 0.0,
+            upper: 0.5
+        })
+    );
+    assert_eq!(dp.status, Status::NeedsReview);
+    assert!(dp.review_reasons.contains(&ReviewReason::RequiresContext));
+
+    // Standalone count & surface roughness symbols must remain excluded
+    for excluded in ["2개소", "4개소", "1.6a", "6.3a"] {
+        let p = parse_dimension(Some(excluded), Some(0.95), Some(0.95));
+        assert!(
+            !is_dimension_related(&p),
+            "expected '{excluded}' to be excluded"
+        );
+    }
+}
+
+#[test]
+fn all_zero_and_zero_nominal_prefixed_symbols_are_excluded() {
+    for noise in ["00", "000", "R0", "C0", "Ø0"] {
+        let p = parse_dimension(Some(noise), Some(0.95), Some(0.95));
+        assert!(
+            !is_dimension_related(&p),
+            "expected zero noise '{noise}' to be excluded"
+        );
+    }
+    for kept in ["00.1", "0015.0", "020", "R0.4이하"] {
+        let p = parse_dimension(Some(kept), Some(0.95), Some(0.95));
+        assert!(
+            is_dimension_related(&p),
+            "expected valid dimension '{kept}' to be kept"
+        );
+    }
+}

@@ -77,7 +77,26 @@ pub fn parse_dimension(
         .and_then(|s| s.strip_suffix(']'))
         .or_else(|| raw.strip_prefix('［').and_then(|s| s.strip_suffix('］')))
         .filter(|s| s.bytes().any(|b| b.is_ascii_digit()));
-    let mut result = match parse_notation(inner.or(text)) {
+    let mut extra_requires_context = false;
+    let notation_slice: Option<&str> = text.map(|raw_str| {
+        let mut s = raw_str.trim();
+        let unbracketed = s
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .or_else(|| s.strip_prefix('［').and_then(|v| v.strip_suffix('］')))
+            .filter(|v| v.bytes().any(|b| b.is_ascii_digit()));
+        if let Some(u) = unbracketed {
+            s = u.trim();
+        }
+        if let Some((body, had_ctx)) = strip_leading_korean_depth_callout(s) {
+            if had_ctx {
+                extra_requires_context = true;
+            }
+            return body;
+        }
+        s
+    });
+    let mut result = match parse_notation(notation_slice) {
         Ok(value) => value,
         Err(reason) => {
             let mut value = empty(text);
@@ -85,6 +104,7 @@ pub fn parse_dimension(
             value
         }
     };
+    result.raw_text = text;
     if inner.is_some() {
         // A framed value cannot establish a tolerance for the entire sheet.
         if result.kind == Kind::GeneralTolerance {
@@ -93,7 +113,14 @@ pub fn parse_dimension(
         result.raw_text = text;
         result.review_reasons.push(ReviewReason::BoxedCritical);
     }
-    if matches!(result.kind, Kind::GdtFrame | Kind::GeneralTolerance) {
+    if result.kind == Kind::Thread && raw.contains(',') {
+        extra_requires_context = true;
+    }
+    if (matches!(result.kind, Kind::GdtFrame | Kind::GeneralTolerance) || extra_requires_context)
+        && !result
+            .review_reasons
+            .contains(&ReviewReason::RequiresContext)
+    {
         result.review_reasons.push(ReviewReason::RequiresContext);
     }
     for (score, reason) in [
@@ -131,9 +158,93 @@ fn empty(text: Option<&str>) -> ParsedDimension<'_> {
     }
 }
 
+fn strip_trailing_korean_dim_suffix(input: &str) -> &str {
+    let mut s = input.trim_end();
+    loop {
+        let prev = s;
+        if let Some(before) = s.strip_suffix("이하").or_else(|| s.strip_suffix("이상")) {
+            s = before.trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+            continue;
+        }
+        if let Some(before_unit) = s.strip_suffix("개소") {
+            let trimmed = before_unit.trim_end();
+            let digit_count = trimmed.bytes().rev().take_while(u8::is_ascii_digit).count();
+            if (1..=2).contains(&digit_count) {
+                let before_digits = &trimmed[..trimmed.len() - digit_count];
+                s = before_digits.trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+                continue;
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_leading_korean_depth_callout(input: &str) -> Option<(&str, bool)> {
+    const DEPTH_PREFIXES: [&str; 4] = ["엔드밀깊이", "탭깊이", "드릴깊이", "깊이"];
+    let trimmed = input.trim();
+    for pref in DEPTH_PREFIXES {
+        if let Some(after_pref) = trimmed.strip_prefix(pref) {
+            let sep_ok = after_pref
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == ':' || c == '：');
+            if !sep_ok {
+                continue;
+            }
+            let mut body =
+                after_pref.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：');
+            for tail_note in [
+                "관통하지 말것",
+                "관통하지말것",
+                "관통 금지",
+                "관통금지",
+                "관통",
+            ] {
+                if let Some(before_note) = body.trim_end().strip_suffix(tail_note) {
+                    body = before_note.trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+                }
+            }
+            if !body.is_empty() {
+                return Some((body, true));
+            }
+        }
+    }
+    None
+}
+
+fn has_five_or_more_integer_digits(raw: &str, parsed: &ParsedDimension<'_>) -> bool {
+    if parsed.kind == Kind::GdtFrame {
+        return false;
+    }
+    if parsed.nominal.is_some_and(|v| v.abs() >= 10_000.0) {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let preceded_by_dot = i > 0 && bytes[i - 1] == b'.';
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if !preceded_by_dot && (i - start) >= 5 {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn parse_notation(text: Option<&str>) -> Result<ParsedDimension<'_>, ReviewReason> {
     use ReviewReason::UnsupportedFormat;
-    let raw = text.map(str::trim).unwrap_or_default();
+    let raw_full = text.map(str::trim).unwrap_or_default();
+    let raw = strip_trailing_korean_dim_suffix(raw_full);
     if raw.is_empty() {
         return Err(ReviewReason::MissingText);
     }
@@ -179,26 +290,71 @@ fn parse_notation(text: Option<&str>) -> Result<ParsedDimension<'_>, ReviewReaso
             return Err(UnsupportedFormat);
         }
         if !rest.is_empty() {
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                const THREAD_NOTE_KWS: [&str; 6] = ["탭", "깊이", "관통", "개소", "이상", "이하"];
+                if THREAD_NOTE_KWS.iter().any(|kw| after_comma.contains(kw)) {
+                    return Ok(value);
+                }
+                return Err(UnsupportedFormat);
+            }
             let (pitch, tail) = decimal(rest.strip_prefix('X').ok_or(UnsupportedFormat)?)?;
-            if pitch == 0.0 || !tail.is_empty() {
+            if pitch == 0.0 {
                 return Err(UnsupportedFormat);
             }
             value.thread_pitch = Some(pitch);
+            if !tail.is_empty() {
+                if let Some(after_comma) = tail.strip_prefix(',') {
+                    const THREAD_NOTE_KWS: [&str; 6] =
+                        ["탭", "깊이", "관통", "개소", "이상", "이하"];
+                    if THREAD_NOTE_KWS.iter().any(|kw| after_comma.contains(kw)) {
+                        return Ok(value);
+                    }
+                }
+                return Err(UnsupportedFormat);
+            }
         }
         return Ok(value);
     }
-    if let Some(angle) = rest.strip_prefix('X') {
-        let (degrees, tail) = decimal(angle)?;
-        if !matches!(value.kind, Kind::Length | Kind::Chamfer)
-            || tail != "°"
-            || degrees <= 0.0
-            || degrees >= 180.0
-        {
-            return Err(UnsupportedFormat);
+    if let Some(after_x) = rest.strip_prefix('X') {
+        // Equal-pitch chain expression: e.g. "217.0X2 = 434.0", "50×4=200"
+        if value.kind == Kind::Length {
+            let count_trimmed = after_x.trim_start();
+            let count_len = count_trimmed.bytes().take_while(u8::is_ascii_digit).count();
+            if count_len > 0
+                && let Ok(count) = count_trimmed[..count_len].parse::<u64>()
+                && count >= 2
+            {
+                let after_count = count_trimmed[count_len..].trim_start();
+                if let Some(after_eq) = after_count.strip_prefix('=') {
+                    let (total, tail) = decimal(after_eq)?;
+                    value.nominal = Some(total);
+                    rest = tail;
+                } else {
+                    let (degrees, tail) = decimal(after_x)?;
+                    if tail != "°" || degrees <= 0.0 || degrees >= 180.0 {
+                        return Err(UnsupportedFormat);
+                    }
+                    value.kind = Kind::Chamfer;
+                    value.chamfer_angle_deg = Some(degrees);
+                    return Ok(value);
+                }
+            } else {
+                let (degrees, tail) = decimal(after_x)?;
+                if tail != "°" || degrees <= 0.0 || degrees >= 180.0 {
+                    return Err(UnsupportedFormat);
+                }
+                value.kind = Kind::Chamfer;
+                value.chamfer_angle_deg = Some(degrees);
+                return Ok(value);
+            }
+        } else {
+            let (degrees, tail) = decimal(after_x)?;
+            if value.kind != Kind::Chamfer || tail != "°" || degrees <= 0.0 || degrees >= 180.0 {
+                return Err(UnsupportedFormat);
+            }
+            value.chamfer_angle_deg = Some(degrees);
+            return Ok(value);
         }
-        value.kind = Kind::Chamfer;
-        value.chamfer_angle_deg = Some(degrees);
-        return Ok(value);
     }
     if let Some(after_degree) = rest.strip_prefix('°') {
         if value.kind != Kind::Length {
@@ -758,6 +914,105 @@ pub fn is_notes_section_header(raw_text: Option<&str>) -> bool {
     NOTES_SECTION_HEADERS.contains(&normalized.as_str())
 }
 
+fn is_standalone_cad_annotation_for_notes(raw: &str) -> bool {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = compact.strip_suffix("개소")
+        && (1..=2).contains(&prefix.len())
+        && prefix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    let upper = compact.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    for suffix in ["PLACES", "PLC", "X"] {
+        if let Some(prefix) = upper.strip_suffix(suffix)
+            && (1..=2).contains(&prefix.len())
+            && prefix.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    if ROUGHNESS_TOKENS.contains(&upper.as_str()) {
+        return true;
+    }
+    if (2..=6).contains(&bytes.len()) && matches!(bytes.last(), Some(b'A' | b'B' | b'C')) && {
+        let num = &upper[..upper.len() - 1];
+        (1..=5).contains(&num.len())
+            && num.bytes().any(|b| b.is_ascii_digit())
+            && num.bytes().filter(|&b| b == b'.').count() <= 1
+            && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    } {
+        return true;
+    }
+    if let Some(num) = upper
+        .strip_prefix("RA")
+        .or_else(|| upper.strip_prefix("RZ"))
+        && !num.is_empty()
+        && num.bytes().any(|b| b.is_ascii_digit())
+        && num.bytes().filter(|&b| b == b'.').count() <= 1
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return true;
+    }
+    if bytes.len() == 3 && bytes[0] == b'-' && bytes[1].is_ascii_uppercase() && bytes[2] == b'-' {
+        return true;
+    }
+    bytes.len() == 1 && bytes[0].is_ascii_uppercase()
+}
+
+fn is_likely_cad_dimension_for_notes(text: Option<&str>) -> bool {
+    let raw = text.map(str::trim).unwrap_or_default();
+    if raw.is_empty() || is_numbered_note(raw) {
+        return false;
+    }
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if !compact.contains("일반공차")
+        && KOREAN_NON_DIM_KEYWORDS
+            .iter()
+            .any(|kw| raw.contains(kw) || compact.contains(kw))
+    {
+        return false;
+    }
+    if is_standalone_cad_annotation_for_notes(raw) {
+        return true;
+    }
+    if raw.chars().any(|c| {
+        DIAMETER_CHARS.contains(&c) || GDT_SYMBOLS.contains(&c) || matches!(c, '±' | '°' | '|')
+    }) {
+        return true;
+    }
+    let stripped = strip_trailing_korean_dim_suffix(raw);
+    let upper = stripped
+        .to_ascii_uppercase()
+        .replace('−', "-")
+        .replace('×', "X");
+    let s = upper
+        .trim()
+        .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')'));
+    if s.is_empty() || !s.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if ["SR", "R", "C", "M"].iter().any(|pref| {
+        s.strip_prefix(pref)
+            .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    }) && !KOREAN_NON_DIM_KEYWORDS.iter().any(|kw| raw.contains(kw))
+    {
+        return !s.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+    }
+    let has_dim_marker =
+        s.contains('.') || s.contains('=') || s.contains('X') || s.starts_with(['+', '-']);
+    has_dim_marker
+        && s.bytes().all(|b| {
+            matches!(
+                b,
+                b'0'..=b'9' | b'.' | b'+' | b'-' | b'/' | b'X' | b'=' | b'~' | b' '
+            )
+        })
+}
+
 /// Detect contiguous rectangular notes zones anchored at `주기` / `NOTES` section headers.
 pub fn detect_notes_zones(
     regions: &[TextRegionBox<'_>],
@@ -787,9 +1042,9 @@ pub fn detect_notes_zones(
         };
         let mut zone_y1 = hy1 + line_h * 0.35;
 
-        let mut candidates: Vec<(f32, f32, f32, f32)> = regions
+        let mut candidates: Vec<(Option<&str>, f32, f32, f32, f32)> = regions
             .iter()
-            .filter_map(|(_, (rx0, ry0, rx1, ry1))| {
+            .filter_map(|(rtext, (rx0, ry0, rx1, ry1))| {
                 if !rx0.is_finite() || !ry0.is_finite() || !rx1.is_finite() || !ry1.is_finite() {
                     return None;
                 }
@@ -797,17 +1052,33 @@ pub fn detect_notes_zones(
                 if *ry0 >= hy0 - line_h * 0.5
                     && ((*rx0 >= zone_x0 && *rx0 <= zone_x1) || (rcx >= zone_x0 && rcx <= zone_x1))
                 {
-                    Some((*rx0, *ry0, *rx1, *ry1))
+                    Some((*rtext, *rx0, *ry0, *rx1, *ry1))
                 } else {
                     None
                 }
             })
             .collect();
-        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+        candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
 
         let max_gap = (line_h * 4.5).max(page_h * 0.045);
-        for (_, ry0, rx1, ry1) in candidates {
-            if ry0 <= zone_y1 + max_gap {
+        let bare_num_gap = (line_h * 2.5).max(page_h * 0.032);
+        let note_col_limit = hx0 + (page_w * 0.06).max(line_h * 4.0);
+        for (cand_text, rx0, ry0, rx1, ry1) in candidates {
+            if is_likely_cad_dimension_for_notes(cand_text) {
+                continue;
+            }
+            let trimmed = cand_text.map(str::trim).unwrap_or_default();
+            let is_bare_small_int = !trimmed.is_empty()
+                && trimmed.len() <= 2
+                && trimmed.bytes().all(|b| b.is_ascii_digit());
+            let is_aligned_note_prose = is_numbered_note(trimmed)
+                || (!is_bare_small_int && trimmed.chars().count() >= 4 && rx0 <= note_col_limit);
+            let allowed_gap = if is_aligned_note_prose {
+                max_gap
+            } else {
+                bare_num_gap
+            };
+            if ry0 <= zone_y1 + allowed_gap {
                 zone_y1 = zone_y1.max(ry1 + line_h * 0.35);
                 if !right_side {
                     zone_x1 = zone_x1
@@ -860,7 +1131,17 @@ pub fn is_border_position_label(
 
 pub fn is_dimension_related(parsed: &ParsedDimension<'_>) -> bool {
     let raw = parsed.raw_text.map(str::trim).unwrap_or_default();
-    if raw.is_empty() || raw == "0" {
+    if raw.is_empty() || raw.bytes().all(|b| b == b'0') {
+        return false;
+    }
+    if matches!(
+        parsed.kind,
+        Kind::Radius | Kind::Chamfer | Kind::Diameter | Kind::Thread
+    ) && parsed.nominal == Some(0.0)
+    {
+        return false;
+    }
+    if has_five_or_more_integer_digits(raw, parsed) {
         return false;
     }
     if parsed.kind == Kind::GdtFrame || raw.chars().any(|c| GDT_SYMBOLS.contains(&c)) {
@@ -1187,7 +1468,7 @@ fn is_numeric_start_dimension(s: &str) -> bool {
             matches!(
                 b,
                 b'0'..=b'9' | b'.' | b'+' | b'-' | b'/' | b'X' | b'~' | b' '
-            )
+            ) || (b == b'=' && s.contains('X'))
         })
     {
         return true;

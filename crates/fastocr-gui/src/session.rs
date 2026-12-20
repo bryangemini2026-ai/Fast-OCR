@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::{
     OcrEngine, OcrProgress, Point as OcrPoint, Region, is_boxed_critical_dimension,
-    is_bracketed_critical_text, is_non_dimension_cad_graphic,
+    is_bracketed_critical_text, is_non_dimension_cad_graphic, merge_adjacent_stacked_tolerances,
 };
 use fastocr_parse::{
     ExclusionZone, Kind, ParsedDimension, ReviewReason, TextRegionBox, Tolerance,
@@ -365,6 +365,7 @@ impl ReviewSession {
             })
             .with_context(|| format!("도면 {}페이지 OCR 실패", page.page))?;
 
+        let regions = merge_adjacent_stacked_tolerances(regions);
         let all_boxes: Vec<TextRegionBox<'_>> = regions
             .iter()
             .map(|r| (r.text.as_deref(), region_bbox_tuple(&r.polygon)))
