@@ -57,6 +57,7 @@ use crate::{
     },
     session::{PageStreamUpdate, ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
     theme::{Palette, ThemeMode, apply_theme},
+    update::UpdateController,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -189,6 +190,7 @@ pub struct FastOcrApp {
     print_all_pages: bool,
     print_include_markings: bool,
     show_about_modal: bool,
+    update: UpdateController,
     last_window_title: String,
     session: Option<ReviewSession>,
     cached_engine: Option<(PathBuf, Arc<OarEngine>)>,
@@ -312,6 +314,7 @@ impl FastOcrApp {
         let (initial_excl_norm, initial_auto_excl) = load_default_exclusion(&settings_path);
         let (initial_num_font, initial_num_color) = load_numbering_style(&settings_path);
         let initial_learning = LearningStore::load_file(learning_config_path(&args.rules_path));
+        let update = UpdateController::new(VERSION);
 
         let mut app = Self {
             rules_path: args.rules_path,
@@ -333,6 +336,7 @@ impl FastOcrApp {
             print_all_pages: false,
             print_include_markings: true,
             show_about_modal: false,
+            update,
             last_window_title: String::new(),
             session: None,
             cached_engine: None,
@@ -890,6 +894,7 @@ impl FastOcrApp {
     fn poll_background_jobs(&mut self, ctx: &egui::Context) {
         self.poll_pending_load();
         self.poll_pending_marking(ctx);
+        self.update.poll(ctx);
 
         let now = ctx.input(|i| i.time);
         self.item_arrivals.retain(|_, start| now - *start < 0.42);
@@ -2112,6 +2117,7 @@ impl FastOcrApp {
             || self.confirm_close_modal
             || self.post_save_numbering_modal
             || self.pdf_password_modal.is_some()
+            || self.update.is_modal_open()
         {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.show_help_modal = false;
@@ -2122,6 +2128,7 @@ impl FastOcrApp {
                 self.post_save_numbering_modal = false;
                 self.pdf_password_modal = None;
                 self.pdf_password_draft.clear();
+                self.update.close_modal();
             }
             return;
         }
@@ -2354,6 +2361,7 @@ impl FastOcrApp {
         let mut act_toggle_theme = false;
         let mut act_open_help = false;
         let mut act_open_about = false;
+        let mut act_open_update = false;
 
         let bar_frame = Frame::NONE
             .fill(pal.panel_bg)
@@ -2564,12 +2572,16 @@ impl FastOcrApp {
                         {
                             act_open_help = true;
                         }
+                        if ui.button("업데이트 확인...").clicked() {
+                            act_open_update = true;
+                        }
                         if ui.button("Fast-OCR 정보...").clicked() {
                             act_open_about = true;
                         }
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.update.render_menu_bar_controls(ui, pal);
                         let panel_label = if self.show_right_panel {
                             "치수 패널 숨기기"
                         } else {
@@ -2633,6 +2645,8 @@ impl FastOcrApp {
             self.toggle_theme(ui.ctx());
         } else if act_open_help {
             self.show_help_modal = true;
+        } else if act_open_update {
+            self.update.open_modal();
         } else if act_open_about {
             self.show_about_modal = true;
         }
@@ -8798,7 +8812,12 @@ impl FastOcrApp {
                             .color(pal.muted),
                     );
                     ui.separator();
-                    ui.label("• 실행 모드: 오프라인 전용 (외부 네트워크 호출 없음)");
+                    let run_mode_line = if cfg!(feature = "online-update") {
+                        "• 실행 모드: 로컬 처리 · GitHub Releases 온라인 업데이트 확인 활성"
+                    } else {
+                        "• 실행 모드: 오프라인 전용 (외부 네트워크 호출 없음)"
+                    };
+                    ui.label(run_mode_line);
                     ui.label("• 지원 입력: TIFF, 다중 페이지 PDF(암호 포함), PNG/JPG/WebP/EXR");
                     ui.label("• 출력 형식: 오버레이 PNG, UTF-8 BOM CSV, results.json, 인쇄");
                     ui.add_space(6.0);
@@ -9055,6 +9074,8 @@ impl FastOcrApp {
                 self.convert_gauge_boxes_to_cleared_numbering();
             }
         }
+
+        self.update.render_modal(ctx, pal);
     }
 }
 

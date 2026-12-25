@@ -938,7 +938,7 @@ fn is_standalone_cad_annotation_for_notes(raw: &str) -> bool {
     if ROUGHNESS_TOKENS.contains(&upper.as_str()) {
         return true;
     }
-    if (2..=6).contains(&bytes.len()) && matches!(bytes.last(), Some(b'A' | b'B' | b'C')) && {
+    if (2..=6).contains(&bytes.len()) && matches!(bytes.last(), Some(b'A'..=b'C')) && {
         let num = &upper[..upper.len() - 1];
         (1..=5).contains(&num.len())
             && num.bytes().any(|b| b.is_ascii_digit())

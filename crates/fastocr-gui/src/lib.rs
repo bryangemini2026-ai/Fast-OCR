@@ -7,3 +7,4 @@ pub mod logger;
 pub(crate) mod numbering;
 pub mod session;
 pub mod theme;
+pub mod update;
