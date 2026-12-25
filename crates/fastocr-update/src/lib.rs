@@ -1,6 +1,10 @@
 //! Offline SHA-256 bundle verification and atomic target installation for air-gapped environments.
+//!
+//! GitHub Releases 기반 온라인 업데이트 확인·다운로드·적용 코드는 `online-update` feature 아래에만
+//! 컴파일된다. 기본(에어갭) 빌드에는 네트워크 호출 코드와 네트워크 크레이트가 포함되지 않는다.
 #[cfg(feature = "online-update")]
 pub mod online;
+pub mod release;
 
 use std::{
     collections::HashSet,
@@ -54,6 +58,22 @@ pub enum UpdateError {
     #[cfg(feature = "online-update")]
     #[error("online update HTTP client is intentionally unconfigured in this release")]
     OnlineTransferNotConfigured,
+    #[error("invalid GitHub release metadata: {0}")]
+    InvalidReleaseMetadata(String),
+    #[error("release is missing required asset: {0}")]
+    MissingReleaseAsset(String),
+    #[cfg(feature = "online-update")]
+    #[error("online update transport could not start: {0}")]
+    TransportUnavailable(String),
+    #[cfg(feature = "online-update")]
+    #[error("online update request failed (curl exit {code}): {detail}")]
+    TransferFailed { code: i32, detail: String },
+    #[cfg(feature = "online-update")]
+    #[error("online update request timed out after {0} seconds")]
+    TransferTimedOut(u64),
+    #[cfg(feature = "online-update")]
+    #[error("failed to extract update archive: {0}")]
+    ArchiveExtractFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

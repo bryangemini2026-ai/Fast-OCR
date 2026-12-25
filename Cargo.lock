@@ -1392,6 +1392,7 @@ dependencies = [
  "fastocr-preprocess",
  "fastocr-render",
  "fastocr-rules",
+ "fastocr-update",
  "image",
  "rfd",
  "tiff",
@@ -1471,6 +1472,7 @@ dependencies = [
 name = "fastocr-update"
 version = "0.2.24"
 dependencies = [
+ "serde_json",
  "sha2",
  "thiserror 2.0.21",
 ]

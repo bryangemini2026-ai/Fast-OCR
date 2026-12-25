@@ -19,6 +19,14 @@
 [scripts/build-dist.ps1](scripts/build-dist.ps1)는 `fastocr.exe`, `fastocr-gui.exe`, [계측기 규칙 초안](config/gauge_rules.yaml), [자산 SHA-256](crates/fastocr-ocr/assets.sha256), [CHANGELOG](CHANGELOG.md), [서드파티 라이선스](THIRD_PARTY_LICENSES.md)를 묶어 `dist/fastocr-v<버전>-windows-x64.zip`과 `SHA256SUMS.txt`를 생성한다 (`v*.*.*` 태그 푸시 시 [릴리스 워크플로](.github/workflows/release.yml) 자동 실행).
 폐쇄망 PC에서는 `fastocr update --bundle <번들폴더> --target <설치폴더>`로 전체 SHA-256 검증 후 기존 `config/gauge_rules.yaml`을 보존하며 안전하게 업데이트할 수 있다. [M7 실행 방법과 검증 결과](docs/m7-report.md)
 
+### 인앱 업데이트 확인 (GitHub Releases)
+
+상단 메뉴 바 우측 끝에 현재 버전(`v0.2.24`)이 표시되고, 새 릴리스가 있으면 `● 업데이트 vX.Y.Z` 배지가 함께 표시된다. 버전·배지 또는 `도움말 → 업데이트 확인...`을 누르면 현재→최신 버전, 릴리스 이름·배포일·변경 사항(릴리스 노트)과 `다운로드 및 업데이트` / `릴리스 페이지 열기` / `다시 확인` 버튼이 있는 팝업이 열린다.
+
+- 기본(방산 에어갭) 빌드에는 온라인 확인 코드가 컴파일되지 않는다. 팝업은 "온라인 업데이트 비활성화" 상태만 안내한다.
+- 온라인 확인을 포함해 빌드하려면 `cargo build --release -p fastocr-gui --features online-update`를 사용한다. 앱 시작 시 백그라운드 스레드에서 GitHub Releases `/releases/latest`를 1회 조회하고, 실패(오프라인·타임아웃·Rate limit·파싱 오류)하면 조용히 무시한다.
+- `다운로드 및 업데이트`는 배포 번들 폴더(`fastocr.exe` + `SHA256SUMS.txt`가 있는 설치 폴더)에서 실행 중일 때만 활성화되며, ZIP과 `SHA256SUMS.txt`를 받아 SHA-256 검증 → 압축 해제 → `verify_bundle` 검증 → 기존 `apply_offline_bundle`로 적용한다(`config/gauge_rules.yaml`은 `.new`로 보존). 전송은 별도 HTTP 크레이트 없이 OS 기본 `curl.exe`를 사용한다.
+
 ## M6 · 확인/수정 데스크톱 GUI (`fastocr-gui`)
 
 [fastocr-gui](crates/fastocr-gui)는 모든 메뉴·제어·치수 편집기·확대 미리보기를 좌측 사이드바에 두고 우측 전체를 순수 도면 작업 캔버스로 제공합니다. 도면을 먼저 우측에 표시한 뒤 좌측 `계측기 마킹 시작` 버튼으로 페이지별 실시간 스캔 및 마킹 애니메이션을 실행하고, 호버 연동 선택, YAML 기반 계측기·상태·메모 수정, 규칙 재적용, 오버레이 PNG/CSV/JSON 내보내기를 수행한다.
