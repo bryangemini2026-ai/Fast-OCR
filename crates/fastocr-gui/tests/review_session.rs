@@ -902,6 +902,136 @@ fn recognize_page_streaming_emits_live_batches_matching_final_ids_and_respects_t
 }
 
 #[test]
+fn streaming_incremental_analysis_matches_full_pass_across_chunk_interactions() {
+    struct ChunkedInteractionMock;
+    impl OcrEngine for ChunkedInteractionMock {
+        fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+            self.recognize_streaming(image, &mut |_| {})
+        }
+
+        fn recognize_streaming(
+            &self,
+            _image: &RgbImage,
+            on_progress: &mut dyn FnMut(OcrProgress),
+        ) -> Result<Vec<Region>, OcrError> {
+            let regions = vec![
+                Region {
+                    text: Some("0.03".to_owned()),
+                    polygon: box_poly(138.0, 66.0, 231.0, 115.0),
+                    detection_confidence: Some(0.94),
+                    recognition_confidence: Some(0.99),
+                },
+                Region {
+                    text: Some("1".to_owned()),
+                    polygon: box_poly(68.0, 68.0, 110.0, 107.0),
+                    detection_confidence: Some(0.58),
+                    recognition_confidence: Some(0.99),
+                },
+                Region {
+                    text: Some("⌖".to_owned()),
+                    polygon: box_poly(300.0, 100.0, 340.0, 130.0),
+                    detection_confidence: Some(0.94),
+                    recognition_confidence: Some(0.99),
+                },
+                Region {
+                    text: Some("0.05".to_owned()),
+                    polygon: box_poly(350.0, 100.0, 440.0, 130.0),
+                    detection_confidence: Some(0.94),
+                    recognition_confidence: Some(0.99),
+                },
+            ];
+            let polygons = regions.iter().map(|r| r.polygon.clone()).collect();
+            on_progress(OcrProgress::Detected {
+                polygons,
+                chunk_size: 1,
+            });
+            for (idx, region) in regions.iter().enumerate() {
+                on_progress(OcrProgress::Batch {
+                    regions: vec![region.clone()],
+                    processed: idx + 1,
+                    total: regions.len(),
+                });
+            }
+            Ok(regions)
+        }
+    }
+
+    let dir = fresh_temp_dir("stream-interaction");
+    let tiff_path = dir.join("stream-interaction.tif");
+    let w = 700u32;
+    let h = 320u32;
+    let mut rgb = vec![255u8; (w * h * 3) as usize];
+    let mut paint_dark = |x0: u32, y0: u32, x1: u32, y1: u32| {
+        for y in y0..y1.min(h) {
+            for x in x0..x1.min(w) {
+                let idx = ((y * w + x) * 3) as usize;
+                rgb[idx] = 15;
+                rgb[idx + 1] = 15;
+                rgb[idx + 2] = 15;
+            }
+        }
+    };
+    // Closed frame around "0.03" plus an inked symbol compartment on its left.
+    paint_dark(125, 55, 249, 58);
+    paint_dark(125, 125, 249, 128);
+    paint_dark(125, 55, 128, 128);
+    paint_dark(246, 55, 249, 128);
+    paint_dark(55, 55, 125, 58);
+    paint_dark(55, 125, 125, 128);
+    paint_dark(55, 55, 58, 128);
+    paint_dark(70, 90, 106, 94);
+    {
+        let file = File::create(&tiff_path).unwrap();
+        let mut encoder = TiffEncoder::new(file).unwrap();
+        encoder.write_image::<colortype::RGB8>(w, h, &rgb).unwrap();
+    }
+
+    let rules_path = repo_rules_path();
+    let rules = RuleEngine::from_yaml_file(&rules_path).unwrap();
+    let session =
+        ReviewSession::open_unmarked_with_password(&tiff_path, rules_path, &rules, None).unwrap();
+
+    let mut live_items = Vec::new();
+    let (final_ann, _) = ReviewSession::recognize_page_streaming(
+        &session.raw_pages[0],
+        session.document.pages[0].dpi,
+        &rules,
+        &ChunkedInteractionMock,
+        false,
+        None,
+        |upd| {
+            if let PageStreamUpdate::LiveBatch { new_items, .. } = upd {
+                live_items.extend(new_items);
+            }
+        },
+    )
+    .unwrap();
+
+    // "1" (low-confidence glyph inside the symbol cell) is marked symbol-only by the earlier
+    // "0.03" candidate; "0.05" is promoted using the "⌖" compartment from the previous chunk.
+    let live_summary: Vec<(usize, Option<&str>, Kind)> = live_items
+        .iter()
+        .map(|i| (i.id, i.raw_text.as_deref(), i.kind))
+        .collect();
+    let final_summary: Vec<(usize, Option<&str>, Kind)> = final_ann
+        .items
+        .iter()
+        .map(|i| (i.id, i.raw_text.as_deref(), i.kind))
+        .collect();
+    assert_eq!(
+        final_summary,
+        vec![
+            (1, Some("0.03"), Kind::GdtFrame),
+            (2, Some("⌖"), final_ann.items[1].kind),
+            (3, Some("0.05"), Kind::GdtFrame),
+        ]
+    );
+    assert_eq!(live_summary, final_summary);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn multi_selection_toggle_marquee_set_and_delete_items() {
     let dir = fresh_temp_dir("multi-del");
     let rules_path = repo_rules_path();
