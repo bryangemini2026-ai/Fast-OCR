@@ -64,3 +64,8 @@ anyhow.workspace = true
 fastocr-ocr.workspace = true
 image = { workspace = true, features = ["tiff", "png", "jpeg"] }
 serde_json.workspace = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
