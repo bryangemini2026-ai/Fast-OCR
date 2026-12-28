@@ -2,6 +2,7 @@
 use fastocr_parse::{
     Kind, ParsedDimension, ReviewReason, Status, TextRegionBox, is_border_position_label,
     is_dimension_related, parse_dimension, promote_adjacent_gdt_frames,
+    promote_adjacent_gdt_frames_from,
 };
 use image::RgbImage;
 
@@ -139,11 +140,7 @@ pub fn analyze_regions<'a>(image: &RgbImage, regions: &'a [Region]) -> DrawingAn
     promote_adjacent_gdt_frames(&boxes, &mut parsed);
     let mut symbol_only = vec![false; regions.len()];
     for (i, p) in parsed.iter_mut().enumerate() {
-        if !matches!(p.kind, Kind::Length | Kind::Diameter | Kind::GdtFrame)
-            || p.tolerance.is_some()
-            || !p.raw_text.is_some_and(|t| t.contains('.'))
-            || (p.kind != Kind::GdtFrame && !p.nominal.is_some_and(|v| v > 0.0 && v < 1.0))
-        {
+        if !is_symbol_only_candidate(p) {
             continue;
         }
         let Some(cell) =
@@ -188,6 +185,152 @@ pub fn analyze_regions<'a>(image: &RgbImage, regions: &'a [Region]) -> DrawingAn
         boxes,
         parsed,
         symbol_only,
+    }
+}
+
+fn is_symbol_only_candidate(parsed: &ParsedDimension<'_>) -> bool {
+    matches!(parsed.kind, Kind::Length | Kind::Diameter | Kind::GdtFrame)
+        && parsed.tolerance.is_none()
+        && parsed.raw_text.is_some_and(|t| t.contains('.'))
+        && (parsed.kind == Kind::GdtFrame || parsed.nominal.is_some_and(|v| v > 0.0 && v < 1.0))
+}
+
+/// Analysis of the newly appended regions returned by [`IncrementalRegionAnalyzer::analyze_new`].
+pub struct IncrementalAnalysis<'a> {
+    /// Bounding boxes of every accumulated region, in stream order.
+    pub boxes: Vec<TextRegionBox<'a>>,
+    /// Parsed dimensions for the newly appended regions only.
+    pub parsed: Vec<ParsedDimension<'a>>,
+    /// Symbol-only flags for the newly appended regions only.
+    pub symbol_only: Vec<bool>,
+}
+
+/// Streaming counterpart of [`analyze_regions`].
+///
+/// Each call analyzes only the regions appended since the previous call. Per-region pixel lookups
+/// (`enclosing_cell` + `symbol_cell`) are computed once and cached, while adjacency checks still
+/// see every region accumulated so far, so chunk results are identical to calling
+/// [`analyze_regions`] on the whole prefix at that point.
+#[derive(Default)]
+pub struct IncrementalRegionAnalyzer {
+    symbol_cells: Vec<Option<Cell>>,
+}
+
+impl IncrementalRegionAnalyzer {
+    /// Number of regions analyzed so far.
+    pub fn analyzed_len(&self) -> usize {
+        self.symbol_cells.len()
+    }
+
+    /// Analyze `regions[start..]`, where `start` is the number of regions already analyzed and
+    /// `regions` holds every region accumulated so far in stream order.
+    pub fn analyze_new<'a>(
+        &mut self,
+        image: &RgbImage,
+        regions: &'a [Region],
+    ) -> IncrementalAnalysis<'a> {
+        let mut start = self.symbol_cells.len();
+        if start > regions.len() {
+            self.symbol_cells.clear();
+            start = 0;
+        }
+        let n = regions.len();
+
+        let boxes: Vec<TextRegionBox<'a>> = regions
+            .iter()
+            .map(|r| {
+                (
+                    r.text.as_deref(),
+                    polygon_raw_bbox(&r.polygon).unwrap_or_default(),
+                )
+            })
+            .collect();
+
+        let mut parsed: Vec<ParsedDimension<'a>> = regions[start..]
+            .iter()
+            .map(|r| {
+                parse_drawing_region(
+                    r.text.as_deref(),
+                    r.detection_confidence,
+                    r.recognition_confidence,
+                )
+            })
+            .collect();
+
+        promote_adjacent_gdt_frames_from(&boxes, &mut parsed, start);
+
+        // The expensive pixel lookup only depends on the region itself, so cache it per region.
+        for (offset, region) in regions[start..].iter().enumerate() {
+            let cell = if is_symbol_only_candidate(&parsed[offset]) {
+                enclosing_cell(image, &region.polygon).and_then(|c| symbol_cell(image, c))
+            } else {
+                None
+            };
+            self.symbol_cells.push(cell);
+        }
+
+        let new_len = n - start;
+        let mut symbol_only = vec![false; new_len];
+        let mut converted = vec![false; new_len];
+
+        // Re-check every cached candidate against the boxes accumulated so far so a glyph
+        // detected in a later chunk is classified exactly as a full-page pass would classify it.
+        for i in 0..n {
+            let Some(cell) = self.symbol_cells[i] else {
+                continue;
+            };
+            let mut glyph = None;
+            let mut numeric_neighbor = false;
+            for (j, (text, (x0, y0, x1, y1))) in boxes.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let x = (x0 + x1) * 0.5;
+                let y = (y0 + y1) * 0.5;
+                if x <= cell.left as f32
+                    || x >= cell.right as f32
+                    || y <= cell.top as f32
+                    || y >= cell.bottom as f32
+                {
+                    continue;
+                }
+                if let Some(t) = text
+                    && t.bytes().any(|b| b.is_ascii_digit())
+                {
+                    if t.len() != 1 || regions[j].detection_confidence.is_none_or(|c| c >= 0.75) {
+                        numeric_neighbor = true;
+                        break;
+                    }
+                    glyph = Some(j);
+                }
+            }
+            if numeric_neighbor {
+                continue;
+            }
+            if let Some(j) = glyph
+                && j >= start
+            {
+                symbol_only[j - start] = true;
+            }
+            if i >= start {
+                converted[i - start] = true;
+            }
+        }
+
+        for (offset, convert) in converted.iter().enumerate() {
+            if *convert {
+                let p = &mut parsed[offset];
+                p.kind = Kind::GdtFrame;
+                p.nominal = None;
+                review(p);
+            }
+        }
+
+        IncrementalAnalysis {
+            boxes,
+            parsed,
+            symbol_only,
+        }
     }
 }
 
@@ -333,5 +476,85 @@ mod tests {
             parse_drawing_region(Some("69"), Some(1.0), Some(1.0)).status,
             Status::Parsed
         );
+    }
+
+    fn assert_incremental_matches_full(im: &RgbImage, regions: &[Region], chunk_size: usize) {
+        let mut analyzer = IncrementalRegionAnalyzer::default();
+        let mut end = 0usize;
+        while end < regions.len() {
+            let start = end;
+            end = (end + chunk_size).min(regions.len());
+            let prefix = &regions[..end];
+            let incremental = analyzer.analyze_new(im, prefix);
+            let full = analyze_regions(im, prefix);
+            assert_eq!(incremental.boxes, full.boxes);
+            assert_eq!(incremental.parsed.as_slice(), &full.parsed[start..end]);
+            assert_eq!(
+                incremental.symbol_only.as_slice(),
+                &full.symbol_only[start..end]
+            );
+            assert_eq!(analyzer.analyzed_len(), end);
+        }
+    }
+
+    #[test]
+    fn incremental_chunks_match_full_analysis_for_every_split() {
+        let mut im = RgbImage::from_pixel(700, 320, Rgb([255; 3]));
+        for y in [55, 125] {
+            ink(&mut im, 125, y, 124, 3);
+        }
+        for x in [125, 246] {
+            ink(&mut im, x, 55, 3, 72);
+        }
+        for y in [55, 125] {
+            ink(&mut im, 55, y, 70, 3);
+        }
+        ink(&mut im, 55, 55, 3, 72);
+        ink(&mut im, 70, 90, 36, 4);
+
+        let framed = region("0.03", 138, 66, 93, 49);
+        let mut glyph = region("1", 68, 68, 42, 39);
+        glyph.detection_confidence = Some(0.58);
+        let symbol = region("⌖", 300, 100, 40, 30);
+        let adjacent = region("0.05", 350, 100, 90, 30);
+        let submillimeter = region("Ø0.4", 500, 100, 45, 30);
+        let callout = region("10X THRU", 500, 60, 120, 25);
+        let tolerance = region("50±0.1", 300, 200, 90, 30);
+        let mut unread = region("", 450, 200, 40, 20);
+        unread.text = None;
+
+        // Candidate first, then its low-confidence single digit glyph in a later chunk.
+        let candidate_then_glyph = [framed.clone(), glyph.clone()];
+        let full = analyze_regions(&im, &candidate_then_glyph);
+        assert_eq!(full.symbol_only, [false, true]);
+        assert_eq!(full.parsed[0].kind, Kind::GdtFrame);
+
+        // The symbol compartment comes before the small decimal it promotes.
+        let symbol_then_decimal = [symbol.clone(), adjacent.clone()];
+        assert_eq!(
+            analyze_regions(&im, &symbol_then_decimal).parsed[1].kind,
+            Kind::GdtFrame
+        );
+
+        // The bare sub-millimeter diameter sits below its callout.
+        let diameter_then_callout = [submillimeter.clone(), callout.clone()];
+        assert_eq!(
+            analyze_regions(&im, &diameter_then_callout).parsed[0].kind,
+            Kind::GdtFrame
+        );
+
+        let regions = [
+            framed,
+            glyph,
+            symbol,
+            adjacent,
+            submillimeter,
+            callout,
+            tolerance,
+            unread,
+        ];
+        for chunk_size in [1, 2, 3, 5, 8, regions.len()] {
+            assert_incremental_matches_full(&im, &regions, chunk_size);
+        }
     }
 }

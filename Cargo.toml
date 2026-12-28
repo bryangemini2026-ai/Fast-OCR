@@ -23,7 +23,7 @@ default-members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.2.24"
+version = "0.2.26"
 edition = "2024"
 rust-version = "1.95"
 publish = false
@@ -64,3 +64,8 @@ anyhow.workspace = true
 fastocr-ocr.workspace = true
 image = { workspace = true, features = ["tiff", "png", "jpeg"] }
 serde_json.workspace = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

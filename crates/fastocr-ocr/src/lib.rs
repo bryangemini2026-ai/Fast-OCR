@@ -1,7 +1,10 @@
 //! Engine-neutral recognition of RGB images and display-oriented TIFF pages.
 mod drawing;
 mod oar;
-pub use drawing::{analyze_regions, keep_dimension, parse_drawing_region};
+pub use drawing::{
+    IncrementalAnalysis, IncrementalRegionAnalyzer, analyze_regions, keep_dimension,
+    parse_drawing_region,
+};
 
 use fastocr_preprocess::{PageError, pages};
 use image::RgbImage;

@@ -45,7 +45,7 @@ pub const REQUIRED_ASSET_FILES: [&str; 7] = [
 ];
 
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
-const REC_BATCH_LIMIT: usize = 4;
+const REC_BATCH_LIMIT: usize = 16;
 const STREAM_CHUNK_SIZE: usize = 8;
 const ORI_BATCH_LIMIT: usize = 64;
 const MAX_POSTPROCESS_CROP_PIXELS: u64 = 4_000_000;

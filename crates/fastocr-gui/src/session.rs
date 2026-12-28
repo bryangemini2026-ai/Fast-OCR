@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fastocr_ocr::{
-    OcrEngine, OcrProgress, Point as OcrPoint, Region, analyze_regions,
+    IncrementalRegionAnalyzer, OcrEngine, OcrProgress, Point as OcrPoint, Region, analyze_regions,
     is_boxed_critical_dimension, is_bracketed_critical_text, keep_dimension,
     merge_adjacent_stacked_tolerances, parse_drawing_region,
 };
@@ -275,6 +275,8 @@ impl ReviewSession {
         };
         let mut next_id = 1usize;
         let mut stream_regions: Vec<Region> = Vec::new();
+        let mut region_analyzer = IncrementalRegionAnalyzer::default();
+        let mut stream_boxed: Vec<bool> = Vec::new();
 
         let regions = engine
             .recognize_streaming(&page.raw_image, &mut |progress| match progress {
@@ -300,17 +302,26 @@ impl ReviewSession {
                     processed,
                     total,
                 } => {
-                    let batch_start = stream_regions.len();
                     stream_regions.extend(regions.iter().cloned());
-                    let analysis = analyze_regions(&page.raw_image, &stream_regions);
+                    let analysis = region_analyzer.analyze_new(&page.raw_image, &stream_regions);
                     let all_boxes = analysis.boxes;
-                    let all_parsed = analysis.parsed;
                     let live_notes_zones = if filter_non_dimensions {
                         detect_notes_zones(&all_boxes, pw as f32, ph as f32)
                     } else {
                         Vec::new()
                     };
-                    let chunk_parsed = &all_parsed[batch_start..];
+                    let chunk_parsed = &analysis.parsed;
+                    let chunk_boxed: Vec<bool> = regions
+                        .iter()
+                        .map(|region| {
+                            is_boxed_critical_dimension(
+                                &page.raw_image,
+                                &region.polygon,
+                                region.text.as_deref(),
+                            )
+                        })
+                        .collect();
+                    stream_boxed.extend_from_slice(&chunk_boxed);
 
                     if !has_override {
                         for parsed in chunk_parsed {
@@ -338,7 +349,7 @@ impl ReviewSession {
                     for (idx, (region, parsed)) in
                         regions.iter().zip(chunk_parsed.iter()).enumerate()
                     {
-                        if analysis.symbol_only[batch_start + idx]
+                        if analysis.symbol_only[idx]
                             || region_center_in_zones(region, user_exclusions)
                             || !should_keep_region(
                                 &page.raw_image,
@@ -351,11 +362,7 @@ impl ReviewSession {
                             continue;
                         }
                         let mut item_ctx = live_ctx;
-                        item_ctx.is_boxed_critical = is_boxed_critical_dimension(
-                            &page.raw_image,
-                            &region.polygon,
-                            region.text.as_deref(),
-                        );
+                        item_ctx.is_boxed_critical = chunk_boxed[idx];
                         let mut decision = rules.evaluate(parsed, &item_ctx);
                         if let Some(store) = learning {
                             store.apply_to_decision(parsed, &item_ctx, &mut decision);
@@ -391,10 +398,19 @@ impl ReviewSession {
         let analysis = analyze_regions(&page.raw_image, &regions);
         let all_boxes = analysis.boxes;
         let parsed_dims = analysis.parsed;
-        let boxed_flags: Vec<bool> = regions
-            .iter()
-            .map(|r| is_boxed_critical_dimension(&page.raw_image, &r.polygon, r.text.as_deref()))
-            .collect();
+        // Regions that survive streaming unchanged reuse the boxed flag computed once per chunk;
+        // merged regions change polygon/text (and drop entries), so recompute them.
+        let boxed_flags: Vec<bool> =
+            if regions.len() == stream_boxed.len() && regions == stream_regions {
+                stream_boxed
+            } else {
+                regions
+                    .iter()
+                    .map(|r| {
+                        is_boxed_critical_dimension(&page.raw_image, &r.polygon, r.text.as_deref())
+                    })
+                    .collect()
+            };
         let mut decisions = rules.evaluate_page_with_options(
             &parsed_dims,
             general_tolerance_override,

@@ -46,9 +46,9 @@ jobs:
             $bad | ForEach-Object { Write-Error $_ }
             exit 1
           }
-          cargo +stable clippy --locked -p fastocr-update -p fastocr-cli --features online-update --all-targets -- -D warnings
+          cargo +stable clippy --locked -p fastocr-update -p fastocr-cli -p fastocr-gui --features online-update --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --locked -p fastocr-update --features online-update
+          cargo +stable test --locked -p fastocr-update -p fastocr-gui --features online-update
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows Distribution Bundle
