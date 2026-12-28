@@ -85,6 +85,8 @@ pub struct AnnotationItem {
     pub page: usize,
     pub polygon: Vec<Point>,
     pub raw_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_source: Option<String>,
     pub kind: Kind,
     pub nominal: Option<f64>,
     pub tolerance: Option<Tolerance>,
@@ -103,6 +105,11 @@ pub struct AnnotationItem {
 }
 
 impl AnnotationItem {
+    pub fn with_ocr_source(mut self, source: Option<String>) -> Self {
+        self.ocr_source = source;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_evaluated(
         id: usize,
@@ -119,6 +126,7 @@ impl AnnotationItem {
             page,
             polygon,
             raw_text,
+            ocr_source: None,
             kind: parsed.kind,
             nominal: parsed.nominal,
             tolerance: parsed.tolerance,

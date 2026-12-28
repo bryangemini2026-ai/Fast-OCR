@@ -1,4 +1,5 @@
 //! Conservative parsing of one OCR region at a time. No automatic character repair.
+mod metadata;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1110,6 +1111,7 @@ pub fn detect_notes_zones(
             y1: zone_y1,
         });
     }
+    metadata::metadata_zones(regions, &mut zones);
     zones
 }
 

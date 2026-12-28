@@ -43,6 +43,9 @@ pub struct Point {
 /// None preserves an unread region or a missing score without inventing a value.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Region {
+    /// Original token(s) before scan notation normalization or fragment recovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ocr_source: Option<String>,
     pub text: Option<String>,
     pub polygon: Vec<Point>,
     pub detection_confidence: Option<f32>,
@@ -275,6 +278,7 @@ pub fn merge_adjacent_stacked_tolerances(regions: Vec<Region>) -> Vec<Region> {
                 _ => None,
             };
             merged_into[i] = Some(Region {
+                ocr_source: regions[i].ocr_source.clone(),
                 text: Some(format!("{nom_clean} {}/{}", pair.up_text, pair.lo_text)),
                 polygon: vec![
                     Point { x: ux0, y: uy0 },
@@ -932,18 +936,21 @@ mod tests {
         let img = RgbImage::new(32, 16);
         let engine = MockCropEngine(vec![
             Region {
+                ocr_source: None,
                 text: Some("   ".to_owned()),
                 polygon: Vec::new(),
                 detection_confidence: Some(0.99),
                 recognition_confidence: Some(0.99),
             },
             Region {
+                ocr_source: None,
                 text: Some(" 25.0 ".to_owned()),
                 polygon: Vec::new(),
                 detection_confidence: Some(0.9),
                 recognition_confidence: Some(0.82),
             },
             Region {
+                ocr_source: None,
                 text: Some(" Ø25.0 ".to_owned()),
                 polygon: Vec::new(),
                 detection_confidence: Some(0.9),
@@ -956,6 +963,7 @@ mod tests {
         );
 
         let empty_engine = MockCropEngine(vec![Region {
+            ocr_source: None,
             text: Some("  ".to_owned()),
             polygon: Vec::new(),
             detection_confidence: None,
@@ -1128,6 +1136,7 @@ mod tests {
     #[test]
     fn merge_adjacent_stacked_tolerances_combines_nominal_and_deviations() {
         let make_region = |text: &str, x0: f32, y0: f32, x1: f32, y1: f32, conf: f32| Region {
+            ocr_source: None,
             text: Some(text.to_owned()),
             polygon: rect_points(x0, y0, x1, y1),
             detection_confidence: Some(conf),

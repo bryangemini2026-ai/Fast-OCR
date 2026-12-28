@@ -374,16 +374,19 @@ impl ReviewSession {
                             .collect();
                         let id = next_id;
                         next_id += 1;
-                        new_items.push(AnnotationItem::from_evaluated(
-                            id,
-                            page.page,
-                            polygon,
-                            region.text.clone(),
-                            region.detection_confidence,
-                            region.recognition_confidence,
-                            parsed,
-                            &decision,
-                        ));
+                        new_items.push(
+                            AnnotationItem::from_evaluated(
+                                id,
+                                page.page,
+                                polygon,
+                                region.text.clone(),
+                                region.detection_confidence,
+                                region.recognition_confidence,
+                                parsed,
+                                &decision,
+                            )
+                            .with_ocr_source(region.ocr_source.clone()),
+                        );
                     }
                     on_update(PageStreamUpdate::LiveBatch {
                         new_items,
@@ -461,16 +464,19 @@ impl ReviewSession {
                 .map(|pt| Point { x: pt.x, y: pt.y })
                 .collect();
             let id = items.len() + 1;
-            items.push(AnnotationItem::from_evaluated(
-                id,
-                page.page,
-                polygon,
-                region.text.clone(),
-                region.detection_confidence,
-                region.recognition_confidence,
-                parsed,
-                decision,
-            ));
+            items.push(
+                AnnotationItem::from_evaluated(
+                    id,
+                    page.page,
+                    polygon,
+                    region.text.clone(),
+                    region.detection_confidence,
+                    region.recognition_confidence,
+                    parsed,
+                    decision,
+                )
+                .with_ocr_source(region.ocr_source.clone()),
+            );
         }
 
         Ok((
@@ -848,6 +854,7 @@ impl ReviewSession {
             .iter()
             .find(|i| i.id == id)?;
         if !self.has_clean_base_images
+            || item.ocr_source.is_some()
             || !item.manual_override
             || item.status != InspectionStatus::Confirmed
             || item.tolerance.is_some()
@@ -1446,6 +1453,7 @@ impl ReviewSession {
 
         let item = if let (Some((text, conf)), Some(rule_engine)) = (ocr_result.as_ref(), rules) {
             let selected = [Region {
+                ocr_source: None,
                 text: Some(text.clone()),
                 polygon: polygon
                     .iter()
@@ -1511,6 +1519,7 @@ impl ReviewSession {
                 id: next_id,
                 page: page_num,
                 polygon,
+                ocr_source: None,
                 raw_text: ocr_result.as_ref().map(|(t, _)| t.clone()),
                 kind: Kind::Unknown,
                 nominal: None,

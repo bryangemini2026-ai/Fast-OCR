@@ -370,6 +370,26 @@ pub fn keep_dimension(image: &RgbImage, region: &Region, parsed: &ParsedDimensio
     if !is_dimension_related(parsed) || is_non_dimension_cad_graphic(image, &region.polygon, text) {
         return false;
     }
+    // A low-confidence "1" can be a cropped centerline. A digit normally has
+    // a foot or a flag and does not extend straight through the crop boundary.
+    if text == Some("1")
+        && region.detection_confidence.is_some_and(|v| v < 0.65)
+        && let Some((l, t, r, b)) =
+            polygon_clamped_bbox(&region.polygon, image.width(), image.height())
+        && (16..=256).contains(&(b - t))
+        && (r - l).abs_diff(b - t) < (b - t) / 3
+        && (l..r)
+            .filter(|&x| (t..b).any(|y| is_dark_pixel(image, x, y, 145)))
+            .count()
+            * 6
+            < (r - l) as usize
+        && (l..r).any(|x| {
+            (b - 2..b.saturating_add((b - t) / 6).min(image.height()))
+                .all(|y| is_dark_pixel(image, x, y, 145))
+        })
+    {
+        return false;
+    }
     let n = region.polygon.len().max(1) as f64;
     let x = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
     let y = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
@@ -384,6 +404,7 @@ mod tests {
     use image::Rgb;
     fn region(text: &str, x: u32, y: u32, w: u32, h: u32) -> Region {
         Region {
+            ocr_source: None,
             text: Some(text.into()),
             detection_confidence: Some(0.94),
             recognition_confidence: Some(0.99),
@@ -556,5 +577,19 @@ mod tests {
         for chunk_size in [1, 2, 3, 5, 8, regions.len()] {
             assert_incremental_matches_full(&im, &regions, chunk_size);
         }
+    }
+
+    #[test]
+    fn thin_rule_must_continue_below_one() {
+        let mut im = RgbImage::from_pixel(100, 100, Rgb([255; 3]));
+        let mut r = region("1", 20, 20, 30, 30);
+        r.detection_confidence = Some(0.55);
+        let parsed = analyze_regions(&im, std::slice::from_ref(&r))
+            .parsed
+            .remove(0);
+        ink(&mut im, 35, 22, 2, 28);
+        assert!(keep_dimension(&im, &r, &parsed));
+        ink(&mut im, 35, 50, 2, 10);
+        assert!(!keep_dimension(&im, &r, &parsed));
     }
 }

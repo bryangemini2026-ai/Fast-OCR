@@ -94,18 +94,21 @@ impl OcrEngine for MockEngine {
         if call == 1 {
             Ok(vec![
                 Region {
+                    ocr_source: None,
                     text: Some("R12".to_owned()),
                     polygon: box_poly(100.0, 100.0, 220.0, 140.0),
                     detection_confidence: Some(0.95),
                     recognition_confidence: Some(0.98),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("M10×1.5".to_owned()),
                     polygon: box_poly(300.0, 100.0, 460.0, 150.0),
                     detection_confidence: Some(0.74),
                     recognition_confidence: Some(0.91),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("100.0".to_owned()),
                     polygon: box_poly(100.0, 100.0, 160.0, 125.0),
                     detection_confidence: Some(0.96),
@@ -114,6 +117,7 @@ impl OcrEngine for MockEngine {
             ])
         } else {
             Ok(vec![Region {
+                ocr_source: None,
                 text: Some("45°".to_owned()),
                 polygon: box_poly(200.0, 240.0, 280.0, 280.0),
                 detection_confidence: Some(0.94),
@@ -726,6 +730,7 @@ impl OcrEngine for MixedNonDimEngine {
             .into_iter()
             .enumerate()
             .map(|(i, text)| Region {
+                ocr_source: None,
                 text: Some(text.to_owned()),
                 polygon: box_poly(40.0, 40.0 + i as f32 * 40.0, 180.0, 68.0 + i as f32 * 40.0),
                 detection_confidence: Some(0.96),
@@ -801,18 +806,21 @@ fn recognize_page_streaming_emits_live_batches_matching_final_ids_and_respects_t
         ) -> Result<Vec<Region>, OcrError> {
             let regions = vec![
                 Region {
+                    ocr_source: None,
                     text: Some("50".to_owned()),
                     polygon: box_poly(80.0, 80.0, 140.0, 105.0),
                     detection_confidence: Some(0.95),
                     recognition_confidence: Some(0.97),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("NOTES".to_owned()),
                     polygon: box_poly(200.0, 80.0, 290.0, 105.0),
                     detection_confidence: Some(0.95),
                     recognition_confidence: Some(0.97),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("50±5".to_owned()),
                     polygon: box_poly(80.0, 180.0, 170.0, 205.0),
                     detection_confidence: Some(0.95),
@@ -916,24 +924,28 @@ fn streaming_incremental_analysis_matches_full_pass_across_chunk_interactions() 
         ) -> Result<Vec<Region>, OcrError> {
             let regions = vec![
                 Region {
+                    ocr_source: None,
                     text: Some("0.03".to_owned()),
                     polygon: box_poly(138.0, 66.0, 231.0, 115.0),
                     detection_confidence: Some(0.94),
                     recognition_confidence: Some(0.99),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("1".to_owned()),
                     polygon: box_poly(68.0, 68.0, 110.0, 107.0),
                     detection_confidence: Some(0.58),
                     recognition_confidence: Some(0.99),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("⌖".to_owned()),
                     polygon: box_poly(300.0, 100.0, 340.0, 130.0),
                     detection_confidence: Some(0.94),
                     recognition_confidence: Some(0.99),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("0.05".to_owned()),
                     polygon: box_poly(350.0, 100.0, 440.0, 130.0),
                     detection_confidence: Some(0.94),
@@ -1091,6 +1103,7 @@ fn add_manual_item_from_bbox_handles_manual_ocr_override_and_id_allocation() {
     impl OcrEngine for SingleCropMock {
         fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
             Ok(vec![Region {
+                ocr_source: None,
                 text: Some(self.text.to_owned()),
                 polygon: box_poly(0.0, 0.0, 40.0, 20.0),
                 detection_confidence: Some(1.0),
@@ -1202,48 +1215,56 @@ fn streaming_page_assigns_cmm_to_gdt_and_excludes_notes_zone_numbers() {
         fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
             Ok(vec![
                 Region {
+                    ocr_source: None,
                     text: Some("Ø0.1M".to_owned()),
                     polygon: box_poly(120.0, 80.0, 220.0, 110.0),
                     detection_confidence: Some(0.86),
                     recognition_confidence: Some(0.90),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("2xM8 관통".to_owned()),
                     polygon: box_poly(300.0, 80.0, 420.0, 108.0),
                     detection_confidence: Some(0.89),
                     recognition_confidence: Some(0.90),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("φ0.3".to_owned()),
                     polygon: box_poly(305.0, 106.0, 415.0, 136.0),
                     detection_confidence: Some(0.85),
                     recognition_confidence: Some(0.85),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("00.4".to_owned()),
                     polygon: box_poly(120.0, 200.0, 220.0, 230.0),
                     detection_confidence: Some(0.88),
                     recognition_confidence: Some(0.95),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("주기".to_owned()),
                     polygon: box_poly(600.0, 250.0, 660.0, 275.0),
                     detection_confidence: Some(0.95),
                     recognition_confidence: Some(0.99),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("1".to_owned()),
                     polygon: box_poly(610.0, 300.0, 625.0, 322.0),
                     detection_confidence: Some(0.90),
                     recognition_confidence: Some(0.99),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("2".to_owned()),
                     polygon: box_poly(610.0, 330.0, 625.0, 352.0),
                     detection_confidence: Some(0.90),
                     recognition_confidence: Some(0.99),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("50.0".to_owned()),
                     polygon: box_poly(150.0, 350.0, 220.0, 380.0),
                     detection_confidence: Some(0.95),
@@ -1323,12 +1344,14 @@ fn boxed_critical_dimension_stays_vc_on_2mm_initial_and_live_reload() {
         fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
             Ok(vec![
                 Region {
+                    ocr_source: None,
                     text: Some("310.0".to_owned()),
                     polygon: box_poly(92.0, 92.0, 248.0, 163.0),
                     detection_confidence: Some(0.96),
                     recognition_confidence: Some(0.98),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("967.0".to_owned()),
                     polygon: box_poly(320.0, 95.0, 460.0, 155.0),
                     detection_confidence: Some(0.95),
@@ -1559,12 +1582,14 @@ fn learning_is_advisory_in_streaming_and_reload() {
         fn recognize(&self, _image: &RgbImage) -> Result<Vec<Region>, OcrError> {
             Ok(vec![
                 Region {
+                    ocr_source: None,
                     polygon: box_poly(40.0, 40.0, 140.0, 70.0),
                     text: Some("50.0".to_owned()),
                     detection_confidence: Some(0.95),
                     recognition_confidence: Some(0.96),
                 },
                 Region {
+                    ocr_source: None,
                     polygon: box_poly(40.0, 120.0, 140.0, 150.0),
                     text: Some("M10×1.5".to_owned()),
                     detection_confidence: Some(0.95),

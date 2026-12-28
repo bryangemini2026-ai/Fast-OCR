@@ -508,16 +508,19 @@ fn process_single_document(
                 .map(|pt| Point { x: pt.x, y: pt.y })
                 .collect();
             let id = items.len() + 1;
-            items.push(AnnotationItem::from_evaluated(
-                id,
-                page.number,
-                polygon,
-                region.text.clone(),
-                region.detection_confidence,
-                region.recognition_confidence,
-                parsed,
-                decision,
-            ));
+            items.push(
+                AnnotationItem::from_evaluated(
+                    id,
+                    page.number,
+                    polygon,
+                    region.text.clone(),
+                    region.detection_confidence,
+                    region.recognition_confidence,
+                    parsed,
+                    decision,
+                )
+                .with_ocr_source(region.ocr_source.clone()),
+            );
         }
 
         let auto_cnt = items

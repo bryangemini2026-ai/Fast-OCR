@@ -1,0 +1,201 @@
+//! Recheck the original pixels, without using page coordinates or a drawing key.
+use super::*;
+use crate::polygon_clamped_bbox;
+
+fn leading_slash(image: &RgbImage) -> bool {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let Some((luma, t, _)) = to_luma_and_threshold(image) else {
+        return false;
+    };
+    // The resampled recognition crop can include an extension line or a box.
+    // Discard peripheral rules and speckles before measuring the leading glyph.
+    [t, t.saturating_sub(30), t.saturating_add(30)]
+        .into_iter()
+        .any(|level| {
+            let mut pixels = luma.clone();
+            for (y, line) in pixels.chunks_exact_mut(w).enumerate() {
+                if (y < h / 4 || y >= h - h / 4)
+                    && line.iter().filter(|&&v| v <= level).count() * 2 > w
+                {
+                    line.fill(255)
+                }
+            }
+            let glyphs = extract_ink_clusters(&pixels, w, h, level);
+            let Some(c) = glyphs.into_iter().find(|g| {
+                g.width() * 6 >= h && g.height() * 3 >= h && g.min_y < h * 2 / 3 && g.max_y > h / 3
+            }) else {
+                return false;
+            };
+            c.min_x * 3 < w
+                && c.max_x * 4 < w * 3
+                && c.width() * 3 >= c.height() * 2
+                && c.width() * 2 <= 3 * c.height()
+                && check_slashed_topology_at_threshold(&pixels, w, c, level)
+        })
+}
+
+pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
+    let Some(raw) = region.text.as_deref() else {
+        return;
+    };
+    let Some(value) = raw.strip_prefix(['0', 'ø', '∅', '⌀']) else {
+        return;
+    };
+    if !value.starts_with(|c: char| c.is_ascii_digit()) {
+        return;
+    }
+    let inferred = raw.starts_with('0');
+    if inferred {
+        let Some((l, t, r, b)) =
+            polygon_clamped_bbox(&region.polygon, image.width(), image.height())
+        else {
+            return;
+        };
+        if (r - l).min(b - t) < 10 || (r - l).max(b - t) > 1024 {
+            return;
+        }
+        let patch = imageops::crop_imm(image, l, t, r - l, b - t).to_image();
+        let upright = if b - t > r - l {
+            imageops::rotate90(&patch)
+        } else {
+            patch
+        };
+        if !leading_slash(&upright) {
+            return;
+        }
+        // A model score for zero does not measure confidence in a recovered diameter.
+        region.recognition_confidence = None;
+    }
+    region.ocr_source = region.text.replace(format!("Ø{value}"));
+}
+
+fn single_digit(r: &Region) -> Option<&str> {
+    r.text
+        .as_deref()
+        .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
+}
+
+// Vertical labels can be cut in two by a horizontal extension line. Only join
+// overlapping boxes if both fragments and the re-read agree in drawing order.
+fn vertical_pair(image: &RgbImage, a: &Region, b: &Region) -> Option<(Region, RgbImage)> {
+    let (top, bottom) = (single_digit(a)?, single_digit(b)?);
+    if bottom == "0"
+        || ![a, b].iter().all(|r| {
+            r.detection_confidence
+                .is_some_and(|v| v < fastocr_parse::MIN_CONFIDENCE)
+        })
+    {
+        return None;
+    }
+    let bounds = |r: &Region| polygon_clamped_bbox(&r.polygon, image.width(), image.height());
+    let (x, y, r, d) = bounds(a)?;
+    let (l, u, e, f) = bounds(b)?;
+    let (left, right) = (x.min(l), r.max(e));
+    let w = right - left;
+    if !(16..=384).contains(&w)
+        || y >= u
+        || u >= d
+        || d >= f
+        || (d - u) * 3 > w
+        || r.min(e).saturating_sub(x.max(l)) * 4 < w * 3
+        || f - y < w
+        || (f - y) * 2 > w * 3
+    {
+        return None;
+    }
+    let mut patch = imageops::crop_imm(image, left, y, w, f - y).to_image();
+    let mut removed = 0;
+    for row in u.saturating_sub(w / 8).max(y)..d {
+        if (left..right)
+            .filter(|&col| crate::is_dark_pixel(image, col, row, 145))
+            .count()
+            * 4
+            >= w as usize * 3
+        {
+            removed += 1;
+            for col in 0..w {
+                patch.put_pixel(col, row - y, Rgb([255; 3]))
+            }
+        }
+    }
+    if removed == 0 || removed * 6 > w {
+        return None;
+    }
+    let candidate = Region {
+        text: Some(format!("{bottom}{top}")),
+        ocr_source: Some(format!("{bottom} | {top}")),
+        detection_confidence: None,
+        recognition_confidence: None,
+        polygon: [(left, y), (right, y), (right, f), (left, f)]
+            .map(|(x, y)| Point {
+                x: x as f32,
+                y: y as f32,
+            })
+            .to_vec(),
+    };
+    Some((candidate, imageops::rotate90(&patch)))
+}
+
+impl OarEngine {
+    pub(super) fn join_fragments(
+        &self,
+        image: &RgbImage,
+        regions: &mut Vec<Region>,
+    ) -> Result<(), OcrError> {
+        // Work across recognition batch boundaries, after the streaming preview.
+        let mut consumed = vec![false; regions.len()];
+        for i in 0..regions.len() {
+            if consumed[i] || single_digit(&regions[i]).is_none() {
+                continue;
+            }
+            for j in i + 1..regions.len() {
+                if consumed[j] {
+                    continue;
+                }
+                let Some((mut candidate, patch)) = vertical_pair(image, &regions[i], &regions[j])
+                else {
+                    continue;
+                };
+                let input = Arc::new(pad_border(&patch, CROP_BORDER_PX));
+                if let Some((text, score)) = recognize_batch(&self.recognizer, &[input])?.pop()
+                    && Some(text.trim()) == candidate.text.as_deref()
+                    && score >= MIN_UPRIGHT_CONFIDENCE
+                {
+                    candidate.recognition_confidence = Some(score);
+                    regions[i] = candidate;
+                    consumed[j] = true;
+                    break;
+                }
+            }
+        }
+        let mut removed = consumed.into_iter();
+        regions.retain(|_| removed.next() == Some(false));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joining_requires_a_rule_and_uncertain_boxes() {
+    let digit = |s: &str, y: f32, b: f32| Region {
+        text: Some(s.to_owned()),
+        ocr_source: None,
+        detection_confidence: Some(0.65),
+        recognition_confidence: Some(0.99),
+        polygon: [(0., y), (40., y), (40., b), (0., b)]
+            .map(|(x, y)| Point { x, y })
+            .to_vec(),
+    };
+    let mut im = RgbImage::from_pixel(40, 55, Rgb([255; 3]));
+    let mut a = digit("5", 0., 32.);
+    let b = digit("2", 29., 55.);
+    assert!(vertical_pair(&im, &a, &b).is_none());
+    for x in 0..40 {
+        im.put_pixel(x, 30, Rgb([0; 3]))
+    }
+    let (joined, _) = vertical_pair(&im, &a, &b).unwrap();
+    assert_eq!(joined.text.as_deref(), Some("25"));
+    assert_eq!(joined.ocr_source.as_deref(), Some("2 | 5"));
+    a.detection_confidence = Some(0.99);
+    assert!(vertical_pair(&im, &a, &b).is_none());
+}
