@@ -384,8 +384,16 @@ pub fn keep_dimension(image: &RgbImage, region: &Region, parsed: &ParsedDimensio
             * 6
             < (r - l) as usize
         && (l..r).any(|x| {
-            (b - 2..b.saturating_add((b - t) / 6).min(image.height()))
-                .all(|y| is_dark_pixel(image, x, y, 145))
+            let h = b - t;
+            let dark = |y| is_dark_pixel(image, x, y, 145);
+            // A dashed axis may end at the crop. Look across the perpendicular
+            // rule for a second aligned stroke rather than discarding every thin 1.
+            (t + h / 4..b - 2).all(dark)
+                && ((b + h / 6 <= image.height() && (b - 2..b + h / 6).all(dark))
+                    || (t >= 2 * h
+                        && (t - h / 2..t)
+                            .any(|y| (l..r).all(|col| is_dark_pixel(image, col, y, 145)))
+                        && (t - 2 * h..t - h / 2).filter(|&y| dark(y)).count() >= h as usize / 2))
         })
     {
         return false;
@@ -580,7 +588,18 @@ mod tests {
     }
 
     #[test]
-    fn thin_rule_must_continue_below_one() {
+    fn thin_rule_requires_aligned_continuation() {
+        let mut axis = RgbImage::from_pixel(100, 140, Rgb([255; 3]));
+        let mut dash = region("1", 20, 80, 30, 30);
+        dash.detection_confidence = Some(0.55);
+        let dim = analyze_regions(&axis, std::slice::from_ref(&dash))
+            .parsed
+            .remove(0);
+        ink(&mut axis, 35, 82, 2, 28);
+        ink(&mut axis, 20, 72, 30, 3);
+        assert!(keep_dimension(&axis, &dash, &dim));
+        ink(&mut axis, 35, 30, 2, 20);
+        assert!(!keep_dimension(&axis, &dash, &dim));
         let mut im = RgbImage::from_pixel(100, 100, Rgb([255; 3]));
         let mut r = region("1", 20, 20, 30, 30);
         r.detection_confidence = Some(0.55);
