@@ -4142,7 +4142,20 @@ impl FastOcrApp {
                             .num_columns(4)
                             .spacing([8.0, 3.0])
                             .show(ui, |ui| {
-                                ui.label(RichText::new("원문").size(11.5).color(pal.muted));
+                                if let Some(raw) = &item.ocr_source {
+                                    ui.label("보정 전 OCR");
+                                    ui.label(raw);
+                                    ui.end_row();
+                                }
+                                ui.label(
+                                    RichText::new(if item.ocr_source.is_some() {
+                                        "보정값"
+                                    } else {
+                                        "원문"
+                                    })
+                                    .size(11.5)
+                                    .color(pal.muted),
+                                );
                                 ui.label(
                                     RichText::new(item.raw_text.as_deref().unwrap_or("(없음)"))
                                         .strong()

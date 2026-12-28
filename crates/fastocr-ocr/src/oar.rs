@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{OcrEngine, OcrError, OcrProgress, Point, Region};
 
+mod precision;
 mod recovery;
 
 const DET_MODEL: &str = "pp-ocrv6_small_det.onnx";
@@ -1356,6 +1357,7 @@ impl OarEngine {
             .iter()
             .zip(outputs)
             .map(|((det, _, _), rec)| Region {
+                ocr_source: None,
                 text: rec.text,
                 polygon: det
                     .bbox
@@ -1448,6 +1450,9 @@ impl OcrEngine for OarEngine {
         for chunk in valid_items.chunks(STREAM_CHUNK_SIZE) {
             let mut chunk_regions = self.recognize_chunk(chunk)?;
             self.refine_scan(image, &mut chunk_regions)?;
+            for region in &mut chunk_regions {
+                precision::diameter(image, region);
+            }
             processed += chunk.len();
             all_regions.extend(chunk_regions.iter().cloned());
             on_progress(OcrProgress::Batch {
@@ -1457,6 +1462,7 @@ impl OcrEngine for OarEngine {
             });
         }
 
+        self.join_fragments(image, &mut all_regions)?;
         Ok(all_regions)
     }
 }
@@ -1712,5 +1718,30 @@ mod tests {
         let mut single = RgbImage::from_pixel(120, 48, white);
         draw_block(&mut single, 10, 12, 104, 36);
         assert!(split_stacked_tolerance_crop(&single).is_none());
+    }
+
+    #[test]
+    fn diameter_needs_a_slash_and_records_the_original() {
+        let mut im = RgbImage::from_pixel(90, 44, Rgb([255; 3]));
+        let mut r = Region {
+            ocr_source: None,
+            text: Some("09".into()),
+            polygon: [(0., 0.), (90., 0.), (90., 44.), (0., 44.)]
+                .map(|(x, y)| Point { x, y })
+                .to_vec(),
+            detection_confidence: Some(0.95),
+            recognition_confidence: Some(0.99),
+        };
+        draw_ring(&mut im, 20., 22., 14., 14., 1.8, false);
+        precision::diameter(&im, &mut r);
+        assert_eq!(r.text.as_deref(), Some("09"));
+        draw_ring(&mut im, 20., 22., 14., 14., 1.8, true);
+        precision::diameter(&im, &mut r);
+        assert_eq!(r.text.as_deref(), Some("Ø9"));
+        assert_eq!(r.ocr_source.as_deref(), Some("09"));
+        assert_eq!(r.recognition_confidence, None);
+        r.text = Some("0.9".into());
+        precision::diameter(&im, &mut r);
+        assert_eq!(r.text.as_deref(), Some("0.9"));
     }
 }

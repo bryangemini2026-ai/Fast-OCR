@@ -1,0 +1,170 @@
+//! Exclude individual annotation cells, never a whole drawing strip.
+use super::{ExclusionZone, TextRegionBox};
+
+fn center((_, (x, y, r, b)): &TextRegionBox<'_>) -> (f32, f32) {
+    ((x + r) * 0.5, (y + b) * 0.5)
+}
+fn zone(zones: &mut Vec<ExclusionZone>, b: &TextRegionBox<'_>) {
+    let (x, y) = center(b);
+    // Restrict the exclusion to this OCR center; a nearby dimension can overlap the box.
+    zones.push(ExclusionZone {
+        x0: x - 0.5,
+        x1: x + 0.5,
+        y0: y - 0.5,
+        y1: y + 0.5,
+    });
+}
+fn integer(t: &str) -> bool {
+    (1..=3).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_digit())
+}
+fn header(t: Option<&str>, names: &[&str]) -> bool {
+    t.is_some_and(|t| names.iter().any(|n| t.trim().eq_ignore_ascii_case(n)))
+}
+pub(super) fn metadata_zones(rows: &[TextRegionBox<'_>], zones: &mut Vec<ExclusionZone>) {
+    for row in rows {
+        let Some(t) = row.0.map(str::trim) else {
+            continue;
+        };
+        let (x, y) = center(row);
+        let (_, top, right, bottom) = row.1;
+        let h = bottom - top;
+        if h < 4.0 {
+            continue;
+        }
+        let tag = t
+            .strip_prefix('(')
+            .and_then(|v| v.strip_suffix(')'))
+            .is_some_and(|n| n.starts_with('0') && integer(n))
+            || t.split_once('-').is_some_and(|(a, b)| {
+                integer(a) && b.len() == 1 && b.as_bytes()[0].is_ascii_uppercase()
+            });
+        if tag
+            && rows.iter().any(|other| {
+                let (l, _, _, _) = other.1;
+                l >= right - h * 0.2
+                    && l < right + h * 2.0
+                    && (center(other).1 - y).abs() < h * 0.5
+                    && other.0.is_some_and(|s| {
+                        s.chars().filter(|c| ('가'..='힣').contains(c)).count() >= 3
+                            && !s.contains(['±', 'Ø', '⌀'])
+                    })
+            })
+        {
+            zone(zones, row);
+        }
+        if header(Some(t), &["척도", "scale"]) {
+            // Projection caption above adjacent unit and scale headers (e.g. 제3각).
+            if rows.iter().any(|o| {
+                header(o.0, &["단위", "unit", "units"])
+                    && (center(o).1 - y).abs() < h
+                    && (x - center(o).0).abs() < h * 7.0
+            }) {
+                for o in rows {
+                    let (a, b) = center(o);
+                    let (l, u, r, d) = o.1;
+                    if matches!(o.0, Some("1" | "3"))
+                        && (x - a).abs() < h
+                        && (h * 1.5..h * 4.5).contains(&(y - b))
+                        && r - l > 1.6 * (d - u)
+                    {
+                        zone(zones, o);
+                    }
+                }
+            }
+        }
+        if !header(Some(t), &["번호", "품번", "no.", "item"]) {
+            continue;
+        }
+        // Require a consistent four-column parts list. Stop at the first broken row.
+        let column = |keys: &[&str]| {
+            rows.iter()
+                .filter(|o| {
+                    let (a, b) = center(o);
+                    a > x && a - x < 32.0 * h && (b - y).abs() < h && header(o.0, keys)
+                })
+                .map(|o| center(o).0)
+                .min_by(f32::total_cmp)
+        };
+        let (Some(name), Some(material), Some(qty)) = (
+            column(&["품명", "명칭", "description", "name"]),
+            column(&["재질", "material"]),
+            column(&["수량", "qty", "qty."]),
+        ) else {
+            continue;
+        };
+        if !(name < material && material < qty) {
+            continue;
+        }
+        let mut ids: Vec<_> = rows
+            .iter()
+            .filter(|o| (center(o).0 - x).abs() < h && center(o).1 > y && o.0.is_some_and(integer))
+            .collect();
+        ids.sort_by(|a, b| center(a).1.total_cmp(&center(b).1));
+        let mut last = y;
+        for id in ids {
+            let cy = center(id).1;
+            if !(0.65 * h..2.6 * h).contains(&(cy - last)) {
+                break;
+            }
+            let cell = |cx: f32| {
+                rows.iter()
+                    .find(|o| {
+                        let (a, b) = center(o);
+                        (a - cx).abs() < h && (b - cy).abs() < h * 0.65
+                    })
+                    .and_then(|o| o.0.map(|s| (o, s)))
+            };
+            let (Some((_, part)), Some((_, mat)), Some((count, n))) =
+                (cell(name), cell(material), cell(qty))
+            else {
+                break;
+            };
+            if !part.chars().any(char::is_alphabetic)
+                || !mat.chars().any(char::is_alphabetic)
+                || !integer(n)
+            {
+                break;
+            }
+            zone(zones, id);
+            zone(zones, count);
+            last = cy;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_identifiers_with_context_are_filtered() {
+        let data = [
+            (Some("(01)"), (0., 0., 20., 20.)),
+            (Some("구동부"), (35., 0., 120., 20.)),
+            (Some("(01)"), (0., 100., 20., 120.)),
+            (Some("12-A"), (0., 150., 40., 170.)),
+            (Some("Ø30"), (50., 150., 120., 170.)),
+        ];
+        let mut z = vec![];
+        metadata_zones(&data, &mut z);
+        assert_eq!(z.len(), 1);
+        assert!(z[0].contains_center(10., 10.));
+    }
+    #[test]
+    fn parts_list_ends_at_missing_material() {
+        let rows = [
+            (Some("번호"), (0., 0., 20., 20.)),
+            (Some("품명"), (60., 0., 80., 20.)),
+            (Some("재질"), (120., 0., 140., 20.)),
+            (Some("수량"), (180., 0., 200., 20.)),
+            (Some("02"), (0., 30., 20., 50.)),
+            (Some("부시"), (60., 30., 80., 50.)),
+            (Some("S45C"), (120., 30., 140., 50.)),
+            (Some("2"), (180., 30., 200., 50.)),
+            (Some("35"), (0., 60., 20., 80.)),
+        ];
+        let mut z = vec![];
+        metadata_zones(&rows, &mut z);
+        assert_eq!(z.len(), 2);
+        assert!(!z.iter().any(|z| z.contains_center(10., 70.)));
+    }
+}

@@ -97,12 +97,14 @@ impl OcrEngine for MockEngine {
         if image.width() == 640 {
             Ok(vec![
                 Region {
+                    ocr_source: None,
                     text: Some("R12".to_owned()),
                     polygon: box_poly(60.0, 80.0, 140.0, 110.0),
                     detection_confidence: Some(0.95),
                     recognition_confidence: Some(0.98),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("50±0.03".to_owned()),
                     polygon: box_poly(200.0, 80.0, 320.0, 110.0),
                     detection_confidence: Some(0.94),
@@ -112,12 +114,14 @@ impl OcrEngine for MockEngine {
         } else {
             Ok(vec![
                 Region {
+                    ocr_source: None,
                     text: Some("400.0".to_owned()),
                     polygon: box_poly(100.0, 140.0, 220.0, 170.0),
                     detection_confidence: Some(0.93),
                     recognition_confidence: Some(0.95),
                 },
                 Region {
+                    ocr_source: None,
                     text: Some("M10×1.5".to_owned()),
                     polygon: box_poly(300.0, 140.0, 440.0, 170.0),
                     detection_confidence: Some(0.72),
@@ -713,6 +717,7 @@ impl OcrEngine for MixedNonDimCliEngine {
             .into_iter()
             .enumerate()
             .map(|(i, text)| Region {
+                ocr_source: None,
                 text: Some(text.to_owned()),
                 polygon: box_poly(40.0, 40.0 + i as f32 * 40.0, 200.0, 70.0 + i as f32 * 40.0),
                 detection_confidence: Some(0.95),

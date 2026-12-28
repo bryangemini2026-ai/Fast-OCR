@@ -32,6 +32,7 @@ impl OcrEngine for TestEngine {
             return Ok(vec![]);
         }
         Ok(vec![Region {
+            ocr_source: None,
             text: Some(first.to_string()),
             polygon: vec![Point { x: 0.0, y: 0.0 }],
             detection_confidence: Some(0.75),

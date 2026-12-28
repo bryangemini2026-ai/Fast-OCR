@@ -183,6 +183,7 @@ impl OarEngine {
                         && score >= MIN_PRIMARY_CONFIDENCE
                     {
                         parts.push(Region {
+                            ocr_source: None,
                             text: Some(value),
                             recognition_confidence: Some(score),
                             detection_confidence: None,
@@ -232,6 +233,7 @@ mod tests {
     fn only_a_single_baseline_dot_inside_a_frame_can_replace_a_colon() {
         let mut im = RgbImage::from_pixel(200, 150, Rgb([255; 3]));
         let r = Region {
+            ocr_source: None,
             polygon: [(50, 40), (146, 40), (146, 100), (50, 100)]
                 .map(|(x, y)| Point {
                     x: x as f32,

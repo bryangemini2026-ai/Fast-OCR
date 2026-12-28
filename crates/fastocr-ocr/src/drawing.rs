@@ -370,6 +370,34 @@ pub fn keep_dimension(image: &RgbImage, region: &Region, parsed: &ParsedDimensio
     if !is_dimension_related(parsed) || is_non_dimension_cad_graphic(image, &region.polygon, text) {
         return false;
     }
+    // A low-confidence "1" can be a cropped centerline. A digit normally has
+    // a foot or a flag and does not extend straight through the crop boundary.
+    if text == Some("1")
+        && region.detection_confidence.is_some_and(|v| v < 0.65)
+        && let Some((l, t, r, b)) =
+            polygon_clamped_bbox(&region.polygon, image.width(), image.height())
+        && (16..=256).contains(&(b - t))
+        && (r - l).abs_diff(b - t) < (b - t) / 3
+        && (l..r)
+            .filter(|&x| (t..b).any(|y| is_dark_pixel(image, x, y, 145)))
+            .count()
+            * 6
+            < (r - l) as usize
+        && (l..r).any(|x| {
+            let h = b - t;
+            let dark = |y| is_dark_pixel(image, x, y, 145);
+            // A dashed axis may end at the crop. Look across the perpendicular
+            // rule for a second aligned stroke rather than discarding every thin 1.
+            (t + h / 4..b - 2).all(dark)
+                && ((b + h / 6 <= image.height() && (b - 2..b + h / 6).all(dark))
+                    || (t >= 2 * h
+                        && (t - h / 2..t)
+                            .any(|y| (l..r).all(|col| is_dark_pixel(image, col, y, 145)))
+                        && (t - 2 * h..t - h / 2).filter(|&y| dark(y)).count() >= h as usize / 2))
+        })
+    {
+        return false;
+    }
     let n = region.polygon.len().max(1) as f64;
     let x = region.polygon.iter().map(|p| f64::from(p.x)).sum::<f64>() / n;
     let y = region.polygon.iter().map(|p| f64::from(p.y)).sum::<f64>() / n;
@@ -384,6 +412,7 @@ mod tests {
     use image::Rgb;
     fn region(text: &str, x: u32, y: u32, w: u32, h: u32) -> Region {
         Region {
+            ocr_source: None,
             text: Some(text.into()),
             detection_confidence: Some(0.94),
             recognition_confidence: Some(0.99),
@@ -556,5 +585,30 @@ mod tests {
         for chunk_size in [1, 2, 3, 5, 8, regions.len()] {
             assert_incremental_matches_full(&im, &regions, chunk_size);
         }
+    }
+
+    #[test]
+    fn thin_rule_requires_aligned_continuation() {
+        let mut axis = RgbImage::from_pixel(100, 140, Rgb([255; 3]));
+        let mut dash = region("1", 20, 80, 30, 30);
+        dash.detection_confidence = Some(0.55);
+        let dim = analyze_regions(&axis, std::slice::from_ref(&dash))
+            .parsed
+            .remove(0);
+        ink(&mut axis, 35, 82, 2, 28);
+        ink(&mut axis, 20, 72, 30, 3);
+        assert!(keep_dimension(&axis, &dash, &dim));
+        ink(&mut axis, 35, 30, 2, 20);
+        assert!(!keep_dimension(&axis, &dash, &dim));
+        let mut im = RgbImage::from_pixel(100, 100, Rgb([255; 3]));
+        let mut r = region("1", 20, 20, 30, 30);
+        r.detection_confidence = Some(0.55);
+        let parsed = analyze_regions(&im, std::slice::from_ref(&r))
+            .parsed
+            .remove(0);
+        ink(&mut im, 35, 22, 2, 28);
+        assert!(keep_dimension(&im, &r, &parsed));
+        ink(&mut im, 35, 50, 2, 10);
+        assert!(!keep_dimension(&im, &r, &parsed));
     }
 }
