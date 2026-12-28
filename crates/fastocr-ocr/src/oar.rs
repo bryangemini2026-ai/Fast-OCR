@@ -20,7 +20,9 @@ use oar_ocr::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{OcrEngine, OcrError, Point, Region};
+use crate::{OcrEngine, OcrError, OcrProgress, Point, Region};
+
+mod recovery;
 
 const DET_MODEL: &str = "pp-ocrv6_small_det.onnx";
 const REC_MODEL: &str = "pp-ocrv6_small_rec.onnx";
@@ -43,7 +45,10 @@ pub const REQUIRED_ASSET_FILES: [&str; 7] = [
 ];
 
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
-const REC_BATCH_LIMIT: usize = 4;
+const REC_BATCH_LIMIT: usize = 16;
+const STREAM_CHUNK_SIZE: usize = 8;
+const ORI_BATCH_LIMIT: usize = 64;
+const MAX_POSTPROCESS_CROP_PIXELS: u64 = 4_000_000;
 const CROP_BORDER_PX: u32 = 4;
 const MIN_UPRIGHT_CONFIDENCE: f32 = 0.88;
 const MIN_PRIMARY_CONFIDENCE: f32 = 0.90;
@@ -90,15 +95,19 @@ impl OarEngine {
 
         let det_config = TextDetectionConfig::default()
             .with_score_threshold(0.3)
-            .with_box_threshold(0.55)
+            .with_box_threshold(0.48)
             .with_unclip_ratio(1.5)
             .with_max_candidates(3000)
             .with_limit_side_len(64)
             .with_limit_type(LimitType::Min)
-            .with_max_side_len(4000);
+            .with_max_side_len(5760);
         let detector = TextDetectionPredictor::builder()
             .with_config(det_config)
-            .tiling(DetectionTiling::default())
+            .tiling(
+                DetectionTiling::default()
+                    .with_window(1280)
+                    .with_overlap(256),
+            )
             .build(ModelSource::from(det_bytes))
             .map_err(init_error)?;
 
@@ -206,6 +215,14 @@ fn pad_border(crop: &RgbImage, border: u32) -> RgbImage {
     if border == 0 || w == 0 || h == 0 {
         return crop.clone();
     }
+    let Some(double_border) = border.checked_mul(2) else {
+        return crop.clone();
+    };
+    let (Some(padded_w), Some(padded_h)) =
+        (w.checked_add(double_border), h.checked_add(double_border))
+    else {
+        return crop.clone();
+    };
     let corners = [
         crop.get_pixel(0, 0).0,
         crop.get_pixel(w - 1, 0).0,
@@ -216,7 +233,7 @@ fn pad_border(crop: &RgbImage, border: u32) -> RgbImage {
         let sum: u16 = corners.iter().map(|px| u16::from(px[c])).sum();
         (sum / 4) as u8
     }));
-    let mut padded = RgbImage::from_pixel(w + 2 * border, h + 2 * border, bg);
+    let mut padded = RgbImage::from_pixel(padded_w, padded_h, bg);
     imageops::overlay(&mut padded, crop, i64::from(border), i64::from(border));
     padded
 }
@@ -282,19 +299,24 @@ fn batch_p180(
     if crops.is_empty() {
         return Ok(Vec::new());
     }
-    let refs: Vec<&RgbImage> = crops.iter().map(AsRef::as_ref).collect();
-    let result = line_ori
-        .predict_refs(&refs)
-        .map_err(|error| OcrError::Prediction(error.to_string()))?;
-    Ok(result
-        .orientations
-        .into_iter()
-        .map(|preds| match preds.first() {
-            Some(c) if c.label == "180" => c.score,
-            Some(c) if c.label == "0" => (1.0 - c.score).clamp(0.0, 1.0),
-            _ => 0.0,
-        })
-        .collect())
+    let mut out = Vec::with_capacity(crops.len());
+    for chunk in crops.chunks(ORI_BATCH_LIMIT) {
+        let refs: Vec<&RgbImage> = chunk.iter().map(AsRef::as_ref).collect();
+        let result = line_ori
+            .predict_refs(&refs)
+            .map_err(|error| OcrError::Prediction(error.to_string()))?;
+        out.extend(
+            result
+                .orientations
+                .into_iter()
+                .map(|preds| match preds.first() {
+                    Some(c) if c.label == "180" => c.score,
+                    Some(c) if c.label == "0" => (1.0 - c.score).clamp(0.0, 1.0),
+                    _ => 0.0,
+                }),
+        );
+    }
+    Ok(out)
 }
 
 fn effective_orientation_score(rec_score: f32, p_180: f32) -> f32 {
@@ -303,11 +325,15 @@ fn effective_orientation_score(rec_score: f32, p_180: f32) -> f32 {
 
 fn to_luma_and_threshold(crop: &RgbImage) -> Option<(Vec<u8>, u8, f32)> {
     let (w, h) = crop.dimensions();
-    if w == 0 || h == 0 {
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels == 0 || pixels > MAX_POSTPROCESS_CROP_PIXELS {
         return None;
     }
+    let Ok(cap) = usize::try_from(pixels) else {
+        return None;
+    };
     let mut hist = [0u32; 256];
-    let mut luma = Vec::with_capacity((w * h) as usize);
+    let mut luma = Vec::with_capacity(cap);
     for px in crop.pixels() {
         let g =
             ((u16::from(px[0]) * 77 + u16::from(px[1]) * 150 + u16::from(px[2]) * 29) >> 8) as u8;
@@ -426,11 +452,13 @@ fn restore_hangul_spaces_from_pixels(text: &str, crop: &RgbImage) -> String {
         }
         let expected_x = min_x as f32 + ink_span * (cum_weight / total_weight);
         let radius = (0.20 * ink_span).max(4.0);
-        let lo = ((expected_x - radius).floor() as isize).max(min_x as isize) as usize;
+        let lo = (((expected_x - radius).floor() as isize).max(min_x as isize) as usize).min(max_x);
         let hi = ((expected_x + radius).ceil() as isize).min(max_x as isize) as usize;
-        let max_gap = widest_blank_run(&col_has_ink[lo..=hi]);
-        if (max_gap as f32) >= 0.24 * ink_h {
-            out.push(' ');
+        if lo <= hi && hi < col_has_ink.len() {
+            let max_gap = widest_blank_run(&col_has_ink[lo..=hi]);
+            if (max_gap as f32) >= 0.24 * ink_h {
+                out.push(' ');
+            }
         }
     }
     out
@@ -550,16 +578,16 @@ struct Cavity {
     cy: f32,
 }
 
-fn check_slashed_topology_at_threshold(
+fn glyph_cavities(
     luma: &[u8],
     img_w: usize,
     cluster: InkCluster,
     threshold: u8,
-) -> bool {
+) -> (Vec<Cavity>, Vec<bool>) {
     let pw = cluster.width();
     let ph = cluster.height();
     if pw < 5 || ph < 5 {
-        return false;
+        return (Vec::new(), Vec::new());
     }
     let gw = pw + 2;
     let gh = ph + 2;
@@ -630,6 +658,18 @@ fn check_slashed_topology_at_threshold(
     let min_area = if pw * ph < 120 { 1 } else { 2 };
     cavities.retain(|c| c.area >= min_area);
     cavities.sort_by_key(|a| std::cmp::Reverse(a.area));
+    (cavities, is_ink)
+}
+
+fn check_slashed_topology_at_threshold(
+    luma: &[u8],
+    img_w: usize,
+    cluster: InkCluster,
+    threshold: u8,
+) -> bool {
+    let (pw, ph) = (cluster.width(), cluster.height());
+    let (gw, gh) = (pw + 2, ph + 2);
+    let (cavities, is_ink) = glyph_cavities(luma, img_w, cluster, threshold);
     if cavities.len() < 2 || cavities[1].area * 5 < cavities[0].area {
         return false;
     }
@@ -779,45 +819,306 @@ fn verify_slashed_diameter_glyphs(text: &str, crop: &RgbImage) -> String {
     out.into_iter().collect()
 }
 
-impl OcrEngine for OarEngine {
-    fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
-        let det_result = self
-            .detector
-            .predict_refs(&[image])
-            .map_err(|error| OcrError::Prediction(error.to_string()))?;
-        let detections: &[Detection] = det_result
-            .detections
-            .first()
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if detections.is_empty() {
-            return Ok(Vec::new());
-        }
+fn parse_clean_nominal_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits = trimmed
+        .strip_prefix(['Ø', 'ø', '⌀', '∅', 'Φ', 'φ', 'ϕ', 'R', 'r', 'C', 'c'])
+        .unwrap_or(trimmed)
+        .trim_start();
+    if digits.is_empty()
+        || digits.starts_with('.')
+        || digits.ends_with('.')
+        || digits.bytes().filter(|&b| b == b'.').count() > 1
+        || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let val = digits.parse::<f64>().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
 
-        let mut base_crops = Vec::with_capacity(detections.len());
-        let mut kinds = Vec::with_capacity(detections.len());
-        for det in detections {
-            let (crop, raw_dims) = crop_region(image, &det.bbox)?;
-            kinds.push(classify_box_aspect(&det.bbox.points, raw_dims));
-            base_crops.push(Arc::new(crop));
+fn parse_deviation_text(text: &str) -> Option<(String, f64)> {
+    let normalized = text.trim().replace('−', "-").replace(['O', 'o'], "0");
+    if normalized.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = normalized.strip_prefix('+') {
+        (Some('+'), r.trim_start())
+    } else if let Some(r) = normalized.strip_prefix('-') {
+        (Some('-'), r.trim_start())
+    } else {
+        (None, normalized.as_str())
+    };
+    if rest.is_empty()
+        || rest.ends_with('.')
+        || rest.bytes().filter(|&b| b == b'.').count() > 1
+        || !rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let mag = rest.parse::<f64>().ok()?;
+    if !mag.is_finite() {
+        return None;
+    }
+    if sign.is_none() && mag != 0.0 {
+        return None;
+    }
+    if mag == 0.0 {
+        Some((rest.to_owned(), 0.0))
+    } else if sign == Some('-') {
+        Some((format!("-{rest}"), -mag))
+    } else {
+        Some((format!("+{rest}"), mag))
+    }
+}
+
+fn needs_stacked_tolerance_split(text: &str, conf: f32, cw: u32, ch: u32) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('±') || trimmed.contains('/') {
+        return false;
+    }
+    let first_ok = trimmed.chars().next().is_some_and(|c| {
+        c.is_ascii_digit() || matches!(c, 'Ø' | 'ø' | '⌀' | '∅' | 'Φ' | 'φ' | 'ϕ' | 'R' | 'C')
+    });
+    if !first_ok {
+        return false;
+    }
+    let dot_count = trimmed.bytes().filter(|&b| b == b'.').count();
+    let has_sign = trimmed.contains(['-', '+', '−']);
+    if dot_count >= 2 || has_sign {
+        return true;
+    }
+    let inner_w = cw.saturating_sub(2 * CROP_BORDER_PX).max(1) as f32;
+    let inner_h = ch.saturating_sub(2 * CROP_BORDER_PX).max(1) as f32;
+    conf < 0.90 && (inner_w / inner_h) >= 1.6
+}
+
+fn crop_tight_padded(
+    crop: &RgbImage,
+    luma: &[u8],
+    w: usize,
+    threshold: u8,
+    bounds: (usize, usize, usize, usize),
+) -> Option<RgbImage> {
+    let (x0, y0, x1, y1) = bounds;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (mut mx0, mut mx1, mut my0, mut my1) = (x1, x0, y1, y0);
+    let mut found = false;
+    for y in y0..y1 {
+        let row = &luma[y * w..(y + 1) * w];
+        for (x, &g) in row.iter().enumerate().take(x1).skip(x0) {
+            if g <= threshold {
+                found = true;
+                mx0 = mx0.min(x);
+                mx1 = mx1.max(x + 1);
+                my0 = my0.min(y);
+                my1 = my1.max(y + 1);
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let (img_w, img_h) = crop.dimensions();
+    let rx0 = mx0.saturating_sub(2) as u32;
+    let ry0 = my0.saturating_sub(2) as u32;
+    let rx1 = (mx1 + 2).min(img_w as usize) as u32;
+    let ry1 = (my1 + 2).min(img_h as usize) as u32;
+    let rw = rx1.saturating_sub(rx0);
+    let rh = ry1.saturating_sub(ry0);
+    if rw < 3 || rh < 3 {
+        return None;
+    }
+    let sub = imageops::crop_imm(crop, rx0, ry0, rw, rh).to_image();
+    Some(pad_border(&sub, CROP_BORDER_PX))
+}
+
+fn split_stacked_tolerance_crop(crop: &RgbImage) -> Option<(RgbImage, RgbImage, RgbImage)> {
+    let (w_u32, h_u32) = crop.dimensions();
+    if w_u32 < 48 || h_u32 < 22 {
+        return None;
+    }
+    let (luma, threshold, _) = to_luma_and_threshold(crop)?;
+    let w = w_u32 as usize;
+    let h = h_u32 as usize;
+
+    let mut col_cnt = vec![0usize; w];
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (w, 0usize, h, 0usize);
+    for y in 0..h {
+        let row = &luma[y * w..(y + 1) * w];
+        for (x, &g) in row.iter().enumerate() {
+            if g <= threshold {
+                col_cnt[x] += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    let ink_w = max_x - min_x + 1;
+    let ink_h = max_y - min_y + 1;
+    if ink_w < 36 || ink_h < 18 {
+        return None;
+    }
+
+    let x_lo = min_x + (ink_w * 35) / 100;
+    let x_hi = min_x + (ink_w * 80) / 100;
+    let mut best_split_x: Option<(usize, usize, usize)> = None; // (col_cnt, dist_from_pref, sx)
+    let pref_x = min_x + (ink_w * 62) / 100;
+
+    for sx in x_lo..=x_hi {
+        let right_w = max_x + 1 - sx;
+        if right_w < 10 {
+            continue;
+        }
+        // Left half must have tall vertical span (>= 55% of ink_h)
+        let (mut l_top, mut l_bot) = (h, 0usize);
+        for y in min_y..=max_y {
+            let row = &luma[y * w..(y + 1) * w];
+            if row[min_x..sx].iter().any(|&g| g <= threshold) {
+                l_top = l_top.min(y);
+                l_bot = l_bot.max(y);
+            }
+        }
+        if l_bot <= l_top || (l_bot - l_top + 1) * 100 < ink_h * 55 {
+            continue;
+        }
+        // Require a horizontal gap splitting right half into two distinct tolerance lines
+        let mut r_row_cnt = vec![0usize; ink_h];
+        for (ry, y) in (min_y..=max_y).enumerate() {
+            let row = &luma[y * w..(y + 1) * w];
+            r_row_cnt[ry] = row[sx..=max_x].iter().filter(|&&g| g <= threshold).count();
+        }
+        let y_lo = (ink_h * 28) / 100;
+        let y_hi = (ink_h * 72) / 100;
+        let Some((rel_sy, &min_r)) = r_row_cnt
+            .iter()
+            .enumerate()
+            .skip(y_lo)
+            .take(y_hi.saturating_sub(y_lo) + 1)
+            .min_by_key(|&(_, &c)| c)
+        else {
+            continue;
+        };
+        if min_r > 1 {
+            continue;
+        }
+        let up_active: Vec<usize> = r_row_cnt[..rel_sy]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c > 0).then_some(i))
+            .collect();
+        let lo_active: Vec<usize> = r_row_cnt[rel_sy + 1..]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c > 0).then_some(rel_sy + 1 + i))
+            .collect();
+        let (Some(&u0), Some(&u1), Some(&d0), Some(&d1)) = (
+            up_active.first(),
+            up_active.last(),
+            lo_active.first(),
+            lo_active.last(),
+        ) else {
+            continue;
+        };
+        let u_h = u1 - u0 + 1;
+        let d_h = d1 - d0 + 1;
+        if u_h < 5 || d_h < 5 || u_h * 100 > ink_h * 58 || d_h * 100 > ink_h * 58 {
+            continue;
+        }
+        let score = (col_cnt[sx], sx.abs_diff(pref_x), sx);
+        if best_split_x.is_none_or(|prev| score < prev) {
+            best_split_x = Some(score);
+        }
+    }
+
+    let (_, _, sx) = best_split_x?;
+    let mut r_row_cnt = vec![0usize; ink_h];
+    for (ry, y) in (min_y..=max_y).enumerate() {
+        let row = &luma[y * w..(y + 1) * w];
+        r_row_cnt[ry] = row[sx..=max_x].iter().filter(|&&g| g <= threshold).count();
+    }
+    let y_lo = (ink_h * 28) / 100;
+    let y_hi = (ink_h * 72) / 100;
+    let (rel_sy, _) = r_row_cnt
+        .iter()
+        .enumerate()
+        .skip(y_lo)
+        .take(y_hi.saturating_sub(y_lo) + 1)
+        .min_by_key(|&(_, &c)| c)?;
+    let split_y = min_y + rel_sy;
+
+    let nom_crop = crop_tight_padded(crop, &luma, w, threshold, (min_x, min_y, sx, max_y + 1))?;
+    let up_crop = crop_tight_padded(crop, &luma, w, threshold, (sx, min_y, max_x + 1, split_y))?;
+    let lo_crop = crop_tight_padded(
+        crop,
+        &luma,
+        w,
+        threshold,
+        (sx, split_y + 1, max_x + 1, max_y + 1),
+    )?;
+    Some((nom_crop, up_crop, lo_crop))
+}
+
+fn polygon_scan_key(points: &[OarPoint]) -> (i32, i32) {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    for p in points {
+        if p.x.is_finite() && p.y.is_finite() {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return (i32::MAX, i32::MAX);
+    }
+    ((min_y / 48.0).floor() as i32, min_x.round() as i32)
+}
+
+struct RecognizedCrop {
+    text: Option<String>,
+    confidence: Option<f32>,
+}
+
+impl OarEngine {
+    fn recognize_crops(
+        &self,
+        items: &[(Arc<RgbImage>, OrientationKind)],
+    ) -> Result<Vec<RecognizedCrop>, OcrError> {
+        let count = items.len();
+        if count == 0 {
+            return Ok(Vec::new());
         }
 
         // Phase 0: run line orientation classifier on Wide and Tall base crops first.
         let mut wt_indices = Vec::new();
         let mut wt_crops = Vec::new();
-        for (idx, &kind) in kinds.iter().enumerate() {
+        for (idx, (crop, kind)) in items.iter().enumerate() {
             if matches!(kind, OrientationKind::Wide | OrientationKind::Tall) {
                 wt_indices.push(idx);
-                wt_crops.push(base_crops[idx].clone());
+                wt_crops.push(crop.clone());
             }
         }
         let wt_p180 = batch_p180(&self.line_ori, &wt_crops)?;
-        let mut initial_p180 = vec![0.0_f32; detections.len()];
-        let mut oriented_base = base_crops.clone();
+        let mut initial_p180 = vec![0.0_f32; count];
+        let mut oriented_base: Vec<Arc<RgbImage>> =
+            items.iter().map(|(crop, _)| crop.clone()).collect();
         for (idx, p180) in wt_indices.into_iter().zip(wt_p180) {
             initial_p180[idx] = p180;
             if p180 >= 0.85 {
-                oriented_base[idx] = Arc::new(imageops::rotate180(base_crops[idx].as_ref()));
+                oriented_base[idx] = Arc::new(imageops::rotate180(items[idx].0.as_ref()));
                 initial_p180[idx] = 1.0 - p180;
             }
         }
@@ -827,7 +1128,7 @@ impl OcrEngine for OarEngine {
         let mut p1_meta = Vec::new();
         let mut sq_indices = Vec::new();
         let mut sq_crops = Vec::new();
-        for (idx, &kind) in kinds.iter().enumerate() {
+        for (idx, (crop, kind)) in items.iter().enumerate() {
             match kind {
                 OrientationKind::Wide | OrientationKind::Tall => {
                     p1_crops.push(oriented_base[idx].clone());
@@ -835,10 +1136,10 @@ impl OcrEngine for OarEngine {
                 }
                 OrientationKind::Square => {
                     for rot in [
-                        base_crops[idx].clone(),
-                        Arc::new(imageops::rotate270(base_crops[idx].as_ref())),
-                        Arc::new(imageops::rotate90(base_crops[idx].as_ref())),
-                        Arc::new(imageops::rotate180(base_crops[idx].as_ref())),
+                        crop.clone(),
+                        Arc::new(imageops::rotate270(crop.as_ref())),
+                        Arc::new(imageops::rotate90(crop.as_ref())),
+                        Arc::new(imageops::rotate180(crop.as_ref())),
                     ] {
                         sq_indices.push(idx);
                         sq_crops.push(rot);
@@ -856,9 +1157,9 @@ impl OcrEngine for OarEngine {
         }
 
         let phase1 = recognize_batch(&self.recognizer, &p1_crops)?;
-        let mut best_text = vec![String::new(); detections.len()];
-        let mut best_conf = vec![-1.0_f32; detections.len()];
-        let mut best_eff = vec![f32::NEG_INFINITY; detections.len()];
+        let mut best_text = vec![String::new(); count];
+        let mut best_conf = vec![-1.0_f32; count];
+        let mut best_eff = vec![f32::NEG_INFINITY; count];
         let mut best_crop = oriented_base.clone();
 
         for ((text, score), (crop, &(idx, p180))) in
@@ -878,7 +1179,7 @@ impl OcrEngine for OarEngine {
         // Phase 2: check opposite 180 deg only when Wide or Tall orientation/recognition is uncertain.
         let mut retry_indices = Vec::new();
         let mut retry_crops = Vec::new();
-        for (idx, &kind) in kinds.iter().enumerate() {
+        for (idx, (_, kind)) in items.iter().enumerate() {
             let empty = best_text[idx].trim().is_empty();
             let retry = match kind {
                 OrientationKind::Wide | OrientationKind::Tall => {
@@ -911,57 +1212,252 @@ impl OcrEngine for OarEngine {
             }
         }
 
-        // Phase 3: aspect-aware Korean fallback + pixel space restoration.
-        let mut ko_indices = Vec::new();
+        // Phase 3: aspect-aware dual-orientation (0° & 180°) Korean fallback + pixel space restoration.
+        let mut ko_meta: Vec<(usize, Arc<RgbImage>, bool)> = Vec::new();
         let mut ko_crops = Vec::new();
-        for idx in 0..detections.len() {
+        for idx in 0..count {
             let (cw, ch) = best_crop[idx].dimensions();
             if needs_korean_fallback(&best_text[idx], best_conf[idx], cw, ch) {
-                ko_indices.push(idx);
-                ko_crops.push(best_crop[idx].clone());
+                let inner_w = cw.saturating_sub(2 * CROP_BORDER_PX).max(1) as f32;
+                let inner_h = ch.saturating_sub(2 * CROP_BORDER_PX).max(1) as f32;
+                let aspect = inner_w / inner_h;
+                let truncated_wide =
+                    aspect >= 2.2 && (best_text[idx].trim().chars().count() as f32) < 1.35 * aspect;
+                let c0 = best_crop[idx].clone();
+                let c180 = Arc::new(imageops::rotate180(c0.as_ref()));
+                ko_meta.push((idx, c0.clone(), truncated_wide));
+                ko_crops.push(c0);
+                ko_meta.push((idx, c180.clone(), truncated_wide));
+                ko_crops.push(c180);
             }
         }
         if !ko_crops.is_empty() {
+            #[derive(Clone)]
+            struct KoCandidate {
+                text: String,
+                score: f32,
+                crop: Arc<RgbImage>,
+                truncated_wide: bool,
+            }
+
             let ko_results = recognize_batch(&self.korean_recognizer, &ko_crops)?;
-            for ((ko_text, ko_score), idx) in ko_results.into_iter().zip(ko_indices) {
-                let ko_nonempty = !ko_text.trim().is_empty();
-                let prefer_ko = ko_nonempty
-                    && ((contains_hangul(&ko_text) && ko_score >= 0.70)
-                        || best_text[idx].trim().is_empty()
-                        || (is_non_cad_script_in(&best_text[idx])
-                            && !is_non_cad_script_in(&ko_text)
-                            && ko_score >= 0.70));
+            let mut ko_best: Vec<Option<KoCandidate>> = vec![None; count];
+            for ((ko_text, ko_score), (idx, crop, truncated_wide)) in
+                ko_results.into_iter().zip(ko_meta)
+            {
+                let trimmed = ko_text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let has_hangul = contains_hangul(trimmed);
+                let replace = match &ko_best[idx] {
+                    None => true,
+                    Some(prev) => {
+                        let prev_hangul = contains_hangul(&prev.text);
+                        (has_hangul && !prev_hangul && ko_score >= 0.55)
+                            || (has_hangul == prev_hangul && ko_score > prev.score)
+                    }
+                };
+                if replace {
+                    ko_best[idx] = Some(KoCandidate {
+                        text: ko_text,
+                        score: ko_score,
+                        crop,
+                        truncated_wide,
+                    });
+                }
+            }
+            for (idx, best_opt) in ko_best.into_iter().enumerate() {
+                let Some(cand) = best_opt else {
+                    continue;
+                };
+                let hangul_thresh = if cand.truncated_wide { 0.55 } else { 0.70 };
+                let prefer_ko = (contains_hangul(&cand.text) && cand.score >= hangul_thresh)
+                    || best_text[idx].trim().is_empty()
+                    || (is_non_cad_script_in(&best_text[idx])
+                        && !is_non_cad_script_in(&cand.text)
+                        && cand.score >= 0.70);
                 if prefer_ko {
-                    best_text[idx] = restore_hangul_spaces_from_pixels(&ko_text, &best_crop[idx]);
-                    best_conf[idx] = ko_score;
+                    best_text[idx] = restore_hangul_spaces_from_pixels(&cand.text, &cand.crop);
+                    best_conf[idx] = cand.score;
+                    best_crop[idx] = cand.crop;
                 }
             }
         }
 
         // Phase 4: pixel-topology verification for slashed diameter glyphs (Ø / ø).
-        for idx in 0..detections.len() {
+        for idx in 0..count {
             best_text[idx] = verify_slashed_diameter_glyphs(&best_text[idx], &best_crop[idx]);
         }
 
-        Ok(detections
-            .iter()
-            .enumerate()
-            .map(|(idx, det)| {
+        // Phase 4b: recover stacked asymmetric tolerances inside Wide single-box crops.
+        let mut split_meta: Vec<usize> = Vec::new();
+        let mut split_crops: Vec<Arc<RgbImage>> = Vec::new();
+        for (idx, (_, kind)) in items.iter().enumerate() {
+            if *kind != OrientationKind::Wide {
+                continue;
+            }
+            let (cw, ch) = best_crop[idx].dimensions();
+            if needs_stacked_tolerance_split(&best_text[idx], best_conf[idx], cw, ch)
+                && let Some((nom_c, up_c, lo_c)) = split_stacked_tolerance_crop(&best_crop[idx])
+            {
+                split_meta.push(idx);
+                split_crops.push(Arc::new(nom_c));
+                split_crops.push(Arc::new(up_c));
+                split_crops.push(Arc::new(lo_c));
+            }
+        }
+        if !split_crops.is_empty() {
+            let split_results = recognize_batch(&self.recognizer, &split_crops)?;
+            for (meta_i, &idx) in split_meta.iter().enumerate() {
+                let base = meta_i * 3;
+                if let (Some((nom_t, nom_c)), Some((up_t, up_c)), Some((lo_t, lo_c))) = (
+                    split_results.get(base),
+                    split_results.get(base + 1),
+                    split_results.get(base + 2),
+                ) {
+                    let min_c = nom_c.min(*up_c).min(*lo_c);
+                    if min_c >= 0.65
+                        && let Some(nom_clean) = parse_clean_nominal_text(nom_t)
+                        && let Some((up_clean, up_val)) = parse_deviation_text(up_t)
+                        && let Some((lo_clean, lo_val)) = parse_deviation_text(lo_t)
+                        && lo_val < up_val
+                    {
+                        best_text[idx] = format!("{nom_clean} {up_clean}/{lo_clean}");
+                        best_conf[idx] = min_c;
+                    }
+                }
+            }
+        }
+
+        Ok((0..count)
+            .map(|idx| {
                 let text = best_text[idx].trim().to_owned();
                 let has_text = !text.is_empty();
-                Region {
+                let confidence = (best_conf[idx] >= 0.0).then_some(best_conf[idx]);
+                RecognizedCrop {
                     text: has_text.then_some(text),
-                    polygon: det
-                        .bbox
-                        .points
-                        .iter()
-                        .map(|p| Point { x: p.x, y: p.y })
-                        .collect(),
-                    detection_confidence: Some(det.score),
-                    recognition_confidence: (best_conf[idx] >= 0.0).then_some(best_conf[idx]),
+                    confidence,
                 }
             })
             .collect())
+    }
+
+    fn recognize_chunk(
+        &self,
+        items: &[(&Detection, Arc<RgbImage>, OrientationKind)],
+    ) -> Result<Vec<Region>, OcrError> {
+        let crop_items: Vec<(Arc<RgbImage>, OrientationKind)> = items
+            .iter()
+            .map(|(_, crop, kind)| (crop.clone(), *kind))
+            .collect();
+        let outputs = self.recognize_crops(&crop_items)?;
+        Ok(items
+            .iter()
+            .zip(outputs)
+            .map(|((det, _, _), rec)| Region {
+                text: rec.text,
+                polygon: det
+                    .bbox
+                    .points
+                    .iter()
+                    .map(|p| Point { x: p.x, y: p.y })
+                    .collect(),
+                detection_confidence: Some(det.score),
+                recognition_confidence: rec.confidence,
+            })
+            .collect())
+    }
+}
+
+impl OcrEngine for OarEngine {
+    fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+        self.recognize_streaming(image, &mut |_| {})
+    }
+
+    fn recognize_crop(&self, crop: &RgbImage) -> Result<Option<(String, f32)>, OcrError> {
+        let (w, h) = crop.dimensions();
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
+        let padded = Arc::new(pad_border(crop, CROP_BORDER_PX));
+        // For tall or square manual crops, test all 4 rotations so vertical CAD text is read cleanly.
+        let kind = if (h as f32) >= 0.75 * (w as f32) {
+            OrientationKind::Square
+        } else {
+            OrientationKind::Wide
+        };
+        let mut results = self.recognize_crops(&[(padded, kind)])?;
+        Ok(results
+            .pop()
+            .and_then(|rec| rec.text.map(|t| (t, rec.confidence.unwrap_or(0.0)))))
+    }
+
+    fn recognize_streaming(
+        &self,
+        image: &RgbImage,
+        on_progress: &mut dyn FnMut(OcrProgress),
+    ) -> Result<Vec<Region>, OcrError> {
+        let det_result = self
+            .detector
+            .predict_refs(&[image])
+            .map_err(|error| OcrError::Prediction(error.to_string()))?;
+        let detections: &[Detection] = det_result
+            .detections
+            .first()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if detections.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut valid_items = Vec::with_capacity(detections.len());
+        for det in detections {
+            match crop_region(image, &det.bbox) {
+                Ok((crop, raw_dims)) if raw_dims.0 > 0 && raw_dims.1 > 0 => {
+                    let kind = classify_box_aspect(&det.bbox.points, raw_dims);
+                    valid_items.push((det, Arc::new(crop), kind));
+                }
+                Ok(_) | Err(_) => continue,
+            }
+        }
+        if valid_items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        valid_items.sort_by_key(|(det, _, _)| polygon_scan_key(&det.bbox.points));
+
+        let total = valid_items.len();
+        let polygons = valid_items
+            .iter()
+            .map(|(det, _, _)| {
+                det.bbox
+                    .points
+                    .iter()
+                    .map(|p| Point { x: p.x, y: p.y })
+                    .collect()
+            })
+            .collect();
+        on_progress(OcrProgress::Detected {
+            polygons,
+            chunk_size: STREAM_CHUNK_SIZE,
+        });
+
+        let mut all_regions = Vec::with_capacity(total);
+        let mut processed = 0usize;
+        for chunk in valid_items.chunks(STREAM_CHUNK_SIZE) {
+            let mut chunk_regions = self.recognize_chunk(chunk)?;
+            self.refine_scan(image, &mut chunk_regions)?;
+            processed += chunk.len();
+            all_regions.extend(chunk_regions.iter().cloned());
+            on_progress(OcrProgress::Batch {
+                regions: chunk_regions,
+                processed,
+                total,
+            });
+        }
+
+        Ok(all_regions)
     }
 }
 
@@ -1155,5 +1651,66 @@ mod tests {
         assert!(OarEngine::missing_assets(&dir).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn to_luma_and_threshold_skips_empty_and_oversized_crops_safely() {
+        let empty = RgbImage::new(0, 0);
+        assert!(to_luma_and_threshold(&empty).is_none());
+
+        let oversized = RgbImage::from_pixel(2500, 2000, Rgb([255, 255, 255]));
+        assert!(to_luma_and_threshold(&oversized).is_none());
+    }
+
+    #[test]
+    fn crop_region_rejects_degenerate_boxes_without_panicking() {
+        let img = RgbImage::from_pixel(100, 80, Rgb([255, 255, 255]));
+        let empty_bbox = BoundingBox { points: vec![] };
+        assert!(crop_region(&img, &empty_bbox).is_err());
+
+        let zero_width_bbox = BoundingBox {
+            points: vec![
+                OarPoint::new(10.0, 10.0),
+                OarPoint::new(10.0, 10.0),
+                OarPoint::new(10.0, 40.0),
+                OarPoint::new(10.0, 40.0),
+            ],
+        };
+        assert!(crop_region(&img, &zero_width_bbox).is_err());
+    }
+
+    #[test]
+    fn polygon_scan_key_orders_top_to_bottom_row_banded_then_left_to_right() {
+        let box_at = |x: f32, y: f32| vec![OarPoint::new(x, y), OarPoint::new(x + 20.0, y + 10.0)];
+        let k_low = polygon_scan_key(&box_at(10.0, 200.0));
+        let k_top_right = polygon_scan_key(&box_at(300.0, 18.0));
+        let k_top_left = polygon_scan_key(&box_at(20.0, 10.0));
+        assert!(k_top_left < k_top_right);
+        assert!(k_top_right < k_low);
+    }
+
+    #[test]
+    fn split_stacked_tolerance_crop_detects_stacked_and_ignores_single_line() {
+        let white = Rgb([255, 255, 255]);
+        let black = Rgb([10, 10, 10]);
+        let draw_block = |img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    img.put_pixel(x, y, black);
+                }
+            }
+        };
+
+        // Synthetic stacked crop: tall nominal on left, two distinct stacked lines on right.
+        let mut stacked = RgbImage::from_pixel(120, 48, white);
+        draw_block(&mut stacked, 10, 8, 52, 40);
+        draw_block(&mut stacked, 62, 8, 104, 20);
+        draw_block(&mut stacked, 62, 28, 104, 40);
+        assert!(split_stacked_tolerance_crop(&stacked).is_some());
+
+        // Single-line negative control -> None.
+        let mut single = RgbImage::from_pixel(120, 48, white);
+        draw_block(&mut single, 10, 12, 104, 36);
+        assert!(split_stacked_tolerance_crop(&single).is_none());
     }
 }

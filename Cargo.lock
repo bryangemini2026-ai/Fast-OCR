@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-cli"
-version = "0.1.0"
+version = "0.2.26"
 dependencies = [
  "anyhow",
  "fastocr-ocr",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-gui"
-version = "0.1.0"
+version = "0.2.26"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1392,6 +1392,7 @@ dependencies = [
  "fastocr-preprocess",
  "fastocr-render",
  "fastocr-rules",
+ "fastocr-update",
  "image",
  "rfd",
  "tiff",
@@ -1399,9 +1400,10 @@ dependencies = [
 
 [[package]]
 name = "fastocr-ocr"
-version = "0.1.0"
+version = "0.2.26"
 dependencies = [
  "anyhow",
+ "fastocr-parse",
  "fastocr-preprocess",
  "image",
  "oar-ocr",
@@ -1415,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-parse"
-version = "0.1.0"
+version = "0.2.26"
 dependencies = [
  "anyhow",
  "serde",
@@ -1425,17 +1427,22 @@ dependencies = [
 
 [[package]]
 name = "fastocr-preprocess"
-version = "0.1.0"
+version = "0.2.26"
 dependencies = [
  "anyhow",
+ "fax",
+ "flate2",
  "image",
  "thiserror 2.0.21",
  "tiff",
+ "weezl",
+ "windows",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "fastocr-render"
-version = "0.1.0"
+version = "0.2.26"
 dependencies = [
  "ab_glyph",
  "csv",
@@ -1449,20 +1456,23 @@ dependencies = [
 
 [[package]]
 name = "fastocr-rules"
-version = "0.1.0"
+version = "0.2.26"
 dependencies = [
  "anyhow",
  "fastocr-parse",
  "serde",
  "serde-saphyr",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
+ "windows",
 ]
 
 [[package]]
 name = "fastocr-update"
-version = "0.1.0"
+version = "0.2.26"
 dependencies = [
+ "serde_json",
  "sha2",
  "thiserror 2.0.21",
 ]
@@ -2125,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "m0-spike"
-version = "0.1.0"
+version = "0.2.26"
 dependencies = [
  "anyhow",
  "fastocr-ocr",

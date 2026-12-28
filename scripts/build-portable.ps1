@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = '0.1.0',
+    [string]$Version = '',
     [string]$OutRoot = '.\dist',
     [string]$AssetsDir = '.\local-assets',
     [switch]$SkipBuild,
@@ -7,12 +7,20 @@
 )
 
 $ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $cargoText = Get-Content -LiteralPath (Join-Path $repoRoot 'Cargo.toml') -Raw -Encoding UTF8
+    if ($cargoText -match '(?ms)\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        throw 'Failed to detect workspace version from Cargo.toml'
+    }
+}
 $Version = $Version.TrimStart('v')
 if ([string]::IsNullOrWhiteSpace($Version)) {
     throw 'Version must not be empty'
 }
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Push-Location $repoRoot
 try {
     if (-not $SkipBuild) {
@@ -43,11 +51,13 @@ try {
 
     New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir 'config') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir 'logs') | Out-Null
 
     Copy-Item -LiteralPath $guiExe -Destination (Join-Path $bundleDir 'Fast-OCR.exe') -Force
     Copy-Item -LiteralPath $cliExe -Destination (Join-Path $bundleDir 'fastocr.exe') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'config\gauge_rules.yaml') -Destination (Join-Path $bundleDir 'config\gauge_rules.yaml') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'CHANGELOG.md') -Destination (Join-Path $bundleDir 'CHANGELOG.md') -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'docs\quality-approval.md') -Destination (Join-Path $bundleDir 'quality-approval.md') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_LICENSES.md') -Destination (Join-Path $bundleDir 'THIRD_PARTY_LICENSES.md') -Force
 
     if (-not $WithoutAssets) {
@@ -85,26 +95,44 @@ Fast-OCR Portable v$Version (Windows x64 오프라인 전용)
 
 1. 바로 실행하기
    - `Fast-OCR.exe` 를 더블클릭하면 바로 실행됩니다. (설치·인터넷 연결 불필요)
-   - .tif / .tiff 도면 파일 또는 기존 results.json 파일을 창 위로 끌어다 놓거나,
-     `도면 파일 열기` 버튼으로 선택하세요.
+   - 상단에 메뉴바(`파일`·`편집`·`보기`·`도구`·`설정`·`도움말`)와 도구 모음이 있고, 중앙에 도면 캔버스, 우측에 치수·계측기 패널이 배치되어 있습니다.
+   - TIFF(모든 픽셀 형식/압축: Lab·YCbCr·팔레트·CCITT 팩스 등), 멀티페이지 PDF(암호 보호 시 입력 창 지원), PNG/JPG/BMP/WebP/EXR 등 도면 파일을 열면 먼저 중앙에 도면이 표시되며, 상단 `마킹 시작`(F5) 버튼을 눌러 실시간 마킹을 실행할 수 있습니다.
+   - 기존 results.json 파일을 끌어다 놓거나 상단 `파일 → 검토 결과 열기 (.json)...`으로 바로 검토를 이어갈 수도 있습니다.
    - 탐색기에서 도면 파일을 `Fast-OCR.exe` 아이콘 위로 드래그해도 바로 열립니다.
 
 2. 폴더 구성
    - Fast-OCR.exe                 데스크톱 도면 계측기 검토 GUI
-   - fastocr.exe                  배치 처리 및 오프라인 업데이트용 CLI
-   - config\gauge_rules.yaml      사내 계측기 판정 규칙 (메모장 등으로 편집 후 GUI에서 `재적용`)
+   - fastocr.exe                  배치 처리(`--pdf-password <암호>` 지원) 및 오프라인 업데이트용 CLI
+   - config\gauge_rules.yaml      기본 제공 규칙 또는 이 PC에서 품질 담당자가 승인한 규칙
+   - quality-approval.md          품질 승인 권한 설정, 이력 관리 및 복구 방법
    - assets\                      오프라인 OCR 모델(PP-OCRv6/v5)·사전·ONNX Runtime DLL
+   - logs\                        실행·디코드·OCR·오류/패닉 일별 누적 진단 로그 (`fastocr-YYYY-MM-DD.log`)
    - THIRD_PARTY_LICENSES.md      포함된 오픈소스 라이선스 고지
    - SHA256SUMS.txt               번들 전체 무결성 해시 목록
 
 3. 주요 단축키
-   - Ctrl + O          도면(.tif/.tiff) 열기
+   - Ctrl + O          도면(TIFF/PDF/이미지) 열기
+   - Ctrl + P          도면 인쇄
+   - Ctrl + ,          환경 설정 열기
+   - F5                계측기 마킹 시작 / 다시 마킹
    - N 또는 Space      다음 검토 필요(NeedsReview) 항목으로 이동
    - Enter             선택한 치수 확정(Confirmed)
    - 위/아래 방향키    치수 목록 이동
    - 좌/우 방향키      도면 페이지 이동
-   - F / V / 0         선택 항목 확대 / 배지 표시 토글 / 화면 맞춤
+   - F / O / H / T / 0   선택 확대 / 마킹 토글 / 집중 강조 / 배지 원문 표시 / 화면 맞춤
+   - Delete / Backspace  선택된 마킹 즉시 삭제 (팝업 없음)
+   - Ctrl + Z          마지막 마킹 삭제/수정 되돌리기 (롤백)
    - Ctrl + S          수정된 PNG / CSV / JSON 내보내기
+   - 우측 패널 `표시 계측기` 체크박스로 원하는 계측기만 화면과 목록에 표시할 수 있습니다.
+   - 마우스 휠 기본 확대/축소 감도는 25%이며 `설정 → 화면 · 마킹 옵션`에서 기본값을 1~50%로 저장할 수 있습니다.
+   - 상단 도구 모음 `선택확대` 또는 `설정 → 화면 · 마킹 옵션`에서 우측 목록 선택 시 자동 확대 배율(25~400%)과 `마킹크기`(50~250%)를 조정·저장할 수 있습니다.
+   - 우측 `치수·계측기` 탭 `미인식 마킹 영역`에서 OCR 제외 사각형을 추가해 변·모서리·내부 드래그 및 수치 편집으로 조정하고, 기본 위치로 저장할 수 있습니다.
+   - 저장 완료 후 `넘버링`을 선택하거나 우측 `넘버링` 탭으로 이동하면 투명 테두리 빈 칸 변환, 좌/상단 순차 번호 생성, `Shift+클릭` 번호 추가(없음/사각/원형 테두리), 숫자별 개별 색상·그룹 지정, `Ctrl+클릭`/체크박스 다중 선택, 중복(빨간 배경/노란 글자)·중간 빈 숫자 검증 및 PNG/CSV 내보내기를 사용할 수 있습니다.
+   - `줄자`는 자동 배정 시 공차 ±2.0 이상 일반 치수에만 적용되지만, 작업자가 직접 선택하면 모든 치수에서 수동 지정·개별 확정할 수 있습니다.
+   - 학습은 기본 꺼짐입니다. 설정 → 자가 학습에서 켠 뒤 수정한 일반치수를 개별 확정하고 '확정값을 학습 후보로 등록'을 누릅니다.
+   - 3건 이상, 일치율 75% 이상인 후보와 기준서가 다르면 검토 대상으로 표시합니다. 배정값은 그대로 유지됩니다.
+   - 사각 박스 중요치수는 하나씩 확인합니다. 보호 기준에 맞지 않는 계측기는 지정할 수 없습니다.
+   - 규칙 변경은 설정 → 판정 규칙 → 품질 승인 검토에서 전후 비교와 사유 입력 후 승인합니다.
 
 4. 주의
    - 자동 추천 계측기는 참고용이며, 최종 확정은 검사 담당자 승인을 기준으로 합니다.

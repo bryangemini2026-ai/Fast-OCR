@@ -1,11 +1,21 @@
 # Fast-OCR
 
+## v0.2.26 통합판
+
+스캔 치수 복구와 기하공차 검토, 세션 분석 최적화, 앱의 버전 표시를 통합했다. 기본 GUI와 CLI는 온라인 업데이트를 포함하지 않는다. GitHub 릴리스 ZIP은 모델·사전·ONNX Runtime을 별도로 준비해야 한다. 사내용 포터블에는 검증한 자산을 포함한다.
+
+## 품질 관리
+
+학습은 기본 꺼짐이다. 개별 확정한 수정값을 등록해도 추천 계측기는 자동으로 바뀌지 않는다. 사각 박스 중요치수는 한 건씩 검토한다.
+
+기본 제공 규칙은 바로 사용할 수 있다. **기존 사내 YAML을 쓰는 PC**는 이전 파일을 백업하고 [품질 승인과 복구](docs/quality-approval.md)에 따라 Windows 품질 담당자 권한과 변경 규칙 승인을 준비한다. [품질 보완 작업과 검증](docs/quality-report.md)에 재현 절차와 적용 범위를 기록했다.
+
 ## Windows 포터블 데스크톱 앱 (`Fast-OCR.exe`)
 
-[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.1.0-win64/`)와 ZIP을 생성한다.
+[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.2.26-win64/`)와 ZIP을 생성한다.
 
 - **포함 구성**: `Fast-OCR.exe`(GUI), `fastocr.exe`(CLI), `config/gauge_rules.yaml`, SHA-256 검증된 `assets/`(PP-OCRv6/v5 모델·사전·`onnxruntime.dll`), `사용설명서.txt`, `THIRD_PARTY_LICENSES.md`, `SHA256SUMS.txt`.
-- **주요 GUI 기능**: 시작 대시보드(오프라인 모델 7/7·YAML·`malgun.ttf` 준비 상태), 드래그 앤 드롭(또는 탐색기에서 `Fast-OCR.exe`로 도면 끌어다 놓기), 좌측 페이지 썸네일 필름스트립, 줌/팬/클릭/호버 툴팁, 검색·필터·`다음 검토 항목(N)`, YAML 기반 원클릭 계측기 칩·메모, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.
+- **주요 GUI 기능**: 좌측 단일 사이드바(모든 메뉴·줌/페이지/표시 제어·`▶ 계측기 마킹 시작`·`검토`/`페이지`/`설정` 탭·확대 미리보기·원클릭 계측기/상태 편집) + 우측 100% 도면 작업 캔버스(스캔선 및 실시간 팝인 마킹 애니메이션·선택 영역 집중 강조 `H`·겹침 방지 배지·원문 병기 `T`), 드래그 앤 드롭(또는 탐색기에서 `Fast-OCR.exe`로 도면 끌어다 놓기), `다음 검토 항목(N)`, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.
 - [상용 GUI 및 포터블 패키징 보고서](docs/portable-gui-report.md)
 
 ## M7 · Windows 릴리스 번들 및 오프라인 업데이트
@@ -13,15 +23,23 @@
 [scripts/build-dist.ps1](scripts/build-dist.ps1)는 `fastocr.exe`, `fastocr-gui.exe`, [계측기 규칙 초안](config/gauge_rules.yaml), [자산 SHA-256](crates/fastocr-ocr/assets.sha256), [CHANGELOG](CHANGELOG.md), [서드파티 라이선스](THIRD_PARTY_LICENSES.md)를 묶어 `dist/fastocr-v<버전>-windows-x64.zip`과 `SHA256SUMS.txt`를 생성한다 (`v*.*.*` 태그 푸시 시 [릴리스 워크플로](.github/workflows/release.yml) 자동 실행).
 폐쇄망 PC에서는 `fastocr update --bundle <번들폴더> --target <설치폴더>`로 전체 SHA-256 검증 후 기존 `config/gauge_rules.yaml`을 보존하며 안전하게 업데이트할 수 있다. [M7 실행 방법과 검증 결과](docs/m7-report.md)
 
+### 인앱 업데이트 확인 (GitHub Releases)
+
+상단 메뉴 바 우측 끝에 현재 버전(`v0.2.24`)이 표시되고, 새 릴리스가 있으면 `● 업데이트 vX.Y.Z` 배지가 함께 표시된다. 버전·배지 또는 `도움말 → 업데이트 확인...`을 누르면 현재→최신 버전, 릴리스 이름·배포일·변경 사항(릴리스 노트)과 `다운로드 및 업데이트` / `릴리스 페이지 열기` / `다시 확인` 버튼이 있는 팝업이 열린다.
+
+- 기본(방산 에어갭) 빌드에는 온라인 확인 코드가 컴파일되지 않는다. 팝업은 "온라인 업데이트 비활성화" 상태만 안내한다.
+- 온라인 확인을 포함해 빌드하려면 `cargo build --release -p fastocr-gui --features online-update`를 사용한다. 앱 시작 시 백그라운드 스레드에서 GitHub Releases `/releases/latest`를 1회 조회하고, 실패(오프라인·타임아웃·Rate limit·파싱 오류)하면 조용히 무시한다.
+- `다운로드 및 업데이트`는 배포 번들 폴더(`fastocr.exe` + `SHA256SUMS.txt`가 있는 설치 폴더)에서 실행 중일 때만 활성화되며, ZIP과 `SHA256SUMS.txt`를 받아 SHA-256 검증 → 압축 해제 → `verify_bundle` 검증 → 기존 `apply_offline_bundle`로 적용한다(`config/gauge_rules.yaml`은 `.new`로 보존). 전송은 별도 HTTP 크레이트 없이 OS 기본 `curl.exe`를 사용한다.
+
 ## M6 · 확인/수정 데스크톱 GUI (`fastocr-gui`)
 
-[fastocr-gui](crates/fastocr-gui)는 `.tif/.tiff` 도면(백그라운드 오프라인 OCR) 또는 CLI가 생성한 `results.json`을 열어 줌/팬, 치수 클릭 선택, YAML 기반 계측기 수정, 검사 상태(`Auto`/`NeedsReview`/`Confirmed`)·메모 편집, YAML 규칙 재적용, 수정된 오버레이 PNG/CSV/JSON 내보내기를 수행한다.
+[fastocr-gui](crates/fastocr-gui)는 모든 메뉴·제어·치수 편집기·확대 미리보기를 좌측 사이드바에 두고 우측 전체를 순수 도면 작업 캔버스로 제공합니다. 도면을 먼저 우측에 표시한 뒤 좌측 `계측기 마킹 시작` 버튼으로 페이지별 실시간 스캔 및 마킹 애니메이션을 실행하고, 호버 연동 선택, YAML 기반 계측기·상태·메모 수정, 규칙 재적용, 오버레이 PNG/CSV/JSON 내보내기를 수행한다.
 [M6 실행 방법과 검증 결과](docs/m6-report.md)
 
 ## M5 · 오버레이 PNG, CSV 및 통합 CLI
 
 [fastocr-render](crates/fastocr-render)는 시스템 `malgun.ttf`를 런타임에 읽어 도면 위에 계측기 배지와 상태 색상을 겹쳐 그린 PNG와 UTF-8 BOM CSV(`페이지,좌표,원문,유형,공칭값,공차,계측기,신뢰도,검토상태`), GUI 연계용 `results.json`을 생성한다.
-[fastocr-cli](crates/fastocr-cli) (`fastocr run`)는 멀티페이지 `.tif/.tiff` 입력부터 전처리·오프라인 OCR·파싱·YAML 규칙 평가·오버레이/CSV/JSON 생성까지 한 번에 실행한다.
+[fastocr-cli](crates/fastocr-cli) (`fastocr run`)는 멀티페이지 TIFF · PDF · 이미지 입력부터 전처리·오프라인 OCR·파싱·YAML 규칙 평가·오버레이/CSV/JSON 생성까지 한 번에 실행한다.
 [M5 실행 방법과 검증 결과](docs/m5-report.md)
 
 ## M4 · YAML 계측기 규칙 엔진
@@ -43,9 +61,9 @@
 `feat/ocr-accuracy-98`에서 PP-OCRv6 Small 타일링 검출, 라인 방향 분류(`pp-lcnet_x1_0_textline_ori`), 한국어 폴백 및 픽셀 위상 지름 검증을 적용해 M0 7/7, M2 14/14, 5페이지 106라벨 벤치마크 104/106(98.11%)을 달성했다.
 [M2 실행 방법과 측정 결과](docs/m2-report.md) · [OCR 인식률 98%+ 고도화 보고서](docs/ocr-accuracy-report.md) · [고정 자산 SHA-256](crates/fastocr-ocr/assets.sha256)
 
-## M1 · 멀티페이지 TIFF 전처리
+## M1 · 멀티페이지 TIFF / 범용 이미지 · PDF 전처리
 
-[fastocr-preprocess](crates/fastocr-preprocess)는 페이지를 순서대로 읽어 방향과 DPI를 처리하고 RGB8로 변환한다.
+[fastocr-preprocess](crates/fastocr-preprocess)는 매직 바이트로 형식을 자동 판별해 TIFF(순수 Rust raw IFD 디코더 + Windows WIC 폴백으로 `CIELab`/`IccLab`/`ItuLab`, 서브샘플 `YCbCr`, `WhiteIsZero`+알파, 12비트/불균일 비트, `ColorMap`/`TransparencyMask`, CMYK·Planar·FillOrder=2·CCITT 1D/G3/G4 포함 전 형식), PNG/JPG/BMP/WebP/GIF/EXR 등 일반 이미지, 멀티페이지 PDF(Windows 내장 `Windows.Data.Pdf` + 암호 보호 PDF `--pdf-password`/GUI 암호 창, 비-Windows `pdftoppm` 오프라인 폴백)를 순서대로 읽어 방향과 DPI, 흰 배경 알파 합성을 처리하고 RGB8로 변환한다.
 전처리는 단독으로 사용할 수 있으며 모델과 ONNX Runtime이 필요 없다.
 [M1 작업 기록과 재현 절차](docs/m1-report.md) · [Windows CI](.github/workflows/ci.yml) · [진행 상황](PLANS.md)
 

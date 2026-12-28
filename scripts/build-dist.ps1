@@ -1,16 +1,24 @@
 param(
-    [string]$Version = '0.1.0',
+    [string]$Version = '',
     [string]$OutRoot = '.\dist',
     [switch]$SkipBuild
 )
 
 $ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $cargoText = Get-Content -LiteralPath (Join-Path $repoRoot 'Cargo.toml') -Raw -Encoding UTF8
+    if ($cargoText -match '(?ms)\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        throw 'Failed to detect workspace version from Cargo.toml'
+    }
+}
 $Version = $Version.TrimStart('v')
 if ([string]::IsNullOrWhiteSpace($Version)) {
     throw 'Version must not be empty'
 }
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Push-Location $repoRoot
 try {
     if (-not $SkipBuild) {

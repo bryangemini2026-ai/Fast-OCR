@@ -3,7 +3,9 @@ use std::{fs::File, io::Write, path::Path};
 
 use fastocr_parse::{Kind, Tolerance};
 
-use crate::{AnnotationItem, DocumentAnnotation, RenderError};
+use crate::{
+    AnnotationItem, DocumentAnnotation, NumberingOverlayItem, NumberingStyle, RenderError,
+};
 
 pub const CSV_HEADERS: [&str; 9] = [
     "페이지",
@@ -46,6 +48,38 @@ pub fn write_csv<W: Write>(mut writer: W, doc: &DocumentAnnotation) -> Result<()
 pub fn write_csv_file(path: impl AsRef<Path>, doc: &DocumentAnnotation) -> Result<(), RenderError> {
     let file = File::create(path)?;
     write_csv(file, doc)
+}
+
+pub fn write_numbering_csv_file(
+    path: impl AsRef<Path>,
+    pages: &[(usize, Vec<NumberingOverlayItem>)],
+) -> Result<(), RenderError> {
+    let mut writer = File::create(path)?;
+    writer.write_all(UTF8_BOM)?;
+    let mut csv = csv::Writer::from_writer(writer);
+    csv.write_record(["페이지", "번호", "그룹", "유형", "중복여부", "X", "Y"])?;
+    for (page_num, items) in pages {
+        for item in items {
+            let num_str = item.number.map(|n| n.to_string()).unwrap_or_default();
+            let style_str = match item.style {
+                NumberingStyle::BoxedTransparent => "투명테두리박스",
+                NumberingStyle::CircleTransparent => "원형테두리",
+                NumberingStyle::PlainNoBackground => "배경없음숫자",
+            };
+            let dup_str = if item.is_duplicate { "중복" } else { "" };
+            csv.write_record([
+                page_num.to_string(),
+                num_str,
+                item.group.as_deref().unwrap_or("").to_owned(),
+                style_str.to_owned(),
+                dup_str.to_owned(),
+                format!("{}", item.x.round() as i32),
+                format!("{}", item.y.round() as i32),
+            ])?;
+        }
+    }
+    csv.flush()?;
+    Ok(())
 }
 
 fn format_polygon(polygon: &[crate::Point]) -> String {

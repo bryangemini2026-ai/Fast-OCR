@@ -6,8 +6,8 @@ use std::{
 use fastocr_parse::{Kind, Tolerance, parse_dimension};
 use fastocr_render::{
     ADVISORY_NOTICE, AnnotationItem, CSV_HEADERS, DocumentAnnotation, FontFace, InspectionStatus,
-    PageAnnotation, Point, RenderError, RenderOptions, SCHEMA_VERSION, render_page_overlay,
-    write_csv,
+    PageAnnotation, Point, RenderError, RenderOptions, SCHEMA_VERSION, gauge_rgb,
+    render_page_overlay, write_csv,
 };
 use fastocr_rules::{Decision, DecisionReason, MatchedBy, ReviewStatus};
 use image::{Rgb, RgbImage};
@@ -180,25 +180,31 @@ fn overlay_renders_korean_badges_and_handles_edge_polygons() {
     let rendered = render_page_overlay(&canvas, &items, &font, &RenderOptions::default());
     assert_eq!(rendered.dimensions(), canvas.dimensions());
 
-    let mut auto_px = 0usize;
-    let mut review_px = 0usize;
-    let mut confirmed_px = 0usize;
+    let tape_rgb = gauge_rgb(Some("줄자"));
+    let cmm_rgb = gauge_rgb(Some("3차원"));
+    let vc_rgb = gauge_rgb(Some("V.C"));
+    let none_rgb = gauge_rgb(None);
+    let mut tape_px = 0usize;
+    let mut cmm_px = 0usize;
+    let mut vc_px = 0usize;
+    let mut none_px = 0usize;
     for px in rendered.pixels() {
-        match px.0 {
-            [0, 114, 178] => auto_px += 1,
-            [213, 94, 0] => review_px += 1,
-            [0, 158, 115] => confirmed_px += 1,
-            _ => {}
+        if px.0 == tape_rgb {
+            tape_px += 1;
+        } else if px.0 == cmm_rgb {
+            cmm_px += 1;
+        } else if px.0 == vc_rgb {
+            vc_px += 1;
+        } else if px.0 == none_rgb {
+            none_px += 1;
         }
     }
-    assert!(auto_px > 200, "expected Auto colored pixels, got {auto_px}");
+    assert!(tape_px > 150, "expected 줄자 colored pixels, got {tape_px}");
+    assert!(cmm_px > 150, "expected 3차원 colored pixels, got {cmm_px}");
+    assert!(vc_px > 150, "expected V.C colored pixels, got {vc_px}");
     assert!(
-        review_px > 200,
-        "expected NeedsReview colored pixels, got {review_px}"
-    );
-    assert!(
-        confirmed_px > 200,
-        "expected Confirmed colored pixels, got {confirmed_px}"
+        none_px > 150,
+        "expected 미할당 colored pixels, got {none_px}"
     );
 }
 
@@ -209,6 +215,7 @@ fn adjacent_items_avoid_stacking_badges_in_same_spot() {
     let opts = RenderOptions {
         draw_legend: false,
         font_size_px: Some(18.0),
+        badge_scale: 1.0,
     };
 
     let item1 = sample_item(
@@ -399,4 +406,175 @@ fn document_annotation_json_round_trip_and_version_check() {
     assert!(matches!(err, RenderError::UnsupportedSchemaVersion(99)));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dense_adjacent_dimensions_avoid_neighbor_boxes_and_draw_leader_lines() {
+    let font = load_test_font();
+    let canvas = RgbImage::from_pixel(900, 600, Rgb([255, 255, 255]));
+    let opts = RenderOptions {
+        draw_legend: false,
+        font_size_px: Some(18.0),
+        badge_scale: 1.0,
+    };
+
+    // 4 tightly stacked dimension boxes at the center.
+    let items: Vec<AnnotationItem> = (0..4)
+        .map(|i| {
+            let y0 = 220.0 + i as f32 * 34.0;
+            sample_item(
+                i + 1,
+                1,
+                rect_poly(360.0, y0, 440.0, y0 + 26.0),
+                Some("50.0"),
+                Some(0.95),
+                Some(0.96),
+                Some("V.C"),
+                MatchedBy::DefaultGeneralToleranceRule,
+                Some(0.5),
+                ReviewStatus::Auto,
+                vec![],
+            )
+        })
+        .collect();
+
+    let rendered = render_page_overlay(&canvas, &items, &font, &opts);
+
+    // Every box interior (excluding its 2px outline) should remain clean white — no badge placed on top of a neighbor dim.
+    for i in 0..4 {
+        let y_mid = 220 + (i as u32) * 34 + 13;
+        let clean_inside = (365..435)
+            .filter(|&x| rendered.get_pixel(x, y_mid).0 == [255, 255, 255])
+            .count();
+        assert!(
+            clean_inside > 60,
+            "dimension {i} interior was overwritten by a badge: clean={clean_inside}"
+        );
+    }
+
+    // Leader lines (exact solid color) and offset badges (96% blended) extend cleanly outside dim boxes.
+    let vc_rgb = gauge_rgb(Some("V.C"));
+    let leader_side_pixels = (160..390)
+        .flat_map(|y| (240..356).chain(445..580).map(move |x| (x, y)))
+        .filter(|&(x, y)| rendered.get_pixel(x, y).0 == vc_rgb)
+        .count();
+    let offset_colored_pixels = (150..410)
+        .flat_map(|y| (220..580).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            !(358..=442).contains(&x) && rendered.get_pixel(x, y).0 != [255, 255, 255]
+        })
+        .count();
+    assert!(
+        leader_side_pixels >= 20 && offset_colored_pixels > 400,
+        "expected visible leader lines ({leader_side_pixels}) and offset badges ({offset_colored_pixels}) outside dim boxes"
+    );
+}
+
+#[test]
+fn numbering_overlay_supports_transparent_boxed_plain_and_duplicates() {
+    use fastocr_render::{
+        NumberingOverlayItem, NumberingRenderOptions, NumberingStyle, render_numbering_overlay,
+        write_numbering_csv_file,
+    };
+    let font = load_test_font();
+    let canvas = RgbImage::from_pixel(520, 200, Rgb([230, 240, 250]));
+    let items = vec![
+        NumberingOverlayItem {
+            x: 80.0,
+            y: 100.0,
+            box_rect: Some((40.0, 70.0, 120.0, 130.0)),
+            anchor: Some((80.0, 150.0)),
+            number: Some(1),
+            style: NumberingStyle::BoxedTransparent,
+            is_duplicate: false,
+            text_rgb: None,
+            border_rgb: None,
+            group: Some("그룹 A".to_owned()),
+        },
+        NumberingOverlayItem {
+            x: 200.0,
+            y: 100.0,
+            box_rect: None,
+            anchor: None,
+            number: Some(2),
+            style: NumberingStyle::PlainNoBackground,
+            is_duplicate: false,
+            text_rgb: Some([12, 160, 40]),
+            border_rgb: None,
+            group: None,
+        },
+        NumberingOverlayItem {
+            x: 320.0,
+            y: 100.0,
+            box_rect: Some((280.0, 70.0, 360.0, 130.0)),
+            anchor: None,
+            number: Some(2),
+            style: NumberingStyle::BoxedTransparent,
+            is_duplicate: true,
+            text_rgb: None,
+            border_rgb: None,
+            group: Some("그룹 B".to_owned()),
+        },
+        NumberingOverlayItem {
+            x: 440.0,
+            y: 100.0,
+            box_rect: None,
+            anchor: Some((440.0, 150.0)),
+            number: Some(3),
+            style: NumberingStyle::CircleTransparent,
+            is_duplicate: false,
+            text_rgb: Some([20, 40, 200]),
+            border_rgb: Some([180, 0, 180]),
+            group: Some("그룹 C".to_owned()),
+        },
+    ];
+    let opts = NumberingRenderOptions {
+        font_size_px: 28.0,
+        text_rgb: [0, 0, 255],
+        border_rgb: [0, 0, 0],
+    };
+    let rendered = render_numbering_overlay(&canvas, &items, &font, &opts);
+    // BoxedTransparent top border is black and interior background remains transparent (light blue)
+    assert_eq!(rendered.get_pixel(80, 70).0, [0, 0, 0]);
+    assert_eq!(rendered.get_pixel(45, 76).0, [230, 240, 250]);
+    // Duplicate box has red background and yellow text pixels
+    let has_red = (285..355)
+        .flat_map(|x| (75..125).map(move |y| (x, y)))
+        .any(|(x, y)| rendered.get_pixel(x, y).0[0] > 200 && rendered.get_pixel(x, y).0[1] < 80);
+    let has_yellow = (285..355)
+        .flat_map(|x| (75..125).map(move |y| (x, y)))
+        .any(|(x, y)| rendered.get_pixel(x, y).0[0] > 220 && rendered.get_pixel(x, y).0[1] > 200);
+    assert!(
+        has_red && has_yellow,
+        "expected red bg + yellow text on duplicate"
+    );
+    // PlainNoBackground honors per-item green text override
+    let has_green = (180..220)
+        .flat_map(|x| (80..120).map(move |y| (x, y)))
+        .any(|(x, y)| {
+            let p = rendered.get_pixel(x, y).0;
+            p[1] > 140 && p[0] < 100 && p[2] < 100
+        });
+    assert!(has_green, "expected per-item green text override");
+    // CircleTransparent honors custom magenta border color
+    let has_circle_border = (410..470)
+        .flat_map(|x| (70..130).map(move |y| (x, y)))
+        .any(|(x, y)| rendered.get_pixel(x, y).0 == [180, 0, 180]);
+    assert!(
+        has_circle_border,
+        "expected circle border pixels in custom border color"
+    );
+
+    let csv_path = std::env::temp_dir().join(format!("fastocr-num-{}.csv", std::process::id()));
+    write_numbering_csv_file(&csv_path, &[(1, items)]).unwrap();
+    let bytes = std::fs::read(&csv_path).unwrap();
+    let _ = std::fs::remove_file(&csv_path);
+    assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+    let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+    assert!(text.contains("그룹"));
+    assert!(text.contains("그룹 A"));
+    assert!(text.contains("투명테두리박스"));
+    assert!(text.contains("원형테두리"));
+    assert!(text.contains("배경없음숫자"));
+    assert!(text.contains("중복"));
 }

@@ -1,8 +1,8 @@
 use std::{cell::Cell, io::Cursor};
 
 use anyhow::Result;
-use fastocr_ocr::{DocumentError, OcrEngine, OcrError, Point, Region, recognize_tiff};
-use image::RgbImage;
+use fastocr_ocr::{DocumentError, OcrEngine, OcrError, OcrProgress, Point, Region, recognize_tiff};
+use image::{Rgb, RgbImage};
 use tiff::encoder::{TiffEncoder, colortype::Gray8};
 
 fn fixture() -> Result<Cursor<Vec<u8>>> {
@@ -88,5 +88,22 @@ fn decode_error_is_distinct_and_never_calls_engine_for_broken_page() -> Result<(
     let result = recognize_tiff(&engine, Cursor::new(input));
     assert!(matches!(result, Err(DocumentError::Decode(e)) if e.page == 3));
     assert_eq!(engine.calls.get(), 2);
+    Ok(())
+}
+
+#[test]
+fn default_recognize_streaming_emits_detected_and_batch() -> Result<()> {
+    let engine = TestEngine::default();
+    let img = RgbImage::from_pixel(4, 4, Rgb([64, 64, 64]));
+    let mut events = Vec::new();
+    let regions = engine.recognize_streaming(&img, &mut |ev| events.push(ev))?;
+    assert_eq!(regions.len(), 1);
+    assert_eq!(events.len(), 2);
+    assert!(
+        matches!(&events[0], OcrProgress::Detected { polygons, chunk_size } if polygons.len() == 1 && *chunk_size == 1)
+    );
+    assert!(
+        matches!(&events[1], OcrProgress::Batch { regions, processed: 1, total: 1 } if regions.len() == 1)
+    );
     Ok(())
 }
