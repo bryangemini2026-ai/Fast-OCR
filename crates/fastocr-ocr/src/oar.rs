@@ -24,6 +24,7 @@ use crate::{OcrEngine, OcrError, OcrProgress, Point, Region};
 
 mod precision;
 mod recovery;
+mod unread;
 
 const DET_MODEL: &str = "pp-ocrv6_small_det.onnx";
 const REC_MODEL: &str = "pp-ocrv6_small_rec.onnx";
@@ -502,6 +503,11 @@ impl InkCluster {
 }
 
 fn extract_ink_clusters(luma: &[u8], w: usize, h: usize, threshold: u8) -> Vec<InkCluster> {
+    let components = ink_components(luma, w, h, threshold);
+    merge_components(components)
+}
+
+fn ink_components(luma: &[u8], w: usize, h: usize, threshold: u8) -> Vec<InkCluster> {
     let mut visited = vec![false; w * h];
     let mut queue = VecDeque::new();
     let mut components = Vec::new();
@@ -550,6 +556,10 @@ fn extract_ink_clusters(luma: &[u8], w: usize, h: usize, threshold: u8) -> Vec<I
         }
     }
     components.sort_by_key(|c| (c.min_x, c.min_y));
+    components
+}
+
+fn merge_components(components: Vec<InkCluster>) -> Vec<InkCluster> {
     let mut merged: Vec<InkCluster> = Vec::with_capacity(components.len());
     for comp in components {
         if let Some(prev) = merged.last_mut() {
@@ -1463,6 +1473,7 @@ impl OcrEngine for OarEngine {
         }
 
         self.join_fragments(image, &mut all_regions)?;
+        self.recover_unread(image, &mut all_regions)?;
         Ok(all_regions)
     }
 }
@@ -1743,5 +1754,31 @@ mod tests {
         r.text = Some("0.9".into());
         precision::diameter(&im, &mut r);
         assert_eq!(r.text.as_deref(), Some("0.9"));
+    }
+
+    #[test]
+    fn high_score_does_not_override_diameter_and_loop_evidence() {
+        let mut im = RgbImage::from_pixel(100, 74, Rgb([255; 3]));
+        let mut r = Region {
+            text: Some("60".into()),
+            ocr_source: None,
+            polygon: vec![Point { x: 0., y: 0. }, Point { x: 100., y: 74. }],
+            detection_confidence: Some(0.99),
+            recognition_confidence: Some(0.999),
+        };
+        draw_ring(&mut im, 25., 37., 15., 24., 2., false);
+        draw_ring(&mut im, 69., 26., 13., 13., 2., false);
+        for y in 25..62 {
+            for x in 80..84 {
+                im.put_pixel(x, y, Rgb([10; 3]))
+            }
+        }
+        precision::diameter(&im, &mut r);
+        assert_eq!(r.text.as_deref(), Some("60"));
+        draw_ring(&mut im, 25., 37., 15., 24., 2., true);
+        precision::diameter(&im, &mut r);
+        assert_eq!(r.text.as_deref(), Some("Ø9"));
+        assert_eq!(r.recognition_confidence, None);
+        assert_eq!(r.ocr_source.as_deref(), Some("60"));
     }
 }

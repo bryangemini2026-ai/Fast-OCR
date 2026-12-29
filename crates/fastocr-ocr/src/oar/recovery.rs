@@ -12,7 +12,7 @@ fn crop(image: &RgbImage, (x0, y0, x1, y1): Rect) -> RgbImage {
 // The OCR orientation classifier may prefer 180 degrees on isolated digits.
 // In drawing coordinates a 6 has its loop below the center (right on vertical
 // dimensions read bottom-to-top). A 9 has it above. Reject open or double loops.
-fn loop_digit(image: &RgbImage) -> Option<(&'static str, bool)> {
+pub(super) fn loop_digit(image: &RgbImage) -> Option<(&'static str, bool)> {
     let (luma, level, _) = to_luma_and_threshold(image)?;
     let (w, h) = (image.width() as usize, image.height() as usize);
     let glyph = extract_ink_clusters(&luma, w, h, level)
@@ -120,6 +120,47 @@ fn decimal_pair(image: &RgbImage, rect: Rect, text: &str) -> Option<[(Rect, Stri
     ])
 }
 
+// A short rule on both sides of an isolated loop can look like a
+// leading decimal. A separate dot anywhere before the digit vetoes recovery.
+fn interrupted_digit(crop: &RgbImage) -> Option<RgbImage> {
+    let (w, h) = crop.dimensions();
+    if w >= h || h < 20 {
+        return None;
+    }
+    let (lum, t, _) = to_luma_and_threshold(crop)?;
+    let parts = ink_components(&lum, w as usize, h as usize, t);
+    let main = *parts.iter().max_by_key(|c| c.height())?;
+    if main.height() * 2 < h as usize || main.min_x < 4 || main.max_x + 4 >= w as usize {
+        return None;
+    }
+    let rule = |c: &&InkCluster| {
+        c.width() >= 3 && c.width() > c.height() && c.max_y.abs_diff(main.max_y) < main.height() / 5
+    };
+    let left = parts
+        .iter()
+        .find(|c| c.min_x == 0 && c.max_x < main.min_x && rule(c))?;
+    let right = parts
+        .iter()
+        .find(|c| c.max_x + 1 == w as usize && c.min_x > main.max_x && rule(c))?;
+    if left.max_y.abs_diff(right.max_y) > main.height() / 8
+        || parts
+            .iter()
+            .any(|c| c.min_x > 0 && c.min_x < main.min_x && c.max_y > main.min_y)
+    {
+        return None;
+    }
+    Some(
+        imageops::crop_imm(
+            crop,
+            main.min_x as u32,
+            main.min_y as u32,
+            main.width() as u32,
+            main.height() as u32,
+        )
+        .to_image(),
+    )
+}
+
 impl OarEngine {
     pub(super) fn refine_scan(
         &self,
@@ -140,7 +181,26 @@ impl OarEngine {
             if w.min(h) < 8 || w.max(h) > 1024 {
                 continue;
             }
-            if matches!(text, "6" | "9") {
+            if let Some(digit @ ("6" | "9")) = text.strip_prefix('.')
+                && let Some(glyph) = interrupted_digit(&crop(image, rect))
+                && loop_digit(&glyph) == Some((digit, false))
+            {
+                let pad = glyph.height() / 5;
+                let mut patch = RgbImage::from_pixel(
+                    glyph.width() + pad * 2,
+                    glyph.height() + pad * 2,
+                    Rgb([255; 3]),
+                );
+                imageops::replace(&mut patch, &glyph, pad.into(), pad.into());
+                if let Some((value, score)) =
+                    recognize_batch(&self.recognizer, &[Arc::new(patch)])?.pop()
+                    && score >= MIN_PRIMARY_CONFIDENCE
+                    && value.trim() == digit
+                {
+                    region.ocr_source = region.text.replace(value.trim().to_owned());
+                    region.recognition_confidence = None;
+                }
+            } else if matches!(text, "6" | "9") {
                 let sub = crop(image, rect);
                 if let Some((expected, vertical)) = loop_digit(&sub)
                     && expected != text
@@ -286,5 +346,27 @@ mod tests {
         assert!(decimal_pair(&im, r, "12.3 ,M4").is_none());
         assert!(decimal_pair(&im, r, "12,300").is_none());
         assert!(decimal_pair(&RgbImage::new(150, 44), r, "12.3 ,4.5").is_none());
+    }
+
+    #[test]
+    fn isolated_decimal_point_vetoes_line_cleanup() {
+        let mut im = RgbImage::from_pixel(44, 60, Rgb([255; 3]));
+        for y in 10..46 {
+            for x in 13..30 {
+                im.put_pixel(x, y, Rgb([0; 3]))
+            }
+        }
+        for y in 41..44 {
+            for x in (0..6).chain(38..44) {
+                im.put_pixel(x, y, Rgb([0; 3]))
+            }
+        }
+        assert!(interrupted_digit(&im).is_some());
+        for y in 41..45 {
+            for x in 8..11 {
+                im.put_pixel(x, y, Rgb([0; 3]))
+            }
+        }
+        assert!(interrupted_digit(&im).is_none());
     }
 }

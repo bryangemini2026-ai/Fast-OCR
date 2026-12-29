@@ -30,7 +30,14 @@ pub fn parse_drawing_region(
 ) -> ParsedDimension<'_> {
     let mut parsed = parse_dimension(text, detection, recognition);
     let raw = text.unwrap_or_default().trim();
-    if matches!(raw, "6" | "9") {
+    // A sub-unit bare decimal can be an isolated tolerance with its frame
+    // lost. A leading dot also needs independent review.
+    if matches!(raw, "6" | "9")
+        || (parsed.kind == Kind::Length
+            && parsed.tolerance.is_none()
+            && (raw.starts_with('.')
+                || raw.contains('.') && parsed.nominal.is_some_and(|n| n > 0. && n < 1.)))
+    {
         review(&mut parsed);
     } else if parsed.kind == Kind::Unknown
         && let Some(thread) = raw.strip_prefix(['.', '-'])
@@ -87,7 +94,7 @@ fn symbol_cell(image: &RgbImage, cell: Cell) -> Option<Cell> {
     if h < 12 || w < h || w > 4 * h || left < h * 3 / 4 {
         return None;
     }
-    let radius = (h / 28).clamp(1, 5);
+    let radius = (h / 12).clamp(2, 12);
     let x0 = (left.saturating_sub(h * 13 / 10)..=left - h * 3 / 4)
         .rev()
         .find(|&x| {
@@ -99,7 +106,7 @@ fn symbol_cell(image: &RgbImage, cell: Cell) -> Option<Cell> {
     let ink = (top + pad..bottom - pad)
         .map(|y| {
             (x0 + pad..left - pad)
-                .filter(|&x| is_dark_pixel(image, x, y, 150))
+                .filter(|&x| is_dark_pixel(image, x, y, 165))
                 .count()
         })
         .sum::<usize>();
@@ -109,6 +116,31 @@ fn symbol_cell(image: &RgbImage, cell: Cell) -> Option<Cell> {
         right: left,
         bottom,
     })
+}
+
+fn frame_symbol(image: &RgbImage, polygon: &[Point]) -> Option<Cell> {
+    let cell = |p: &[Point]| crate::search_cell(image, p, true).and_then(|c| symbol_cell(image, c));
+    enclosing_cell(image, polygon)
+        .and_then(|c| symbol_cell(image, c))
+        .or_else(|| cell(polygon))
+        .or_else(|| {
+            // A single detection may span both compartments. Recenter on
+            // the numeric portion so the shared rule is the nearer edge.
+            let (l, t, r, b) = polygon_clamped_bbox(polygon, image.width(), image.height())?;
+            if r - l < 2 * (b - t) {
+                return None;
+            }
+            cell(&[
+                Point {
+                    x: (l + (b - t).min((r - l) / 3)) as f32,
+                    y: t as f32,
+                },
+                Point {
+                    x: r as f32,
+                    y: b as f32,
+                },
+            ])
+        })
 }
 
 pub struct DrawingAnalysis<'a> {
@@ -143,9 +175,7 @@ pub fn analyze_regions<'a>(image: &RgbImage, regions: &'a [Region]) -> DrawingAn
         if !is_symbol_only_candidate(p) {
             continue;
         }
-        let Some(cell) =
-            enclosing_cell(image, &regions[i].polygon).and_then(|c| symbol_cell(image, c))
-        else {
+        let Some(cell) = frame_symbol(image, &regions[i].polygon) else {
             continue;
         };
         let mut glyph = None;
@@ -189,6 +219,16 @@ pub fn analyze_regions<'a>(image: &RgbImage, regions: &'a [Region]) -> DrawingAn
 }
 
 fn is_symbol_only_candidate(parsed: &ParsedDimension<'_>) -> bool {
+    // OCR can group the inclined strokes of a feature-control symbol
+    // with the decimal. Still require both cells in the image.
+    if parsed.raw_text.is_some_and(|s| {
+        s.trim_start_matches(['/', '∥', ' '])
+            .trim()
+            .strip_prefix("0.")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+    }) {
+        return true;
+    }
     matches!(parsed.kind, Kind::Length | Kind::Diameter | Kind::GdtFrame)
         && parsed.tolerance.is_none()
         && parsed.raw_text.is_some_and(|t| t.contains('.'))
@@ -262,7 +302,7 @@ impl IncrementalRegionAnalyzer {
         // The expensive pixel lookup only depends on the region itself, so cache it per region.
         for (offset, region) in regions[start..].iter().enumerate() {
             let cell = if is_symbol_only_candidate(&parsed[offset]) {
-                enclosing_cell(image, &region.polygon).and_then(|c| symbol_cell(image, c))
+                frame_symbol(image, &region.polygon)
             } else {
                 None
             };
@@ -610,5 +650,38 @@ mod tests {
         assert!(keep_dimension(&im, &r, &parsed));
         ink(&mut im, 35, 50, 2, 10);
         assert!(!keep_dimension(&im, &r, &parsed));
+    }
+
+    #[test]
+    fn wide_decimal_requires_a_real_symbol_and_empty_neighbor_is_not_gdt() {
+        let mut im = RgbImage::from_pixel(450, 220, Rgb([255; 3]));
+        let r = region("0.07", 185, 76, 72, 44);
+        let rows = [r];
+        for y in [60, 136] {
+            ink(&mut im, 40, y, 277, 3);
+        }
+        for x in [40, 116, 314] {
+            ink(&mut im, x, 60, 3, 78);
+        }
+        let parsed = analyze_regions(&im, &rows).parsed.remove(0);
+        assert_eq!(parsed.kind, Kind::Length);
+        assert_eq!(parsed.status, Status::NeedsReview);
+        ink(&mut im, 57, 94, 39, 5);
+        let actual = analyze_regions(&im, &rows);
+        assert_eq!(actual.parsed[0].kind, Kind::GdtFrame);
+        let mut inc = IncrementalRegionAnalyzer::default();
+        assert_eq!(inc.analyze_new(&im, &rows).parsed[0].kind, Kind::GdtFrame);
+    }
+    #[test]
+    fn review_is_not_a_gauge_override() {
+        for s in ["0.04", ".6"] {
+            let p = parse_drawing_region(Some(s), Some(1.), Some(1.));
+            assert_eq!(p.kind, Kind::Length);
+            assert_eq!(p.status, Status::NeedsReview);
+        }
+        assert_eq!(
+            parse_drawing_region(Some("60"), Some(1.), Some(1.)).status,
+            Status::Parsed
+        );
     }
 }

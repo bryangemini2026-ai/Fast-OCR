@@ -28,24 +28,61 @@ fn leading_slash(image: &RgbImage) -> bool {
             };
             c.min_x * 3 < w
                 && c.max_x * 4 < w * 3
-                && c.width() * 3 >= c.height() * 2
+                && c.width() * 2 >= c.height()
                 && c.width() * 2 <= 3 * c.height()
                 && check_slashed_topology_at_threshold(&pixels, w, c, level)
         })
+}
+
+// Only change an ambiguous orientation if there is a distinct slashed
+// first glyph and exactly one closed loop in the adjacent digit.
+fn loop_after_diameter(image: &RgbImage) -> Option<char> {
+    let (lum, t, _) = to_luma_and_threshold(image)?;
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let mut glyphs = ink_components(&lum, w, h, t).into_iter().filter(|g| {
+        g.height() * 3 >= h && g.width() * 6 >= h && g.min_y < h * 2 / 3 && g.max_y > h / 3
+    });
+    let slash = glyphs.next()?;
+    let digit = glyphs.next()?;
+    if slash.max_x >= digit.min_x
+        || digit.width() >= digit.height()
+        || digit.height() * 3 < 2 * slash.height()
+        || !check_slashed_topology_at_threshold(&lum, w, slash, t)
+    {
+        return None;
+    }
+    let (holes, _) = glyph_cavities(&lum, w, digit, t);
+    let hole = holes.first()?;
+    if holes.len() != 1 || hole.area * 16 < digit.width() * digit.height() {
+        return None;
+    }
+    match hole.cy / digit.height() as f32 {
+        0.18..=0.39 => Some('9'),
+        0.61..=0.82 => Some('6'),
+        _ => None,
+    }
 }
 
 pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
     let Some(raw) = region.text.as_deref() else {
         return;
     };
-    let Some(value) = raw.strip_prefix(['0', 'ø', '∅', '⌀']) else {
-        return;
+    let reversed = matches!(raw, "60" | "90");
+    let value = if reversed {
+        &raw[..1]
+    } else {
+        let Some(v) = raw.strip_prefix(['0', 'ø', '∅', '⌀', 'Ø']) else {
+            return;
+        };
+        if !v.starts_with(|c: char| c.is_ascii_digit()) {
+            return;
+        }
+        v
     };
-    if !value.starts_with(|c: char| c.is_ascii_digit()) {
-        return;
-    }
-    let inferred = raw.starts_with('0');
-    if inferred {
+    let mut digits = value.to_owned();
+    let inferred = raw.starts_with('0') || reversed;
+    let ambiguous = value.starts_with(['6', '9']) && value.bytes().all(|v| v.is_ascii_digit());
+    if inferred || ambiguous {
         let Some((l, t, r, b)) =
             polygon_clamped_bbox(&region.polygon, image.width(), image.height())
         else {
@@ -63,10 +100,23 @@ pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
         if !leading_slash(&upright) {
             return;
         }
-        // A model score for zero does not measure confidence in a recovered diameter.
-        region.recognition_confidence = None;
+        if ambiguous {
+            if let Some(d) = loop_after_diameter(&upright) {
+                digits.replace_range(..1, &d.to_string());
+            } else if reversed {
+                // Never guess the value of a rotated pair from confidence alone.
+                region.recognition_confidence = None;
+                return;
+            }
+        }
     }
-    region.ocr_source = region.text.replace(format!("Ø{value}"));
+    let corrected = format!("Ø{digits}");
+    if corrected != raw {
+        if inferred || digits != value {
+            region.recognition_confidence = None;
+        }
+        region.ocr_source = region.text.replace(corrected);
+    }
 }
 
 fn single_digit(r: &Region) -> Option<&str> {

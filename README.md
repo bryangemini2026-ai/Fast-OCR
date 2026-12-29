@@ -1,8 +1,8 @@
 # Fast-OCR
 
-## v0.2.27 스캔 판독 개선
+## v0.2.28 치수와 기하공차 검토
 
-지름 기호와 선에 걸린 세로 숫자를 재확인하고 부품표 등 비치수 후보를 줄였다. 보정 전 문자는 상세 화면과 JSON의 `ocr_source`에 남는다. [판독 기준과 한계](docs/scan-precision.md)
+기하공차의 기호 칸과 수치 칸을 함께 확인하고, 지름과 방향이 의심되는 숫자 및 최초 검출에서 빠진 짧은 치수를 원도면에서 재판독한다. [적용 조건과 한계](docs/scan-robustness.md) 보정 전 문자는 상세 화면과 JSON의 `ocr_source`에 남는다. [판독 기준과 한계](docs/scan-precision.md)
 
 스캔 치수 복구와 기하공차 검토, 세션 분석 최적화, 앱의 버전 표시를 통합했다. 기본 GUI와 CLI는 온라인 업데이트를 포함하지 않는다. GitHub 릴리스 ZIP은 모델·사전·ONNX Runtime을 별도로 준비해야 한다. 사내용 포터블에는 검증한 자산을 포함한다.
 
@@ -14,7 +14,7 @@
 
 ## Windows 포터블 데스크톱 앱 (`Fast-OCR.exe`)
 
-[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.2.27-win64/`)와 ZIP을 생성한다.
+[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.2.28-win64/`)와 ZIP을 생성한다.
 
 - **포함 구성**: `Fast-OCR.exe`(GUI), `fastocr.exe`(CLI), `config/gauge_rules.yaml`, SHA-256 검증된 `assets/`(PP-OCRv6/v5 모델·사전·`onnxruntime.dll`), `사용설명서.txt`, `THIRD_PARTY_LICENSES.md`, `SHA256SUMS.txt`.
 - **주요 GUI 기능**: 좌측 단일 사이드바(모든 메뉴·줌/페이지/표시 제어·`▶ 계측기 마킹 시작`·`검토`/`페이지`/`설정` 탭·확대 미리보기·원클릭 계측기/상태 편집) + 우측 100% 도면 작업 캔버스(스캔선 및 실시간 팝인 마킹 애니메이션·선택 영역 집중 강조 `H`·겹침 방지 배지·원문 병기 `T`), 드래그 앤 드롭(또는 탐색기에서 `Fast-OCR.exe`로 도면 끌어다 놓기), `다음 검토 항목(N)`, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.
