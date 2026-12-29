@@ -770,7 +770,14 @@ fn detect_taper_along_axis(dark: &[bool], h: usize, w: usize, by_rows: bool) -> 
         while i < len {
             let idx = if forward { i } else { len - 1 - i };
             let peak = max_runs[idx];
-            if peak >= 13 && peak <= max_peak {
+            let at = |k: usize| if forward { k } else { len - 1 - k };
+            let stem = peak >= 7
+                && i >= 4
+                && (i - 4..i).all(|k| {
+                    (1..=peak / 2).contains(&max_runs[at(k)])
+                        && (centers[at(k)] - centers[idx]).abs() <= 1.5
+                });
+            if (peak >= 13 || stem) && peak <= max_peak {
                 let mut j = i;
                 while j + 1 < len {
                     let prev_idx = if forward { j } else { len - 1 - j };
@@ -784,7 +791,10 @@ fn detect_taper_along_axis(dark: &[bool], h: usize, w: usize, by_rows: bool) -> 
                 let tail_idx = if forward { j } else { len - 1 - j };
                 let tail = max_runs[tail_idx];
                 let span = j - i + 1;
-                if span >= 22 && tail * 100 <= peak * 45 {
+                // For a narrow arrow require both a centered stem before
+                // the base and a transverse rule immediately at the tip.
+                let small_arrow = stem && j + 1 < len && max_runs[at(j + 1)] * 4 >= cross * 3;
+                if span >= 22 && tail * 100 <= peak * 45 && (peak >= 13 || small_arrow) {
                     let mut min_c = f32::INFINITY;
                     let mut max_c = f32::NEG_INFINITY;
                     for k in i..=j {
@@ -799,7 +809,7 @@ fn detect_taper_along_axis(dark: &[bool], h: usize, w: usize, by_rows: bool) -> 
                         return true;
                     }
                 }
-                i = j + 1;
+                i = if peak < 13 { i + 1 } else { j + 1 };
             } else {
                 i += 1;
             }
@@ -1008,6 +1018,19 @@ mod tests {
                 img.put_pixel(x, y, dark);
             }
         }
+    }
+
+    #[test]
+    fn narrow_arrow_needs_a_stem_and_a_transverse_line() {
+        let mut im = RgbImage::from_pixel(60, 70, image::Rgb([255; 3]));
+        for y in 0..24 {
+            let half = 4 - y / 6;
+            draw_dark(&mut im, 30 - half, 20 + y, 30 + half, 21 + y);
+        }
+        draw_dark(&mut im, 29, 10, 31, 20);
+        assert!(!has_solid_section_arrow(&im, 23, 20, 37, 42));
+        draw_dark(&mut im, 8, 44, 52, 45);
+        assert!(has_solid_section_arrow(&im, 23, 20, 37, 42));
     }
 
     #[test]

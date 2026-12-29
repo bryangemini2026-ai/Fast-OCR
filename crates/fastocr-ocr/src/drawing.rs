@@ -149,6 +149,36 @@ fn frame_symbol(image: &RgbImage, polygon: &[Point]) -> Option<Cell> {
         })
 }
 
+// Parallelism and cylindricity strokes can be transcribed as digits.
+// Verify both outside strokes lean together inside a closed symbol cell.
+fn symbol_read_as_digits(image: &RgbImage, cell: Cell, text: &str, region: &Region) -> bool {
+    if text.len() == 1 && region.detection_confidence.is_some_and(|v| v < 0.75) {
+        return true;
+    }
+    if !matches!(text, "0" | "1" | "11" | "101" | "10" | "01") {
+        return false;
+    }
+    let h = cell.bottom - cell.top;
+    let span = |y| {
+        let mut xs =
+            (cell.left + h / 20..cell.right - h / 20).filter(|&x| is_dark_pixel(image, x, y, 165));
+        let l = xs.next()?;
+        let r = xs.next_back()?;
+        (r - l > h / 5).then_some((l, r))
+    };
+    let mut hits = 0;
+    for dy in h * 3 / 10..h * 4 / 10 {
+        if let (Some((l, r)), Some((a, b))) = (span(cell.top + dy), span(cell.bottom - dy))
+            && l > a + h / 16
+            && r > b + h / 16
+            && (l - a).abs_diff(r - b) <= h / 10
+        {
+            hits += 1;
+        }
+    }
+    hits >= 2 && hits * 20 >= h
+}
+
 pub struct DrawingAnalysis<'a> {
     pub boxes: Vec<TextRegionBox<'a>>,
     pub parsed: Vec<ParsedDimension<'a>>,
@@ -201,7 +231,7 @@ pub fn analyze_regions<'a>(image: &RgbImage, regions: &'a [Region]) -> DrawingAn
             if let Some(t) = text
                 && t.bytes().any(|b| b.is_ascii_digit())
             {
-                if t.len() != 1 || regions[j].detection_confidence.is_none_or(|c| c >= 0.75) {
+                if !symbol_read_as_digits(image, cell, t, &regions[j]) {
                     numeric_neighbor = true;
                     break;
                 }
@@ -343,7 +373,7 @@ impl IncrementalRegionAnalyzer {
                 if let Some(t) = text
                     && t.bytes().any(|b| b.is_ascii_digit())
                 {
-                    if t.len() != 1 || regions[j].detection_confidence.is_none_or(|c| c >= 0.75) {
+                    if !symbol_read_as_digits(image, cell, t, &regions[j]) {
                         numeric_neighbor = true;
                         break;
                     }
@@ -475,6 +505,38 @@ mod tests {
             for b in y..y + h {
                 image.put_pixel(a, b, Rgb([0; 3]));
             }
+        }
+    }
+
+    #[test]
+    fn parallel_strokes_can_look_like_two_digits_but_upright_columns_stay_numeric() {
+        let rows = [
+            region("11", 65, 68, 50, 46),
+            region("0.07", 138, 66, 93, 49),
+        ];
+        for inclined in [false, true] {
+            let mut im = RgbImage::from_pixel(360, 180, Rgb([255; 3]));
+            for y in [55, 125] {
+                ink(&mut im, 55, y, 194, 3);
+            }
+            for x in [55, 125, 246] {
+                ink(&mut im, x, 55, 3, 72);
+            }
+            for y in 0..44 {
+                for x in [68, 90] {
+                    ink(
+                        &mut im,
+                        x + if inclined { (44 - y) / 2 } else { 0 },
+                        69 + y,
+                        4,
+                        1,
+                    );
+                }
+            }
+            let a = analyze_regions(&im, &rows);
+            assert_eq!(a.symbol_only[0], inclined);
+            assert_eq!(a.parsed[1].kind == Kind::GdtFrame, inclined);
+            assert_incremental_matches_full(&im, &rows, 2);
         }
     }
 

@@ -9,29 +9,37 @@ fn leading_slash(image: &RgbImage) -> bool {
     };
     // The resampled recognition crop can include an extension line or a box.
     // Discard peripheral rules and speckles before measuring the leading glyph.
-    [t, t.saturating_sub(30), t.saturating_add(30)]
-        .into_iter()
-        .any(|level| {
-            let mut pixels = luma.clone();
-            for (y, line) in pixels.chunks_exact_mut(w).enumerate() {
-                if (y < h / 4 || y >= h - h / 4)
-                    && line.iter().filter(|&&v| v <= level).count() * 2 > w
-                {
-                    line.fill(255)
-                }
+    // On clean originals a thick rim can itself exceed half the crop
+    // width. Check intact counters before trimming noisy peripheral rows.
+    [
+        (t, false),
+        (t, true),
+        (t.saturating_sub(30), true),
+        (t.saturating_add(30), true),
+    ]
+    .into_iter()
+    .any(|(level, trim)| {
+        let mut pixels = luma.clone();
+        for (y, line) in pixels.chunks_exact_mut(w).enumerate() {
+            if trim
+                && (y < h / 4 || y >= h - h / 4)
+                && line.iter().filter(|&&v| v <= level).count() * 2 > w
+            {
+                line.fill(255)
             }
-            let glyphs = extract_ink_clusters(&pixels, w, h, level);
-            let Some(c) = glyphs.into_iter().find(|g| {
-                g.width() * 6 >= h && g.height() * 3 >= h && g.min_y < h * 2 / 3 && g.max_y > h / 3
-            }) else {
-                return false;
-            };
-            c.min_x * 3 < w
-                && c.max_x * 4 < w * 3
-                && c.width() * 2 >= c.height()
-                && c.width() * 2 <= 3 * c.height()
-                && check_slashed_topology_at_threshold(&pixels, w, c, level)
-        })
+        }
+        let glyphs = extract_ink_clusters(&pixels, w, h, level);
+        let Some(c) = glyphs.into_iter().find(|g| {
+            g.width() * 6 >= h && g.height() * 3 >= h && g.min_y < h * 2 / 3 && g.max_y > h / 3
+        }) else {
+            return false;
+        };
+        c.min_x * 3 < w
+            && c.max_x * 4 < w * 3
+            && c.width() * 2 >= c.height()
+            && c.width() * 2 <= 3 * c.height()
+            && check_slashed_topology_at_threshold(&pixels, w, c, level)
+    })
 }
 
 // Only change an ambiguous orientation if there is a distinct slashed
@@ -74,7 +82,7 @@ pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
     } else if reversed {
         &raw[..1]
     } else {
-        let Some(v) = raw.strip_prefix(['0', 'ø', '∅', '⌀', 'Ø']) else {
+        let Some(v) = raw.strip_prefix(['0', 'ø', '∅', '⌀', 'Ø', 'φ', 'Φ']) else {
             return;
         };
         if !v.starts_with(|c: char| c.is_ascii_digit()) {
@@ -83,7 +91,7 @@ pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
         v
     };
     let mut digits = value.to_owned();
-    let inferred = single || raw.starts_with('0') || reversed;
+    let inferred = single || raw.starts_with(['0', 'φ', 'Φ']) || reversed;
     let ambiguous = value.starts_with(['6', '9']) && value.bytes().all(|v| v.is_ascii_digit());
     if inferred || ambiguous {
         let Some((l, t, r, b)) =
@@ -173,25 +181,36 @@ fn single_digit(r: &Region) -> Option<&str> {
 // Vertical labels can be cut in two by a horizontal extension line. Only join
 // overlapping boxes if both fragments and the re-read agree in drawing order.
 fn vertical_pair(image: &RgbImage, a: &Region, b: &Region) -> Option<(Region, RgbImage)> {
-    let (top, bottom) = (single_digit(a)?, single_digit(b)?);
+    // Detection is sorted in row bands. Within a band the lower box
+    // may arrive first if its left edge extends farther to the left.
+    let bounds = |r: &Region| polygon_clamped_bbox(&r.polygon, image.width(), image.height());
+    let (aa, bb) = (bounds(a)?, bounds(b)?);
+    let (a, b, (x, y, r, d), (l, u, e, f)) = if aa.1 <= bb.1 {
+        (a, b, aa, bb)
+    } else {
+        (b, a, bb, aa)
+    };
+    let top = a.text.as_deref()?;
+    let top = top.strip_prefix(['i', '|']).unwrap_or(top);
+    let bottom = single_digit(b)?;
+    if top.len() != 1 || !top.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
     if bottom == "0"
         || ![a, b].iter().all(|r| {
             r.detection_confidence
-                .is_some_and(|v| v < fastocr_parse::MIN_CONFIDENCE)
+                .is_some_and(|v| v < MIN_UPRIGHT_CONFIDENCE)
         })
     {
         return None;
     }
-    let bounds = |r: &Region| polygon_clamped_bbox(&r.polygon, image.width(), image.height());
-    let (x, y, r, d) = bounds(a)?;
-    let (l, u, e, f) = bounds(b)?;
     let (left, right) = (x.min(l), r.max(e));
     let w = right - left;
     if !(16..=384).contains(&w)
         || y >= u
         || u >= d
         || d >= f
-        || (d - u) * 3 > w
+        || (d - u) * 2 > w
         || r.min(e).saturating_sub(x.max(l)) * 4 < w * 3
         || f - y < w
         || (f - y) * 2 > w * 3
@@ -218,7 +237,7 @@ fn vertical_pair(image: &RgbImage, a: &Region, b: &Region) -> Option<(Region, Rg
     }
     let candidate = Region {
         text: Some(format!("{bottom}{top}")),
-        ocr_source: Some(format!("{bottom} | {top}")),
+        ocr_source: Some(format!("{bottom} | {}", a.text.as_deref()?)),
         detection_confidence: None,
         recognition_confidence: None,
         polygon: [(left, y), (right, y), (right, f), (left, f)]
@@ -240,14 +259,19 @@ impl OarEngine {
         // Work across recognition batch boundaries, after the streaming preview.
         let mut consumed = vec![false; regions.len()];
         for i in 0..regions.len() {
-            if consumed[i] || single_digit(&regions[i]).is_none() {
+            if consumed[i]
+                || !regions[i]
+                    .text
+                    .as_deref()
+                    .is_some_and(|s| s.len() <= 2 && s.ends_with(|c: char| c.is_ascii_digit()))
+            {
                 continue;
             }
             for j in i + 1..regions.len() {
                 if consumed[j] {
                     continue;
                 }
-                if overlap(image, &regions[i], &regions[j]) {
+                if single_digit(&regions[i]).is_some() && overlap(image, &regions[i], &regions[j]) {
                     regions[i].recognition_confidence = None;
                     regions[j].recognition_confidence = None;
                 }
@@ -296,7 +320,15 @@ fn joining_requires_a_rule_and_uncertain_boxes() {
     }
     let (joined, _) = vertical_pair(&im, &a, &b).unwrap();
     assert_eq!(joined.text.as_deref(), Some("25"));
+    assert_eq!(vertical_pair(&im, &b, &a).unwrap().0.text, joined.text);
     assert_eq!(joined.ocr_source.as_deref(), Some("2 | 5"));
+    a.text = Some("i5".into());
+    let (noisy, _) = vertical_pair(&im, &a, &b).unwrap();
+    assert_eq!(noisy.text.as_deref(), Some("25"));
+    assert_eq!(noisy.ocr_source.as_deref(), Some("2 | i5"));
+    a.text = Some("15".into());
+    assert!(vertical_pair(&im, &a, &b).is_none());
+    a.text = Some("5".into());
     a.detection_confidence = Some(0.99);
     assert!(vertical_pair(&im, &a, &b).is_none());
 }
