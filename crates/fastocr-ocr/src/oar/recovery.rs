@@ -124,13 +124,19 @@ fn decimal_pair(image: &RgbImage, rect: Rect, text: &str) -> Option<[(Rect, Stri
 // leading decimal. A separate dot anywhere before the digit vetoes recovery.
 fn interrupted_digit(crop: &RgbImage) -> Option<RgbImage> {
     let (w, h) = crop.dimensions();
-    if w >= h || h < 20 {
+    // Include both ends of the broken rule even when the expanded crop
+    // becomes wider than the digit is tall.
+    if w * 2 > h * 3 || h < 20 {
         return None;
     }
     let (lum, t, _) = to_luma_and_threshold(crop)?;
     let parts = ink_components(&lum, w as usize, h as usize, t);
     let main = *parts.iter().max_by_key(|c| c.height())?;
-    if main.height() * 2 < h as usize || main.min_x < 4 || main.max_x + 4 >= w as usize {
+    if main.width() >= main.height()
+        || main.height() * 2 < h as usize
+        || main.min_x < 4
+        || main.max_x + 4 >= w as usize
+    {
         return None;
     }
     let rule = |c: &&InkCluster| {
@@ -143,9 +149,12 @@ fn interrupted_digit(crop: &RgbImage) -> Option<RgbImage> {
         .iter()
         .find(|c| c.max_x + 1 == w as usize && c.min_x > main.max_x && rule(c))?;
     if left.max_y.abs_diff(right.max_y) > main.height() / 8
-        || parts
-            .iter()
-            .any(|c| c.min_x > 0 && c.min_x < main.min_x && c.max_y > main.min_y)
+        || parts.iter().any(|c| {
+            c.min_x > 0
+                && c.max_x + 1 < w as usize
+                && (c.max_x < main.min_x || c.min_x > main.max_x)
+                && c.max_y > main.min_y
+        })
     {
         return None;
     }
@@ -159,6 +168,40 @@ fn interrupted_digit(crop: &RgbImage) -> Option<RgbImage> {
         )
         .to_image(),
     )
+}
+
+// Single-token OCR may drop a repeated digit. Require two aligned loop
+// glyphs and independent recognition of each before changing the value.
+fn loop_pair(image: &RgbImage) -> Option<[(RgbImage, &'static str); 2]> {
+    let (lum, t, _) = to_luma_and_threshold(image)?;
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let parts = ink_components(&lum, w, h, t);
+    let [a, b] = parts.as_slice() else {
+        return None;
+    };
+    if a.max_x >= b.min_x
+        || b.min_x - a.max_x > h / 4
+        || a.height() * 2 < h
+        || a.min_y.abs_diff(b.min_y) > h / 10
+        || a.max_y.abs_diff(b.max_y) > h / 10
+    {
+        return None;
+    }
+    let digit = |c: &InkCluster| {
+        let g = imageops::crop_imm(
+            image,
+            c.min_x as u32,
+            c.min_y as u32,
+            c.width() as u32,
+            c.height() as u32,
+        )
+        .to_image();
+        let (s, false) = loop_digit(&g)? else {
+            return None;
+        };
+        Some((g, s))
+    };
+    Some([digit(a)?, digit(b)?])
 }
 
 impl OarEngine {
@@ -181,9 +224,15 @@ impl OarEngine {
             if w.min(h) < 8 || w.max(h) > 1024 {
                 continue;
             }
-            if let Some(digit @ ("6" | "9")) = text.strip_prefix('.')
-                && let Some(glyph) = interrupted_digit(&crop(image, rect))
-                && loop_digit(&glyph) == Some((digit, false))
+            if matches!(text, ".6" | ".9" | "6." | "9.")
+                && let Some(glyph) = interrupted_digit(&crop(image, rect)).or_else(|| {
+                    let p = h / 5;
+                    interrupted_digit(&crop(
+                        image,
+                        (x0.saturating_sub(p), y0, (x1 + p).min(image.width()), y1),
+                    ))
+                })
+                && let Some((digit, false)) = loop_digit(&glyph)
             {
                 let pad = glyph.height() / 5;
                 let mut patch = RgbImage::from_pixel(
@@ -202,6 +251,22 @@ impl OarEngine {
                 }
             } else if matches!(text, "6" | "9") {
                 let sub = crop(image, rect);
+                if let Some(pair) = loop_pair(&sub) {
+                    let inputs = pair
+                        .each_ref()
+                        .map(|(g, _)| Arc::new(pad_border(g, g.height() / 5)));
+                    let reads = recognize_batch(&self.recognizer, &inputs)?;
+                    region.recognition_confidence = None;
+                    if reads.len() == 2
+                        && reads.iter().zip(&pair).all(|((s, v), (_, expected))| {
+                            s.trim() == *expected && *v >= MIN_UPRIGHT_CONFIDENCE
+                        })
+                    {
+                        region.ocr_source =
+                            region.text.replace(format!("{}{}", pair[0].1, pair[1].1));
+                    }
+                    continue;
+                }
                 if let Some((expected, vertical)) = loop_digit(&sub)
                     && expected != text
                 {
@@ -346,6 +411,25 @@ mod tests {
         assert!(decimal_pair(&im, r, "12.3 ,M4").is_none());
         assert!(decimal_pair(&im, r, "12,300").is_none());
         assert!(decimal_pair(&RgbImage::new(150, 44), r, "12.3 ,4.5").is_none());
+    }
+
+    #[test]
+    fn loop_pair_requires_two_aligned_glyphs_without_a_decimal() {
+        let mut im = RgbImage::from_pixel(56, 44, Rgb([255; 3]));
+        for x in [6, 30] {
+            for y in 5..38 {
+                for dx in 0..18 {
+                    if dx < 3 || (y >= 19 && (dx >= 15 || !(22..35).contains(&y))) {
+                        im.put_pixel(x + dx, y, Rgb([0; 3]));
+                    }
+                }
+            }
+        }
+        assert_eq!(loop_pair(&im).unwrap().map(|(_, s)| s), ["6", "6"]);
+        for x in 26..29 {
+            im.put_pixel(x, 36, Rgb([0; 3]));
+        }
+        assert!(loop_pair(&im).is_none());
     }
 
     #[test]

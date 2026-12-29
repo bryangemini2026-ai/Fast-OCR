@@ -9,10 +9,16 @@ fn inside((l, t, r, b): Rect, x: u32, y: u32) -> bool {
     (l..=r).contains(&x) && (t..=b).contains(&y)
 }
 
+fn weak_loop(r: &Region) -> bool {
+    matches!(r.text.as_deref(), Some("b" | "q" | "g"))
+        && r.detection_confidence.is_some_and(|v| v < 0.65)
+}
+
 fn candidates(image: &RgbImage, regions: &[Region]) -> Vec<(Rect, Option<&'static str>)> {
     let (w, h) = image.dimensions();
     let boxes: Vec<_> = regions
         .iter()
+        .filter(|r| !weak_loop(r))
         .filter_map(|r| polygon_clamped_bbox(&r.polygon, w, h))
         .collect();
     let numbers: Vec<_> = regions
@@ -199,9 +205,17 @@ impl OarEngine {
             {
                 continue;
             }
+            let prior = regions.iter().find(|p| {
+                weak_loop(p)
+                    && polygon_clamped_bbox(&p.polygon, image.width(), image.height())
+                        .is_some_and(|rect| inside(rect, (l + r) / 2, (t + b) / 2))
+            });
+            if prior.is_some() && expected.is_none() {
+                continue;
+            }
             regions.push(Region {
                 text: Some(text.into()),
-                ocr_source: None,
+                ocr_source: prior.and_then(|p| p.text.clone()),
                 detection_confidence: None,
                 recognition_confidence: Some(score),
                 polygon: [(l, t), (r, t), (r, b), (l, b)]

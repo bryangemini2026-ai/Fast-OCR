@@ -52,6 +52,32 @@ pub(super) fn metadata_zones(rows: &[TextRegionBox<'_>], zones: &mut Vec<Exclusi
         {
             zone(zones, row);
         }
+        // Require a paired units column and its value on the same row.
+        if header(Some(t), &["개정", "rev", "rev.", "revision"]) {
+            let value = rows
+                .iter()
+                .filter(|o| {
+                    let (a, b) = center(o);
+                    (x - a).abs() < h * 0.6 && (h..3.5 * h).contains(&(b - y))
+                })
+                .min_by(|a, b| center(a).1.total_cmp(&center(b).1));
+            if let Some(v) = value
+                && v.0.is_some_and(integer)
+                && rows.iter().any(|u| {
+                    let (a, b) = center(u);
+                    header(u.0, &["단위", "unit", "units"])
+                        && (b - y).abs() < h * 0.7
+                        && (2. * h..14. * h).contains(&(a - x).abs())
+                        && rows.iter().any(|m| {
+                            header(m.0, &["mm", "cm", "inch", "in"])
+                                && (center(m).0 - a).abs() < h
+                                && (center(m).1 - center(v).1).abs() < h * 0.7
+                        })
+                })
+            {
+                zone(zones, v);
+            }
+        }
         if header(Some(t), &["척도", "scale"]) {
             // Projection caption above adjacent unit and scale headers (e.g. 제3각).
             if rows.iter().any(|o| {
@@ -135,6 +161,22 @@ pub(super) fn metadata_zones(rows: &[TextRegionBox<'_>], zones: &mut Vec<Exclusi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn revision_needs_units_column_and_only_excludes_one_value() {
+        let rows = [
+            (Some("REV."), (100., 0., 140., 20.)),
+            (Some("17"), (110., 40., 130., 60.)),
+            (Some("17"), (110., 56., 130., 76.)),
+            (Some("단위"), (0., 0., 40., 20.)),
+            (Some("mm"), (0., 41., 40., 61.)),
+        ];
+        let mut z = vec![];
+        metadata_zones(&rows[..4], &mut z);
+        assert!(z.is_empty());
+        metadata_zones(&rows, &mut z);
+        assert_eq!(z.len(), 1);
+        assert!(z[0].contains_center(120., 50.));
+    }
     #[test]
     fn only_identifiers_with_context_are_filtered() {
         let data = [
