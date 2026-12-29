@@ -67,8 +67,11 @@ pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
     let Some(raw) = region.text.as_deref() else {
         return;
     };
+    let single = single_digit(region).is_some();
     let reversed = matches!(raw, "60" | "90");
-    let value = if reversed {
+    let value = if single {
+        raw
+    } else if reversed {
         &raw[..1]
     } else {
         let Some(v) = raw.strip_prefix(['0', 'ø', '∅', '⌀', 'Ø']) else {
@@ -80,7 +83,7 @@ pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
         v
     };
     let mut digits = value.to_owned();
-    let inferred = raw.starts_with('0') || reversed;
+    let inferred = single || raw.starts_with('0') || reversed;
     let ambiguous = value.starts_with(['6', '9']) && value.bytes().all(|v| v.is_ascii_digit());
     if inferred || ambiguous {
         let Some((l, t, r, b)) =
@@ -97,6 +100,35 @@ pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
         } else {
             patch
         };
+        if single || reversed {
+            let Some((lum, t, _)) = to_luma_and_threshold(&upright) else {
+                return;
+            };
+            let (w, h) = (upright.width() as usize, upright.height() as usize);
+            let glyphs: Vec<_> = ink_components(&lum, w, h, t)
+                .into_iter()
+                .filter(|g| {
+                    g.height() * 5 >= h * 2
+                        && g.width() * 6 >= h
+                        && g.min_y < h * 2 / 3
+                        && g.max_y > h / 3
+                })
+                .collect();
+            if let [a, b] = glyphs.as_slice()
+                && a.max_x < b.min_x
+            {
+                // A single digit cannot explain two distinct full-size glyphs.
+                // For a trailing zero, an off-center loop also contradicts OCR.
+                let (holes, _) = glyph_cavities(&lum, w, *b, t);
+                if single
+                    || (holes.len() == 1 && (holes[0].cy / b.height() as f32 - 0.5).abs() > 0.12)
+                {
+                    region.recognition_confidence = None;
+                }
+            } else if single {
+                return;
+            }
+        }
         if !leading_slash(&upright) {
             return;
         }
@@ -117,6 +149,19 @@ pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
         }
         region.ocr_source = region.text.replace(corrected);
     }
+}
+
+// Two stacked single digits may be separate dimensions or a split
+// vertical label. If re-reading cannot resolve them, require review.
+fn overlap(image: &RgbImage, a: &Region, b: &Region) -> bool {
+    if single_digit(b).is_none() {
+        return false;
+    }
+    let bounds = |r: &Region| polygon_clamped_bbox(&r.polygon, image.width(), image.height());
+    let (Some((x, y, r, d)), Some((l, u, e, f))) = (bounds(a), bounds(b)) else {
+        return false;
+    };
+    x.max(l) < r.min(e) && r.min(e) - x.max(l) > (r - x).max(e - l) / 2 && y.max(u) < d.min(f)
 }
 
 fn single_digit(r: &Region) -> Option<&str> {
@@ -202,6 +247,10 @@ impl OarEngine {
                 if consumed[j] {
                     continue;
                 }
+                if overlap(image, &regions[i], &regions[j]) {
+                    regions[i].recognition_confidence = None;
+                    regions[j].recognition_confidence = None;
+                }
                 let Some((mut candidate, patch)) = vertical_pair(image, &regions[i], &regions[j])
                 else {
                     continue;
@@ -239,6 +288,8 @@ fn joining_requires_a_rule_and_uncertain_boxes() {
     let mut im = RgbImage::from_pixel(40, 55, Rgb([255; 3]));
     let mut a = digit("5", 0., 32.);
     let b = digit("2", 29., 55.);
+    assert!(overlap(&im, &a, &b));
+    assert!(!overlap(&im, &a, &digit("8", 33., 55.)));
     assert!(vertical_pair(&im, &a, &b).is_none());
     for x in 0..40 {
         im.put_pixel(x, 30, Rgb([0; 3]))

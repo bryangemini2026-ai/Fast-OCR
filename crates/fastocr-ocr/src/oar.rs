@@ -1775,6 +1775,11 @@ mod tests {
         }
         precision::diameter(&im, &mut r);
         assert_eq!(r.text.as_deref(), Some("60"));
+        let mut dropped = r.clone();
+        dropped.text = Some("7".into());
+        precision::diameter(&im, &mut dropped);
+        assert_eq!(dropped.text.as_deref(), Some("7"));
+        assert_eq!(dropped.recognition_confidence, None);
         draw_ring(&mut im, 25., 37., 15., 24., 2., true);
         precision::diameter(&im, &mut r);
         assert_eq!(r.text.as_deref(), Some("Ø9"));
