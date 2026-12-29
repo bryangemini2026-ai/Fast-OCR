@@ -449,12 +449,17 @@ struct Cell {
 }
 
 fn enclosing_cell(image: &RgbImage, polygon: &[Point]) -> Option<Cell> {
-    search_cell(image, polygon, false)
+    search_cell(image, polygon, None)
 }
 
 // Only the GDT path may search beyond the normal critical-box margin.
 // A wide tolerance cell still needs a separate inked symbol compartment.
-fn search_cell(image: &RgbImage, polygon: &[Point], wide: bool) -> Option<Cell> {
+fn search_cell(
+    image: &RgbImage,
+    polygon: &[Point],
+    margin_half_heights: Option<u32>,
+) -> Option<Cell> {
+    let wide = margin_half_heights.is_some();
     let (img_w, img_h) = image.dimensions();
     let (x0, y0, x1, y1) = polygon_clamped_bbox(polygon, img_w, img_h)?;
     let bw = x1.saturating_sub(x0);
@@ -464,7 +469,7 @@ fn search_cell(image: &RgbImage, polygon: &[Point], wide: bool) -> Option<Cell> 
     }
 
     let pad = 4_u32.max(((bw.min(bh) as f32) * 0.50).round() as u32);
-    let xpad = if wide { bh.saturating_mul(2) } else { pad };
+    let xpad = margin_half_heights.map_or(pad, |m| bh.saturating_mul(m) / 2);
     let cx0 = x0.saturating_sub(xpad);
     let cy0 = y0.saturating_sub(pad);
     let cx1 = x1.saturating_add(xpad).min(img_w);

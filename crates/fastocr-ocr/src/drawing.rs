@@ -119,7 +119,13 @@ fn symbol_cell(image: &RgbImage, cell: Cell) -> Option<Cell> {
 }
 
 fn frame_symbol(image: &RgbImage, polygon: &[Point]) -> Option<Cell> {
-    let cell = |p: &[Point]| crate::search_cell(image, p, true).and_then(|c| symbol_cell(image, c));
+    // Prefer the nearest verified compartment. A wider search can otherwise
+    // select a stronger rule from an adjacent column on skewed scans.
+    let cell = |p: &[Point]| {
+        [3, 4].into_iter().find_map(|margin| {
+            crate::search_cell(image, p, Some(margin)).and_then(|c| symbol_cell(image, c))
+        })
+    };
     enclosing_cell(image, polygon)
         .and_then(|c| symbol_cell(image, c))
         .or_else(|| cell(polygon))
