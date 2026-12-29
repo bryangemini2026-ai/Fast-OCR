@@ -28,24 +28,64 @@ fn leading_slash(image: &RgbImage) -> bool {
             };
             c.min_x * 3 < w
                 && c.max_x * 4 < w * 3
-                && c.width() * 3 >= c.height() * 2
+                && c.width() * 2 >= c.height()
                 && c.width() * 2 <= 3 * c.height()
                 && check_slashed_topology_at_threshold(&pixels, w, c, level)
         })
+}
+
+// Only change an ambiguous orientation if there is a distinct slashed
+// first glyph and exactly one closed loop in the adjacent digit.
+fn loop_after_diameter(image: &RgbImage) -> Option<char> {
+    let (lum, t, _) = to_luma_and_threshold(image)?;
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let mut glyphs = ink_components(&lum, w, h, t).into_iter().filter(|g| {
+        g.height() * 3 >= h && g.width() * 6 >= h && g.min_y < h * 2 / 3 && g.max_y > h / 3
+    });
+    let slash = glyphs.next()?;
+    let digit = glyphs.next()?;
+    if slash.max_x >= digit.min_x
+        || digit.width() >= digit.height()
+        || digit.height() * 3 < 2 * slash.height()
+        || !check_slashed_topology_at_threshold(&lum, w, slash, t)
+    {
+        return None;
+    }
+    let (holes, _) = glyph_cavities(&lum, w, digit, t);
+    let hole = holes.first()?;
+    if holes.len() != 1 || hole.area * 16 < digit.width() * digit.height() {
+        return None;
+    }
+    match hole.cy / digit.height() as f32 {
+        0.18..=0.39 => Some('9'),
+        0.61..=0.82 => Some('6'),
+        _ => None,
+    }
 }
 
 pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
     let Some(raw) = region.text.as_deref() else {
         return;
     };
-    let Some(value) = raw.strip_prefix(['0', 'ø', '∅', '⌀']) else {
-        return;
+    let single = single_digit(region).is_some();
+    let reversed = matches!(raw, "60" | "90");
+    let value = if single {
+        raw
+    } else if reversed {
+        &raw[..1]
+    } else {
+        let Some(v) = raw.strip_prefix(['0', 'ø', '∅', '⌀', 'Ø']) else {
+            return;
+        };
+        if !v.starts_with(|c: char| c.is_ascii_digit()) {
+            return;
+        }
+        v
     };
-    if !value.starts_with(|c: char| c.is_ascii_digit()) {
-        return;
-    }
-    let inferred = raw.starts_with('0');
-    if inferred {
+    let mut digits = value.to_owned();
+    let inferred = single || raw.starts_with('0') || reversed;
+    let ambiguous = value.starts_with(['6', '9']) && value.bytes().all(|v| v.is_ascii_digit());
+    if inferred || ambiguous {
         let Some((l, t, r, b)) =
             polygon_clamped_bbox(&region.polygon, image.width(), image.height())
         else {
@@ -60,13 +100,68 @@ pub(super) fn diameter(image: &RgbImage, region: &mut Region) {
         } else {
             patch
         };
+        if single || reversed {
+            let Some((lum, t, _)) = to_luma_and_threshold(&upright) else {
+                return;
+            };
+            let (w, h) = (upright.width() as usize, upright.height() as usize);
+            let glyphs: Vec<_> = ink_components(&lum, w, h, t)
+                .into_iter()
+                .filter(|g| {
+                    g.height() * 5 >= h * 2
+                        && g.width() * 6 >= h
+                        && g.min_y < h * 2 / 3
+                        && g.max_y > h / 3
+                })
+                .collect();
+            if let [a, b] = glyphs.as_slice()
+                && a.max_x < b.min_x
+            {
+                // A single digit cannot explain two distinct full-size glyphs.
+                // For a trailing zero, an off-center loop also contradicts OCR.
+                let (holes, _) = glyph_cavities(&lum, w, *b, t);
+                if single
+                    || (holes.len() == 1 && (holes[0].cy / b.height() as f32 - 0.5).abs() > 0.12)
+                {
+                    region.recognition_confidence = None;
+                }
+            } else if single {
+                return;
+            }
+        }
         if !leading_slash(&upright) {
             return;
         }
-        // A model score for zero does not measure confidence in a recovered diameter.
-        region.recognition_confidence = None;
+        if ambiguous {
+            if let Some(d) = loop_after_diameter(&upright) {
+                digits.replace_range(..1, &d.to_string());
+            } else if reversed {
+                // Never guess the value of a rotated pair from confidence alone.
+                region.recognition_confidence = None;
+                return;
+            }
+        }
     }
-    region.ocr_source = region.text.replace(format!("Ø{value}"));
+    let corrected = format!("Ø{digits}");
+    if corrected != raw {
+        if inferred || digits != value {
+            region.recognition_confidence = None;
+        }
+        region.ocr_source = region.text.replace(corrected);
+    }
+}
+
+// Two stacked single digits may be separate dimensions or a split
+// vertical label. If re-reading cannot resolve them, require review.
+fn overlap(image: &RgbImage, a: &Region, b: &Region) -> bool {
+    if single_digit(b).is_none() {
+        return false;
+    }
+    let bounds = |r: &Region| polygon_clamped_bbox(&r.polygon, image.width(), image.height());
+    let (Some((x, y, r, d)), Some((l, u, e, f))) = (bounds(a), bounds(b)) else {
+        return false;
+    };
+    x.max(l) < r.min(e) && r.min(e) - x.max(l) > (r - x).max(e - l) / 2 && y.max(u) < d.min(f)
 }
 
 fn single_digit(r: &Region) -> Option<&str> {
@@ -152,6 +247,10 @@ impl OarEngine {
                 if consumed[j] {
                     continue;
                 }
+                if overlap(image, &regions[i], &regions[j]) {
+                    regions[i].recognition_confidence = None;
+                    regions[j].recognition_confidence = None;
+                }
                 let Some((mut candidate, patch)) = vertical_pair(image, &regions[i], &regions[j])
                 else {
                     continue;
@@ -189,6 +288,8 @@ fn joining_requires_a_rule_and_uncertain_boxes() {
     let mut im = RgbImage::from_pixel(40, 55, Rgb([255; 3]));
     let mut a = digit("5", 0., 32.);
     let b = digit("2", 29., 55.);
+    assert!(overlap(&im, &a, &b));
+    assert!(!overlap(&im, &a, &digit("8", 33., 55.)));
     assert!(vertical_pair(&im, &a, &b).is_none());
     for x in 0..40 {
         im.put_pixel(x, 30, Rgb([0; 3]))

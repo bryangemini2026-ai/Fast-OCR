@@ -449,6 +449,17 @@ struct Cell {
 }
 
 fn enclosing_cell(image: &RgbImage, polygon: &[Point]) -> Option<Cell> {
+    search_cell(image, polygon, None)
+}
+
+// Only the GDT path may search beyond the normal critical-box margin.
+// A wide tolerance cell still needs a separate inked symbol compartment.
+fn search_cell(
+    image: &RgbImage,
+    polygon: &[Point],
+    margin_half_heights: Option<u32>,
+) -> Option<Cell> {
+    let wide = margin_half_heights.is_some();
     let (img_w, img_h) = image.dimensions();
     let (x0, y0, x1, y1) = polygon_clamped_bbox(polygon, img_w, img_h)?;
     let bw = x1.saturating_sub(x0);
@@ -458,9 +469,10 @@ fn enclosing_cell(image: &RgbImage, polygon: &[Point]) -> Option<Cell> {
     }
 
     let pad = 4_u32.max(((bw.min(bh) as f32) * 0.50).round() as u32);
-    let cx0 = x0.saturating_sub(pad);
+    let xpad = margin_half_heights.map_or(pad, |m| bh.saturating_mul(m) / 2);
+    let cx0 = x0.saturating_sub(xpad);
     let cy0 = y0.saturating_sub(pad);
-    let cx1 = (x1 + pad).min(img_w);
+    let cx1 = x1.saturating_add(xpad).min(img_w);
     let cy1 = (y1 + pad).min(img_h);
     let cw = cx1.saturating_sub(cx0) as usize;
     let ch = cy1.saturating_sub(cy0) as usize;
@@ -558,9 +570,17 @@ fn enclosing_cell(image: &RgbImage, polygon: &[Point]) -> Option<Cell> {
     }
 
     let min_fh = ((bh as f32 * 0.45).round() as usize).max(10);
-    let max_fh = ((bh as f32 * 1.65).round() as usize).max(min_fh);
+    let max_fh = if wide {
+        bh as usize * 2
+    } else {
+        ((bh as f32 * 1.65).round() as usize).max(min_fh)
+    };
     let min_fw = ((bw as f32 * 0.50).round() as usize).max(10);
-    let max_fw = ((bw as f32 * 1.65).round() as usize).max(min_fw);
+    let max_fw = if wide {
+        bw_us * 3
+    } else {
+        ((bw as f32 * 1.65).round() as usize).max(min_fw)
+    };
     let left_end = cx.saturating_sub(min_half_w);
     let right_start = (cx + min_half_w).min(cw - 1);
 
