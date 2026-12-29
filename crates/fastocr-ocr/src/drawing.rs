@@ -227,6 +227,12 @@ pub fn analyze_regions<'a>(image: &RgbImage, regions: &'a [Region]) -> DrawingAn
             {
                 continue;
             }
+            // The numeric compartment carries the recommendation. A standalone
+            // symbol inside its verified left cell is not a second inspection.
+            if standalone_symbol(*text) {
+                glyph = Some(j);
+                continue;
+            }
             // Do not consume a real numeric column in a parts list.
             if let Some(t) = text
                 && t.bytes().any(|b| b.is_ascii_digit())
@@ -252,6 +258,11 @@ pub fn analyze_regions<'a>(image: &RgbImage, regions: &'a [Region]) -> DrawingAn
         parsed,
         symbol_only,
     }
+}
+
+fn standalone_symbol(text: Option<&str>) -> bool {
+    text.is_some_and(|s| s.trim().chars().count() == 1)
+        && parse_dimension(text, None, None).kind == Kind::GdtFrame
 }
 
 fn is_symbol_only_candidate(parsed: &ParsedDimension<'_>) -> bool {
@@ -370,6 +381,10 @@ impl IncrementalRegionAnalyzer {
                 {
                     continue;
                 }
+                if standalone_symbol(*text) {
+                    glyph = Some(j);
+                    continue;
+                }
                 if let Some(t) = text
                     && t.bytes().any(|b| b.is_ascii_digit())
                 {
@@ -446,6 +461,28 @@ pub fn keep_dimension(image: &RgbImage, region: &Region, parsed: &ParsedDimensio
     if !is_dimension_related(parsed) || is_non_dimension_cad_graphic(image, &region.polygon, text) {
         return false;
     }
+    // A detector may cover just the base of an arrow. Extend along its
+    // long axis to see whether the taper actually meets a transverse rule.
+    if text == Some("1")
+        && region.detection_confidence.is_some_and(|v| v < 0.65)
+        && let Some((l, t, r, b)) =
+            polygon_clamped_bbox(&region.polygon, image.width(), image.height())
+    {
+        let (w, h) = (r - l, b - t);
+        if w.min(h) <= 12
+            && (10..=40).contains(&w.max(h))
+            && w.max(h) >= 2 * w.min(h)
+            && crate::has_solid_section_arrow(
+                image,
+                l.saturating_sub(w),
+                t.saturating_sub(h),
+                (r + w).min(image.width()),
+                (b + h).min(image.height()),
+            )
+        {
+            return false;
+        }
+    }
     // A low-confidence "1" can be a cropped centerline. A digit normally has
     // a foot or a flag and does not extend straight through the crop boundary.
     if text == Some("1")
@@ -506,6 +543,45 @@ mod tests {
                 image.put_pixel(a, b, Rgb([0; 3]));
             }
         }
+    }
+
+    #[test]
+    fn standalone_symbol_needs_a_shared_frame_and_a_value() {
+        let mut im = RgbImage::from_pixel(400, 190, Rgb([255; 3]));
+        let mut rows = [region("◎", 66, 68, 44, 42), region("0.08", 138, 66, 93, 49)];
+        assert_eq!(analyze_regions(&im, &rows).symbol_only, [false, false]);
+        for y in [55, 125] {
+            ink(&mut im, 55, y, 194, 3);
+        }
+        for x in [55, 125, 246] {
+            ink(&mut im, x, 55, 3, 72);
+        }
+        ink(&mut im, 70, 90, 36, 4);
+        assert_eq!(analyze_regions(&im, &rows).symbol_only, [true, false]);
+        assert_incremental_matches_full(&im, &rows, 2);
+        rows[0].text = Some("◎0.03".into());
+        assert_eq!(analyze_regions(&im, &rows).symbol_only, [false, false]);
+        rows[0] = region("◎", 5, 67, 36, 45);
+        assert_eq!(analyze_regions(&im, &rows).symbol_only, [false, false]);
+    }
+
+    #[test]
+    fn partial_arrow_needs_a_taper_stem_and_tip_rule() {
+        let mut im = RgbImage::from_pixel(120, 90, Rgb([255; 3]));
+        let mut one = region("1", 46, 40, 18, 8);
+        one.detection_confidence = Some(0.55);
+        let keep =
+            |img: &RgbImage| keep_dimension(img, &one, &parse_dimension(Some("1"), None, None));
+        ink(&mut im, 48, 43, 14, 2);
+        assert!(keep(&im));
+        for i in 0..30 {
+            let half = 1 + i / 6;
+            ink(&mut im, 34 + i, 44 - half, 1, half * 2);
+        }
+        ink(&mut im, 64, 43, 21, 2);
+        assert!(keep(&im));
+        ink(&mut im, 32, 14, 2, 60);
+        assert!(!keep(&im));
     }
 
     #[test]

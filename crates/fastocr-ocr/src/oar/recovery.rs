@@ -204,6 +204,57 @@ fn loop_pair(image: &RgbImage) -> Option<[(RgbImage, &'static str); 2]> {
     Some([digit(a)?, digit(b)?])
 }
 
+// A partial stroke at the bottom of a vertical label can look like a
+// decimal point. Only extend through connected ink, never across a gap.
+fn clipped_vertical(image: &RgbImage, (l, t, r, b): Rect) -> Option<(RgbImage, u32)> {
+    let w = r - l;
+    let h = b - t;
+    if !(16..=320).contains(&w) || h * 2 < w || h * 2 > 3 * w {
+        return None;
+    }
+    let end = (b + w).min(image.height());
+    let patch = crop(image, (l, t, r, end));
+    let (lum, threshold, _) = to_luma_and_threshold(&patch)?;
+    let parts = ink_components(&lum, w as usize, (end - t) as usize, threshold);
+    let mut glyphs = parts.iter().filter(|g| g.min_y < h as usize);
+    let a = glyphs.next()?;
+    let btm = glyphs.next()?;
+    let (upper, lower) = if a.min_y < btm.min_y {
+        (a, btm)
+    } else {
+        (btm, a)
+    };
+    if glyphs.next().is_some()
+        || upper.max_y >= lower.min_y
+        || lower.min_y - upper.max_y > w as usize / 4
+        || lower.max_y + 1 >= patch.height() as usize
+        || lower.max_y < h as usize + w as usize / 6
+        || lower.min_x.abs_diff(upper.min_x) > w as usize / 6
+        || lower.max_x.abs_diff(upper.max_x) > w as usize / 6
+        || [upper, lower].iter().any(|g| {
+            g.width() * 2 < w as usize
+                || g.height() * 4 < w as usize
+                || g.height() >= g.width()
+                || g.min_x == 0
+                || g.max_x + 1 >= w as usize
+        })
+    {
+        return None;
+    }
+    let bottom = t + lower.max_y as u32 + 1;
+    let pad = (w / 10).min(end - bottom);
+    if parts
+        .iter()
+        .any(|g| g.min_y >= h as usize && g.min_y < (bottom + pad - t) as usize)
+    {
+        return None;
+    }
+    Some((
+        imageops::rotate90(&crop(image, (l, t, r, bottom + pad))),
+        bottom + pad,
+    ))
+}
+
 impl OarEngine {
     pub(super) fn refine_scan(
         &self,
@@ -224,7 +275,33 @@ impl OarEngine {
             if w.min(h) < 8 || w.max(h) > 1024 {
                 continue;
             }
-            if matches!(text, ".6" | ".9" | "6." | "9.")
+            if let Some(suffix) = text.strip_prefix('.')
+                && suffix.len() == 1
+                && suffix.as_bytes()[0].is_ascii_digit()
+                && region
+                    .detection_confidence
+                    .is_some_and(|v| v < fastocr_parse::MIN_CONFIDENCE)
+                && let Some((upright, end)) = clipped_vertical(image, rect)
+                && let Some((value, score)) = recognize_batch(
+                    &self.recognizer,
+                    &[Arc::new(pad_border(&upright, CROP_BORDER_PX))],
+                )?
+                .pop()
+                && score >= MIN_PRIMARY_CONFIDENCE
+                && value.trim().len() == 2
+                && value.trim().bytes().all(|v| v.is_ascii_digit())
+                && value.trim().ends_with(suffix)
+            {
+                region.ocr_source = region.text.replace(value.trim().to_owned());
+                region.detection_confidence = None;
+                region.recognition_confidence = Some(score);
+                region.polygon = [(x0, y0), (x1, y0), (x1, end), (x0, end)]
+                    .map(|(x, y)| Point {
+                        x: x as f32,
+                        y: y as f32,
+                    })
+                    .to_vec();
+            } else if matches!(text, ".6" | ".9" | "6." | "9.")
                 && let Some(glyph) = interrupted_digit(&crop(image, rect)).or_else(|| {
                     let p = h / 5;
                     interrupted_digit(&crop(
@@ -411,6 +488,28 @@ mod tests {
         assert!(decimal_pair(&im, r, "12.3 ,M4").is_none());
         assert!(decimal_pair(&im, r, "12,300").is_none());
         assert!(decimal_pair(&RgbImage::new(150, 44), r, "12.3 ,4.5").is_none());
+    }
+
+    #[test]
+    fn vertical_extension_requires_an_interrupted_full_width_glyph() {
+        let mut im = RgbImage::from_pixel(60, 110, Rgb([255; 3]));
+        let rect = (5, 5, 55, 48);
+        let paint = |im: &mut RgbImage, x0, x1, y0, y1| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    im.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+        };
+        paint(&mut im, 10, 50, 10, 35);
+        paint(&mut im, 44, 50, 40, 46);
+        assert!(clipped_vertical(&im, rect).is_none());
+        paint(&mut im, 10, 50, 51, 70);
+        assert!(clipped_vertical(&im, rect).is_none());
+        paint(&mut im, 10, 50, 41, 52);
+        assert!(clipped_vertical(&im, rect).is_some());
+        paint(&mut im, 5, 55, 45, 47);
+        assert!(clipped_vertical(&im, rect).is_none());
     }
 
     #[test]
