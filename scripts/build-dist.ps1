@@ -49,7 +49,7 @@ try {
     $resolvedOut = (Resolve-Path -LiteralPath $OutRoot).Path
 
     $bundleSuffix = if ($OnlineUpdate) { '-online' } else { '' }
-    $bundleName = "fastocr-v$Version-windows-x64$bundleSuffix"
+    $bundleName = "metromark-ai-v$Version-windows-x64$bundleSuffix"
     $bundleDir = Join-Path $resolvedOut $bundleName
     $zipName = "$bundleName.zip"
     $zipPath = Join-Path $resolvedOut $zipName
@@ -94,7 +94,7 @@ try {
 
     Compress-Archive -LiteralPath $bundleDir -DestinationPath $zipPath -Force
     $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
-    $rootManifestLines = Get-ChildItem -LiteralPath $resolvedOut -File -Filter "fastocr-v$Version-windows-x64*.zip" |
+    $rootManifestLines = Get-ChildItem -LiteralPath $resolvedOut -File -Filter "metromark-ai-v$Version-windows-x64*.zip" |
         Sort-Object Name |
         ForEach-Object {
             $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()

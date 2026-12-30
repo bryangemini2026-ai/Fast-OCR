@@ -1,8 +1,10 @@
-# Fast-OCR
+# MetroMark AI
 
-## v0.2.33 온라인 업데이트 포터블 지원 및 배포 이중화
+## v0.2.34 MetroMark AI 명칭 변경
 
-`Fast-OCR.exe` 포터블 설치 환경에서도 인앱 온라인 업데이트(`--features online-update`) 시 `Fast-OCR.exe`가 직접 교체되고 이전 `.fastocr-update-backup-*` 백업 폴더가 자동 정리된다. 기본(방산 에어갭) 빌드와 별도로 [scripts/build-dist.ps1](scripts/build-dist.ps1) · [scripts/build-portable.ps1](scripts/build-portable.ps1) `-OnlineUpdate` 옵션 및 GitHub Releases `-online.zip` 에셋을 통해 온라인 업데이트 지원 배포본을 함께 생성·유지한다.
+GUI 창·정보·단축키·파일 대화상자·CLI 도움말·포터블 실행 파일(`MetroMark-AI.exe`)·배포 패키지(`MetroMark-AI-Portable-v<ver>-win64[-online]`, `metromark-ai-v<ver>-windows-x64[-online].zip`) 명칭을 `MetroMark AI`로 전환했다. 기존 `Fast-OCR.exe` 포터블 설치본의 인앱 자가 업데이트 호환성도 함께 유지한다.
+
+`MetroMark-AI.exe` 포터블 설치 환경에서도 인앱 온라인 업데이트(`--features online-update`) 시 `MetroMark-AI.exe`(구 `Fast-OCR.exe` 포함)가 직접 교체되고 이전 `.fastocr-update-backup-*` 백업 폴더가 자동 정리된다. 기본(방산 에어갭) 빌드와 별도로 [scripts/build-dist.ps1](scripts/build-dist.ps1) · [scripts/build-portable.ps1](scripts/build-portable.ps1) `-OnlineUpdate` 옵션 및 GitHub Releases `-online.zip` 에셋을 통해 온라인 업데이트 지원 배포본을 함께 생성·유지한다.
 
 Windows 기본 이미지 연결 프로그램과 무관하게 `WIA.CommonDialog` 사진 인쇄 마법사(폴백: `Shell.Application` / `Start-Process -FilePath`)로 인쇄 대화상자를 실행한다. 인쇄 시 계측기 표시 크기 기본값을 2배(`200%`, `50~500%` 조절 및 저장)로 키웠고, 계측기 배경 채움 없이 색상 테두리·글자만 표시하는 테두리 모드를 화면·내보내기·인쇄에 추가했다.
 
@@ -22,26 +24,26 @@ Windows 기본 이미지 연결 프로그램과 무관하게 `WIA.CommonDialog` 
 
 기본 제공 규칙은 바로 사용할 수 있다. **기존 사내 YAML을 쓰는 PC**는 이전 파일을 백업하고 [품질 승인과 복구](docs/quality-approval.md)에 따라 Windows 품질 담당자 권한과 변경 규칙 승인을 준비한다. [품질 보완 작업과 검증](docs/quality-report.md)에 재현 절차와 적용 범위를 기록했다.
 
-## Windows 포터블 데스크톱 앱 (`Fast-OCR.exe`)
+## Windows 포터블 데스크톱 앱 (`MetroMark-AI.exe`)
 
-[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.2.33-win64/`, `-OnlineUpdate` 시 `-online`)와 ZIP을 생성한다.
+[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `MetroMark-AI.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/MetroMark-AI-Portable-v0.2.34-win64/`, `-OnlineUpdate` 시 `-online`)와 ZIP을 생성한다.
 
-- **포함 구성**: `Fast-OCR.exe`(GUI), `fastocr.exe`(CLI), `config/gauge_rules.yaml`, SHA-256 검증된 `assets/`(PP-OCRv6/v5 모델·사전·`onnxruntime.dll`), `사용설명서.txt`, `THIRD_PARTY_LICENSES.md`, `SHA256SUMS.txt`.
-- **주요 GUI 기능**: 좌측 단일 사이드바(모든 메뉴·줌/페이지/표시 제어·`▶ 계측기 마킹 시작`·`검토`/`페이지`/`설정` 탭·확대 미리보기·원클릭 계측기/상태 편집) + 우측 100% 도면 작업 캔버스(스캔선 및 실시간 팝인 마킹 애니메이션·선택 영역 집중 강조 `H`·겹침 방지 배지·원문 병기 `T`), 드래그 앤 드롭(또는 탐색기에서 `Fast-OCR.exe`로 도면 끌어다 놓기), `다음 검토 항목(N)`, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.
+- **포함 구성**: `MetroMark-AI.exe`(GUI), `fastocr.exe`(CLI), `config/gauge_rules.yaml`, SHA-256 검증된 `assets/`(PP-OCRv6/v5 모델·사전·`onnxruntime.dll`), `사용설명서.txt`, `THIRD_PARTY_LICENSES.md`, `SHA256SUMS.txt`.
+- **주요 GUI 기능**: 좌측 단일 사이드바(모든 메뉴·줌/페이지/표시 제어·`▶ 계측기 마킹 시작`·`검토`/`페이지`/`설정` 탭·확대 미리보기·원클릭 계측기/상태 편집) + 우측 100% 도면 작업 캔버스(스캔선 및 실시간 팝인 마킹 애니메이션·선택 영역 집중 강조 `H`·겹침 방지 배지·원문 병기 `T`), 드래그 앤 드롭(또는 탐색기에서 `MetroMark-AI.exe`로 도면 끌어다 놓기), `다음 검토 항목(N)`, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.
 - [상용 GUI 및 포터블 패키징 보고서](docs/portable-gui-report.md)
 
 ## M7 · Windows 릴리스 번들 및 오프라인 업데이트
 
-[scripts/build-dist.ps1](scripts/build-dist.ps1)는 `fastocr.exe`, `fastocr-gui.exe`, [계측기 규칙 초안](config/gauge_rules.yaml), [자산 SHA-256](crates/fastocr-ocr/assets.sha256), [CHANGELOG](CHANGELOG.md), [서드파티 라이선스](THIRD_PARTY_LICENSES.md)를 묶어 `dist/fastocr-v<버전>-windows-x64.zip`과 `SHA256SUMS.txt`를 생성한다 (`v*.*.*` 태그 푸시 시 [릴리스 워크플로](.github/workflows/release.yml) 자동 실행).
+[scripts/build-dist.ps1](scripts/build-dist.ps1)는 `fastocr.exe`, `fastocr-gui.exe`, [계측기 규칙 초안](config/gauge_rules.yaml), [자산 SHA-256](crates/fastocr-ocr/assets.sha256), [CHANGELOG](CHANGELOG.md), [서드파티 라이선스](THIRD_PARTY_LICENSES.md)를 묶어 `dist/metromark-ai-v<버전>-windows-x64.zip`(및 `-OnlineUpdate` 시 `-online.zip`)과 `SHA256SUMS.txt`를 생성한다 (`v*.*.*` 태그 푸시 시 [릴리스 워크플로](.github/workflows/release.yml) 자동 실행).
 폐쇄망 PC에서는 `fastocr update --bundle <번들폴더> --target <설치폴더>`로 전체 SHA-256 검증 후 기존 `config/gauge_rules.yaml`을 보존하며 안전하게 업데이트할 수 있다. [M7 실행 방법과 검증 결과](docs/m7-report.md)
 
 ### 인앱 업데이트 확인 (GitHub Releases)
 
-상단 메뉴 바 우측 끝에 현재 버전(`v0.2.24`)이 표시되고, 새 릴리스가 있으면 `● 업데이트 vX.Y.Z` 배지가 함께 표시된다. 버전·배지 또는 `도움말 → 업데이트 확인...`을 누르면 현재→최신 버전, 릴리스 이름·배포일·변경 사항(릴리스 노트)과 `다운로드 및 업데이트` / `릴리스 페이지 열기` / `다시 확인` 버튼이 있는 팝업이 열린다.
+상단 메뉴 바 우측 끝에 현재 버전(`v0.2.34`)이 표시되고, 새 릴리스가 있으면 `● 업데이트 vX.Y.Z` 배지가 함께 표시된다. 버전·배지 또는 `도움말 → 업데이트 확인...`을 누르면 현재→최신 버전, 릴리스 이름·배포일·변경 사항(릴리스 노트)과 `다운로드 및 업데이트` / `릴리스 페이지 열기` / `다시 확인` 버튼이 있는 팝업이 열린다.
 
 - 기본(방산 에어갭) 빌드에는 온라인 확인 코드가 컴파일되지 않는다. 팝업은 "온라인 업데이트 비활성화" 상태만 안내한다.
 - 온라인 확인을 포함해 빌드하려면 `cargo build --release -p fastocr-gui --features online-update` 또는 `.\scripts\build-portable.ps1 -OnlineUpdate` / `.\scripts\build-dist.ps1 -OnlineUpdate`를 사용한다. 앱 시작 시 백그라운드 스레드에서 GitHub Releases `/releases/latest`를 1회 조회하고, 실패(오프라인·타임아웃·Rate limit·파싱 오류)하면 조용히 무시한다.
-- `다운로드 및 업데이트`는 배포/포터블 폴더(`fastocr.exe` + `SHA256SUMS.txt`가 있는 설치 폴더)에서 실행 중일 때만 활성화되며, `fastocr-vX.Y.Z-windows-x64-online.zip`(구버전 릴리스는 기본 Windows ZIP)과 `SHA256SUMS.txt`를 받아 SHA-256 검증 → 압축 해제 → `verify_bundle` 검증 → `apply_offline_bundle`로 적용한다(`Fast-OCR.exe` 직접 교체, `config/gauge_rules.yaml` 보존 및 `.new` 저장). 전송은 별도 HTTP 크레이트 없이 OS 기본 `curl.exe`를 사용한다.
+- `다운로드 및 업데이트`는 배포/포터블 폴더(`fastocr.exe` + `SHA256SUMS.txt`가 있는 설치 폴더)에서 실행 중일 때만 활성화되며, `metromark-ai-vX.Y.Z-windows-x64-online.zip`(구 `fastocr-v*` 릴리스 폴백)과 `SHA256SUMS.txt`를 받아 SHA-256 검증 → 압축 해제 → `verify_bundle` 검증 → `apply_offline_bundle`로 적용한다(`MetroMark-AI.exe` 및 구 `Fast-OCR.exe` 직접 교체, `config/gauge_rules.yaml` 보존 및 `.new` 저장). 전송은 별도 HTTP 크레이트 없이 OS 기본 `curl.exe`를 사용한다.
 
 ## M6 · 확인/수정 데스크톱 GUI (`fastocr-gui`)
 

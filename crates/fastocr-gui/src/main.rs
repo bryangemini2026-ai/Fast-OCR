@@ -1,4 +1,4 @@
-//! Fast-OCR desktop confirmation and manual override GUI entry point.
+//! MetroMark AI desktop confirmation and manual override GUI entry point.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::{path::Path, process::ExitCode, sync::Arc};
@@ -51,7 +51,7 @@ fn run() -> Result<()> {
     }
 
     logger::log_info(&format!(
-        "Fast-OCR v{} session start | exe={} | rules={} | assets={} | logs={} | open={}",
+        "MetroMark AI v{} session start | exe={} | rules={} | assets={} | logs={} | open={}",
         env!("CARGO_PKG_VERSION"),
         exe_path
             .as_ref()
@@ -67,7 +67,7 @@ fn run() -> Result<()> {
     ));
 
     let title = format!(
-        "Fast-OCR v{} — 도면 치수 계측기 검토",
+        "MetroMark AI v{} — 도면 치수 계측기 검토",
         env!("CARGO_PKG_VERSION")
     );
     let native_options = eframe::NativeOptions {
@@ -87,6 +87,6 @@ fn run() -> Result<()> {
     )
     .map_err(|err| anyhow::anyhow!("GUI 실행 실패: {err}"))?;
 
-    logger::log_info("Fast-OCR session exit");
+    logger::log_info("MetroMark AI session exit");
     Ok(())
 }

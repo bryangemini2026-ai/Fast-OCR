@@ -556,7 +556,7 @@ impl FastOcrApp {
             return;
         }
         if let Some(path) = FileDialog::new()
-            .add_filter("Fast-OCR 결과 JSON", &["json"])
+            .add_filter("MetroMark AI 결과 JSON", &["json"])
             .pick_file()
         {
             self.open_any_path(ctx, path);
@@ -1544,9 +1544,9 @@ impl FastOcrApp {
             Some(s) => {
                 let name = file_label(Path::new(&s.document.source_file));
                 let dirty_mark = if s.dirty { " *" } else { "" };
-                format!("{name}{dirty_mark} — Fast-OCR v{VERSION}")
+                format!("{name}{dirty_mark} — MetroMark AI v{VERSION}")
             }
-            None => format!("Fast-OCR v{VERSION} — 도면 치수 계측기 검토"),
+            None => format!("MetroMark AI v{VERSION} — 도면 치수 계측기 검토"),
         };
         if next != self.last_window_title {
             self.last_window_title = next.clone();
@@ -2674,7 +2674,7 @@ impl FastOcrApp {
                         if ui.button("업데이트 확인...").clicked() {
                             act_open_update = true;
                         }
-                        if ui.button("Fast-OCR 정보...").clicked() {
+                        if ui.button("MetroMark AI 정보...").clicked() {
                             act_open_about = true;
                         }
                     });
@@ -9064,7 +9064,7 @@ impl FastOcrApp {
 
         if self.show_about_modal {
             let mut open = self.show_about_modal;
-            egui::Window::new("Fast-OCR 정보")
+            egui::Window::new("MetroMark AI 정보")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -9072,7 +9072,7 @@ impl FastOcrApp {
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new(format!("Fast-OCR v{VERSION}"))
+                        RichText::new(format!("MetroMark AI v{VERSION}"))
                             .strong()
                             .size(15.0),
                     );
@@ -9119,7 +9119,8 @@ impl FastOcrApp {
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new(format!("Fast-OCR v{VERSION} · Windows Portable")).strong(),
+                        RichText::new(format!("MetroMark AI v{VERSION} · Windows Portable"))
+                            .strong(),
                     );
                     ui.label(
                         RichText::new("상단 메뉴/도구 모음 · 중앙 도면 캔버스 · 우측 치수 패널")

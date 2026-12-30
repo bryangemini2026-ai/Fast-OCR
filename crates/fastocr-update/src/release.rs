@@ -207,7 +207,7 @@ impl ReleaseInfo {
     /// 팝업 제목으로 쓸 이름. GitHub 릴리스 이름이 비어 있으면 태그로 대체한다.
     pub fn display_title(&self) -> String {
         if self.title.trim().is_empty() {
-            format!("Fast-OCR {}", self.tag)
+            format!("MetroMark AI {}", self.tag)
         } else {
             self.title.trim().to_owned()
         }
@@ -235,12 +235,13 @@ impl ReleaseInfo {
         Some(date.to_owned())
     }
 
-    /// Windows x64 배포 ZIP 에셋을 찾는다. 정확히 `fastocr-v{버전}-windows-x64.zip`을 우선한다.
+    /// Windows x64 배포 ZIP 에셋을 찾는다. `metromark-ai-v{버전}-windows-x64.zip`(구 `fastocr-v*`)을 우선한다.
     pub fn windows_zip_asset(&self) -> Option<&ReleaseAsset> {
-        let expected = format!("fastocr-v{}-windows-x64.zip", self.version);
+        let preferred = format!("metromark-ai-v{}-windows-x64.zip", self.version);
+        let legacy = format!("fastocr-v{}-windows-x64.zip", self.version);
         self.assets
             .iter()
-            .find(|asset| asset.name == expected)
+            .find(|asset| asset.name == preferred || asset.name == legacy)
             .or_else(|| {
                 self.assets.iter().find(|asset| {
                     let lower = asset.name.to_ascii_lowercase();
@@ -257,13 +258,14 @@ impl ReleaseInfo {
             })
     }
 
-    /// 온라인 업데이트 기능이 컴파일된 배포 ZIP(`fastocr-v{버전}-windows-x64-online.zip`)을 우선 찾고,
+    /// 온라인 업데이트 기능이 컴파일된 배포 ZIP(`metromark-ai-v{버전}-windows-x64-online.zip` / 구 `fastocr-v*`)을 우선 찾고,
     /// 구버전 릴리스처럼 전용 ZIP이 없으면 기본 Windows ZIP으로 폴백한다.
     pub fn windows_online_zip_asset(&self) -> Option<&ReleaseAsset> {
-        let expected = format!("fastocr-v{}-windows-x64-online.zip", self.version);
+        let preferred = format!("metromark-ai-v{}-windows-x64-online.zip", self.version);
+        let legacy = format!("fastocr-v{}-windows-x64-online.zip", self.version);
         self.assets
             .iter()
-            .find(|asset| asset.name == expected)
+            .find(|asset| asset.name == preferred || asset.name == legacy)
             .or_else(|| {
                 self.assets.iter().find(|asset| {
                     let lower = asset.name.to_ascii_lowercase();

@@ -181,8 +181,8 @@ fn portable_install_updates_fast_ocr_exe_in_place_and_cleans_stale_backups() {
     }
     fs::write(bundle.join(MANIFEST_FILE), manifest).unwrap();
 
-    // Portable layout ships Fast-OCR.exe instead of fastocr-gui.exe and may have an old backup folder.
-    fs::write(target.join("Fast-OCR.exe"), b"gui-old").unwrap();
+    // MetroMark-AI.exe portable layout replaces executable in-place and removes stale backups.
+    fs::write(target.join("MetroMark-AI.exe"), b"gui-old").unwrap();
     fs::write(target.join("fastocr.exe"), b"cli-old").unwrap();
     fs::write(
         target.join("config/gauge_rules.yaml"),
@@ -194,11 +194,14 @@ fn portable_install_updates_fast_ocr_exe_in_place_and_cleans_stale_backups() {
     fs::write(stale.join("0.bak"), b"stale").unwrap();
 
     let report = apply_offline_bundle(&bundle, &target, &ApplyOptions::default()).unwrap();
-    assert_eq!(fs::read(target.join("Fast-OCR.exe")).unwrap(), b"gui-new");
+    assert_eq!(
+        fs::read(target.join("MetroMark-AI.exe")).unwrap(),
+        b"gui-new"
+    );
     assert_eq!(fs::read(target.join("fastocr.exe")).unwrap(), b"cli-new");
     assert!(!target.join("fastocr-gui.exe").exists());
     assert!(!stale.exists());
-    assert!(report.updated_files.iter().any(|p| p == "Fast-OCR.exe"));
+    assert!(report.updated_files.iter().any(|p| p == "MetroMark-AI.exe"));
     assert_eq!(report.preserved_configs, vec!["config/gauge_rules.yaml"]);
     assert!(
         fs::read_to_string(target.join("config/gauge_rules.yaml"))
@@ -206,6 +209,19 @@ fn portable_install_updates_fast_ocr_exe_in_place_and_cleans_stale_backups() {
             .contains("# site rules")
     );
     assert!(target.join("config/gauge_rules.yaml.new").exists());
+
+    // Legacy Fast-OCR.exe portable installs remain upgradable too.
+    let legacy = dir.join("legacy_portable");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("Fast-OCR.exe"), b"gui-legacy").unwrap();
+    let legacy_report = apply_offline_bundle(&bundle, &legacy, &ApplyOptions::default()).unwrap();
+    assert_eq!(fs::read(legacy.join("Fast-OCR.exe")).unwrap(), b"gui-new");
+    assert!(
+        legacy_report
+            .updated_files
+            .iter()
+            .any(|p| p == "Fast-OCR.exe")
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

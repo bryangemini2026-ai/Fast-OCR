@@ -249,7 +249,7 @@ impl UpdateController {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Fast-OCR v{}", self.version))
+                        RichText::new(format!("MetroMark AI v{}", self.version))
                             .strong()
                             .size(15.0),
                     );
@@ -602,13 +602,13 @@ fn detect_install_dir() -> Option<PathBuf> {
     }
 }
 
-/// 다운로드/압축 해제 임시 폴더. Windows는 `%LOCALAPPDATA%\Fast-OCR\updates`.
+/// 다운로드/압축 해제 임시 폴더. Windows는 `%LOCALAPPDATA%\MetroMark-AI\updates`.
 #[cfg_attr(not(feature = "online-update"), allow(dead_code))]
 fn update_staging_root() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA")
         && !local.is_empty()
     {
-        return PathBuf::from(local).join("Fast-OCR").join("updates");
+        return PathBuf::from(local).join("MetroMark-AI").join("updates");
     }
-    std::env::temp_dir().join("fast-ocr-updates")
+    std::env::temp_dir().join("metromark-ai-updates")
 }

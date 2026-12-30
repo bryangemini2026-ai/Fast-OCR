@@ -19,7 +19,9 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - `crates/fastocr-update`는 오프라인 릴리스 번들의 `SHA256SUMS.txt` 전수 검증과 롤백·설정 보존 업데이트 적용을 제공하며, GitHub Releases 메타데이터 파싱/버전 비교(`release`)는 feature 없이, 온라인 업데이트 코드(`online`: GitHub API 조회·다운로드·적용)는 `--features online-update`일 때만 컴파일된다. M7부터 기본 검사 대상에 포함된다.
 
 ## 가정
-- 포터블 번들(`Fast-OCR-Portable-vX.Y.Z-win64*`)은 `fastocr-gui.exe` 대신 `Fast-OCR.exe`를 사용하므로 `apply_offline_bundle`은 대상 폴더에 `Fast-OCR.exe`가 존재할 때 배포 ZIP의 `fastocr-gui.exe`를 `Fast-OCR.exe`로 교체하고 시작/설치 시 이전 `.fastocr-update-backup-*` 디렉터리를 정리한다. 기본(방산 에어갭) 빌드 및 `fastocr-vX.Y.Z-windows-x64.zip`은 계속 온라인 코드를 포함하지 않으며, `-OnlineUpdate` 빌드만 `online-update` feature 및 `-online.zip` 에셋을 사용한다.
+- `v0.2.34`부터 사용자 노출 제품명·GUI 타이틀·포터블 실행 파일(`MetroMark-AI.exe`) 및 배포 아카이브(`metromark-ai-v*`)는 `MetroMark AI` 명칭을 사용하며, GitHub 저장소 경로(`bryangemini2026-ai/Fast-OCR`)와 내부 Cargo 크레이트명(`fastocr-*`), 기존 `Fast-OCR.exe` 설치본·`fastocr-v*` 릴리스 에셋에 대한 자가 업데이트 호환은 유지한다.
+
+- 포터블 번들(`MetroMark-AI-Portable-vX.Y.Z-win64*` 및 구 `Fast-OCR-Portable-*`)은 `fastocr-gui.exe` 대신 `MetroMark-AI.exe`(구 `Fast-OCR.exe`)를 사용하므로 `apply_offline_bundle`은 대상 폴더에 해당 실행 파일이 존재할 때 배포 ZIP의 `fastocr-gui.exe`를 그 이름으로 교체하고 시작/설치 시 이전 `.fastocr-update-backup-*` 디렉터리를 정리한다. 기본(방산 에어갭) 빌드 및 `metromark-ai-vX.Y.Z-windows-x64.zip`은 계속 온라인 코드를 포함하지 않으며, `-OnlineUpdate` 빌드만 `online-update` feature 및 `-online.zip` 에셋을 사용한다.
 
 - GUI 인쇄(`Ctrl+P`)는 서드파티 이미지 뷰어 연결과 무관하게 `WIA.CommonDialog.ShowPhotoPrintingWizard` → `Shell.Application::InvokeVerb('print')` → `Start-Process -FilePath -Verb Print` 순으로 Windows 대화상자를 열며 실패 시 UI 오류로 보고한다. 인쇄용 계측기 배율(`print_marking_scale`, 기본 `200%`)은 화면용 배율(`marking_scale`)과 독립적으로 `gui_settings.json`에 저장되며, `badge_outline_only`는 화면·내보내기 PNG·인쇄에 공통 적용된다.
 

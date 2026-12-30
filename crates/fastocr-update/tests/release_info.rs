@@ -128,7 +128,7 @@ fn handles_empty_body_and_fallback_title() {
         "draft": false
     }"#;
     let release = ReleaseInfo::from_github_json(json).unwrap();
-    assert_eq!(release.display_title(), "Fast-OCR v0.3.0");
+    assert_eq!(release.display_title(), "MetroMark AI v0.3.0");
     assert_eq!(
         release.html_url,
         "https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v0.3.0"
@@ -209,6 +209,24 @@ fn online_zip_asset_prefers_online_bundle_and_falls_back_to_default() {
     assert_eq!(
         legacy.windows_online_zip_asset().unwrap().name,
         "fastocr-v0.2.32-windows-x64.zip"
+    );
+
+    let rebranded_json = r#"{
+        "tag_name": "v0.2.34",
+        "name": "MetroMark AI v0.2.34",
+        "assets": [
+            {"name": "metromark-ai-v0.2.34-windows-x64.zip", "browser_download_url": "https://example.invalid/mm.zip", "size": 1},
+            {"name": "metromark-ai-v0.2.34-windows-x64-online.zip", "browser_download_url": "https://example.invalid/mm-online.zip", "size": 2}
+        ]
+    }"#;
+    let rebranded = ReleaseInfo::from_github_json(rebranded_json).unwrap();
+    assert_eq!(
+        rebranded.windows_zip_asset().unwrap().name,
+        "metromark-ai-v0.2.34-windows-x64.zip"
+    );
+    assert_eq!(
+        rebranded.windows_online_zip_asset().unwrap().name,
+        "metromark-ai-v0.2.34-windows-x64-online.zip"
     );
 }
 

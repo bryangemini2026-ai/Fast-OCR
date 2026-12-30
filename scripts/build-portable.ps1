@@ -51,7 +51,7 @@ try {
     $resolvedOut = (Resolve-Path -LiteralPath $OutRoot).Path
 
     $bundleSuffix = if ($OnlineUpdate) { '-online' } else { '' }
-    $bundleName = "Fast-OCR-Portable-v$Version-win64$bundleSuffix"
+    $bundleName = "MetroMark-AI-Portable-v$Version-win64$bundleSuffix"
     $bundleDir = Join-Path $resolvedOut $bundleName
     $zipName = "$bundleName.zip"
     $zipPath = Join-Path $resolvedOut $zipName
@@ -63,7 +63,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir 'config') | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir 'logs') | Out-Null
 
-    Copy-Item -LiteralPath $guiExe -Destination (Join-Path $bundleDir 'Fast-OCR.exe') -Force
+    Copy-Item -LiteralPath $guiExe -Destination (Join-Path $bundleDir 'MetroMark-AI.exe') -Force
     Copy-Item -LiteralPath $cliExe -Destination (Join-Path $bundleDir 'fastocr.exe') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'config\gauge_rules.yaml') -Destination (Join-Path $bundleDir 'config\gauge_rules.yaml') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'CHANGELOG.md') -Destination (Join-Path $bundleDir 'CHANGELOG.md') -Force
@@ -101,24 +101,24 @@ try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $modeLabel = if ($OnlineUpdate) { '온라인 업데이트 확인 활성' } else { '오프라인 전용' }
     $updateNote = if ($OnlineUpdate) {
-        "- 상단 메뉴바 우측 버전(`v$Version`) / `업데이트` 배지 또는 `도움말 → 업데이트 확인...`에서 GitHub Releases 최신 버전 확인·다운로드·자동 적용(`Fast-OCR.exe` 직접 교체, `config\gauge_rules.yaml` 보존)을 지원합니다."
+        "- 상단 메뉴바 우측 버전(`v$Version`) / `업데이트` 배지 또는 `도움말 → 업데이트 확인...`에서 GitHub Releases 최신 버전 확인·다운로드·자동 적용(`MetroMark-AI.exe` 직접 교체, `config\gauge_rules.yaml` 보존)을 지원합니다."
     } else {
         '- 방산 에어갭 오프라인 빌드이므로 온라인 업데이트 확인은 비활성화되어 있습니다.'
     }
     $guideText = @"
-Fast-OCR Portable v$Version (Windows x64 $modeLabel)
+MetroMark AI Portable v$Version (Windows x64 $modeLabel)
 ========================================================
 
 1. 바로 실행하기
-   - `Fast-OCR.exe` 를 더블클릭하면 바로 실행됩니다. (설치·인터넷 연결 불필요)
+   - `MetroMark-AI.exe` 를 더블클릭하면 바로 실행됩니다. (설치·인터넷 연결 불필요)
    $updateNote
    - 상단에 메뉴바(`파일`·`편집`·`보기`·`도구`·`설정`·`도움말`)와 도구 모음이 있고, 중앙에 도면 캔버스, 우측에 치수·계측기 패널이 배치되어 있습니다.
    - TIFF(모든 픽셀 형식/압축: Lab·YCbCr·팔레트·CCITT 팩스 등), 멀티페이지 PDF(암호 보호 시 입력 창 지원), PNG/JPG/BMP/WebP/EXR 등 도면 파일을 열면 먼저 중앙에 도면이 표시되며, 상단 `마킹 시작`(F5) 버튼을 눌러 실시간 마킹을 실행할 수 있습니다.
    - 기존 results.json 파일을 끌어다 놓거나 상단 `파일 → 검토 결과 열기 (.json)...`으로 바로 검토를 이어갈 수도 있습니다.
-   - 탐색기에서 도면 파일을 `Fast-OCR.exe` 아이콘 위로 드래그해도 바로 열립니다.
+   - 탐색기에서 도면 파일을 `MetroMark-AI.exe` 아이콘 위로 드래그해도 바로 열립니다.
 
 2. 폴더 구성
-   - Fast-OCR.exe                 데스크톱 도면 계측기 검토 GUI
+   - MetroMark-AI.exe             데스크톱 도면 계측기 검토 GUI
    - fastocr.exe                  배치 처리(`--pdf-password <암호>` 지원) 및 오프라인 업데이트용 CLI
    - config\gauge_rules.yaml      기본 제공 규칙 또는 이 PC에서 품질 담당자가 승인한 규칙
    - quality-approval.md          품질 승인 권한 설정, 이력 관리 및 복구 방법

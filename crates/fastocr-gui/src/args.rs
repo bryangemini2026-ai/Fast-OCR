@@ -21,10 +21,10 @@ pub struct GuiArgs {
 
 pub fn usage_text() -> &'static str {
     "\
-Fast-OCR GUI — 도면 치수 및 계측기 확인/수정 데스크톱 도구 (자동 판정은 참고용)
+MetroMark AI GUI — 도면 치수 및 계측기 확인/수정 데스크톱 도구 (자동 판정은 참고용)
 
 사용법:
-  Fast-OCR [도면파일 또는 results.json] [옵션]
+  MetroMark-AI [도면파일 또는 results.json] [옵션]
 
 옵션:
   --open <PATH>     시작 시 열 도면(TIFF/PDF/이미지) 또는 results.json 경로
@@ -126,7 +126,7 @@ where
                 }
                 open_path = Some(PathBuf::from(arg));
             }
-            other => bail!("알 수 없는 옵션 '{other}'. `Fast-OCR --help`를 확인하세요."),
+            other => bail!("알 수 없는 옵션 '{other}'. `MetroMark-AI --help`를 확인하세요."),
         }
     }
 

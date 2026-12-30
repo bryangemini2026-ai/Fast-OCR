@@ -1,4 +1,4 @@
-# Run with PowerShell 7 on a clean Windows x64 portable ZIP and extracted folder.
+﻿# Run with PowerShell 7 on a clean Windows x64 portable ZIP and extracted folder.
 param(
     [Parameter(Mandatory)][string]$Bundle,
     [string]$Benchmark
@@ -24,8 +24,12 @@ if ((Get-FileHash -LiteralPath "$copy\SHA256SUMS.txt").Hash -ne (Get-FileHash -L
 if ($LASTEXITCODE) { throw 'ZIP contents failed verification' }
 # Piping waits for the GUI binary itself and captures its usage text.
 # Start-Process -Wait can also wait for unrelated shell descendants.
-$guiHelp = & "$copy\Fast-OCR.exe" --help | Out-String
-if ($LASTEXITCODE -or $guiHelp -notmatch 'Fast-OCR GUI' -or $guiHelp -notmatch '--open') {
+$guiExe = Join-Path $copy 'MetroMark-AI.exe'
+if (-not (Test-Path -LiteralPath $guiExe)) {
+    $guiExe = Join-Path $copy 'Fast-OCR.exe'
+}
+$guiHelp = & $guiExe --help | Out-String
+if ($LASTEXITCODE -or $guiHelp -notmatch '(MetroMark AI|Fast-OCR) GUI' -or $guiHelp -notmatch '--open') {
     throw 'GUI help failed'
 }
 Write-Output 'Extracted GUI help verified'

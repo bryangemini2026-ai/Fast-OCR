@@ -320,15 +320,18 @@ fn portable_defaults_positional_open_and_workflow_helpers() {
 
     // Positional path supports Explorer drag-and-drop and resolves sibling config/assets.
     let parsed =
-        parse_gui_args_with_exe_dir(["Fast-OCR.exe", "drawing.tif"], Some(&exe_dir)).unwrap();
+        parse_gui_args_with_exe_dir(["MetroMark-AI.exe", "drawing.tif"], Some(&exe_dir)).unwrap();
     assert_eq!(parsed.open_path, Some(PathBuf::from("drawing.tif")));
     assert_eq!(parsed.rules_path, rules_file);
     assert_eq!(parsed.assets_dir, exe_dir.join("assets"));
 
     // Reject duplicate open path (flag + positional).
     assert!(
-        parse_gui_args_with_exe_dir(["Fast-OCR.exe", "--open", "a.tif", "b.tif"], Some(&exe_dir),)
-            .is_err()
+        parse_gui_args_with_exe_dir(
+            ["MetroMark-AI.exe", "--open", "a.tif", "b.tif"],
+            Some(&exe_dir),
+        )
+        .is_err()
     );
 
     // Build icon check: valid 64x64 RGBA buffer with non-transparent pixels.

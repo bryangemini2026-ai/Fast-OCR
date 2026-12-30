@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// GitHub API가 요구하는 User-Agent 헤더 값.
-pub const GITHUB_API_USER_AGENT: &str = concat!("Fast-OCR/", env!("CARGO_PKG_VERSION"));
+pub const GITHUB_API_USER_AGENT: &str = concat!("MetroMark-AI/", env!("CARGO_PKG_VERSION"));
 /// 업데이트 확인(API 조회) 기본 제한 시간.
 pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 /// SHA256SUMS.txt 같은 작은 텍스트 자산 다운로드 제한 시간.
@@ -131,7 +131,7 @@ pub fn download_verified_release_zip(
     dest_dir: &Path,
 ) -> Result<VerifiedReleaseZip, UpdateError> {
     let zip_asset = release.windows_online_zip_asset().ok_or_else(|| {
-        UpdateError::MissingReleaseAsset("fastocr-vX.Y.Z-windows-x64-online.zip".to_owned())
+        UpdateError::MissingReleaseAsset("metromark-ai-vX.Y.Z-windows-x64-online.zip".to_owned())
     })?;
     let checksum_asset = release
         .checksum_asset()
