@@ -115,6 +115,64 @@ enum SettingsTab {
     Logs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelpTab {
+    QuickStart,
+    Features,
+    GaugesAndStatus,
+    Shortcuts,
+}
+
+impl HelpTab {
+    fn all() -> [Self; 4] {
+        [
+            Self::QuickStart,
+            Self::Features,
+            Self::GaugesAndStatus,
+            Self::Shortcuts,
+        ]
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::QuickStart => "시작 가이드",
+            Self::Features => "화면 · 기능 설명",
+            Self::GaugesAndStatus => "계측기 · 상태 안내",
+            Self::Shortcuts => "단축키",
+        }
+    }
+}
+
+fn default_help_tab_for_state(has_session: bool, is_marked: bool) -> HelpTab {
+    if !has_session || !is_marked {
+        HelpTab::QuickStart
+    } else {
+        HelpTab::Features
+    }
+}
+
+fn workflow_step_hint(
+    has_session: bool,
+    is_marked: bool,
+    needs_review: usize,
+    total_items: usize,
+    tab: RightPanelTab,
+) -> &'static str {
+    if !has_session {
+        "1단계: 도면 열기 (Ctrl+O 또는 파일 끌어다 놓기)"
+    } else if tab == RightPanelTab::Numbering {
+        "넘버링: Shift+클릭 번호 추가 · 드래그 이동 · Ctrl+S 저장"
+    } else if !is_marked {
+        "2단계: 상단 '마킹 시작 (F5)'을 눌러 자동 계측기 마킹 실행"
+    } else if needs_review > 0 {
+        "3단계: 'N' 키로 검토 필요 항목 순차 확인 후 Enter 확정"
+    } else if total_items > 0 {
+        "4단계: Ctrl+S 내보내기 · Ctrl+P 2배 크기 인쇄 · 넘버링 전환"
+    } else {
+        "도면 검토 완료 · Alt+드래그로 수동 마킹 추가 가능"
+    }
+}
+
 enum LoadEvent {
     PasswordNeeded { path: PathBuf, wrong_password: bool },
     Finished(Box<Result<ReviewSession, String>>),
@@ -224,6 +282,7 @@ pub struct FastOcrApp {
     right_panel_tab: RightPanelTab,
     show_settings_modal: bool,
     settings_tab: SettingsTab,
+    help_tab: HelpTab,
     show_print_modal: bool,
     print_all_pages: bool,
     print_include_markings: bool,
@@ -379,6 +438,7 @@ impl FastOcrApp {
             right_panel_tab: RightPanelTab::Dimensions,
             show_settings_modal: false,
             settings_tab: SettingsTab::Rules,
+            help_tab: HelpTab::QuickStart,
             show_print_modal: false,
             print_all_pages: false,
             print_include_markings: true,
@@ -519,6 +579,11 @@ impl FastOcrApp {
         if !self.rule_editor_dirty {
             self.refresh_settings_cache();
         }
+    }
+
+    fn open_help_modal(&mut self, tab: HelpTab) {
+        self.help_tab = tab;
+        self.show_help_modal = true;
     }
 
     fn palette(&self) -> Palette {
@@ -1303,14 +1368,21 @@ impl FastOcrApp {
     fn render_general_tolerance_strip(&mut self, ui: &mut Ui, pal: Palette) {
         let mut apply = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("공통공차").strong().size(12.0));
+            ui.label(RichText::new("공통공차").strong().size(12.0))
+                .on_hover_text(
+                    "개별 공차가 없는 일반 치수에 일괄 적용할 기본 공차(±mm)입니다.\n도면 표제란의 일반공차 기준에 맞춰 입력한 뒤 '적용'을 누르세요.",
+                );
             ui.label(RichText::new("±").size(12.0).color(pal.muted));
             let hint = format!("{}", self.default_general_tol);
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.general_tolerance_draft)
-                    .desired_width(42.0)
-                    .hint_text(hint),
-            );
+            let resp = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.general_tolerance_draft)
+                        .desired_width(42.0)
+                        .hint_text(hint),
+                )
+                .on_hover_text(
+                    "표제란 공통공차 수치(예: 0.3, 0.5, 2.0)를 입력 후 Enter 또는 적용 클릭",
+                );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 apply = true;
             }
@@ -1329,12 +1401,20 @@ impl FastOcrApp {
                 } else {
                     pal.surface_subtle
                 });
-                if ui.add_sized(Vec2::new(34.0, 21.0), btn).clicked() {
+                if ui
+                    .add_sized(Vec2::new(34.0, 21.0), btn)
+                    .on_hover_text(format!("공통공차를 ±{preset} mm로 즉시 적용"))
+                    .clicked()
+                {
                     self.general_tolerance_draft = preset.to_string();
                     apply = true;
                 }
             }
-            if ui.small_button("적용").clicked() {
+            if ui
+                .small_button("적용")
+                .on_hover_text("입력한 공통공차 값을 현재 도면의 자동 계측기 판정에 즉시 반영합니다.")
+                .clicked()
+            {
                 apply = true;
             }
         });
@@ -2280,7 +2360,11 @@ impl FastOcrApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::F1)) {
-            self.show_help_modal = true;
+            let tab = default_help_tab_for_state(
+                self.session.is_some(),
+                self.session.as_ref().is_some_and(|s| s.is_marked),
+            );
+            self.open_help_modal(tab);
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::F5))
@@ -2483,7 +2567,7 @@ impl FastOcrApp {
         let mut act_open_logs = false;
         let mut act_open_settings: Option<SettingsTab> = None;
         let mut act_toggle_theme = false;
-        let mut act_open_help = false;
+        let mut act_open_help: Option<HelpTab> = None;
         let mut act_open_about = false;
         let mut act_open_update = false;
 
@@ -2703,11 +2787,36 @@ impl FastOcrApp {
                     };
                     ui.menu_button(help_label, |ui| {
                         if ui
-                            .add(Button::new("단축키 안내...").shortcut_text("F1"))
+                            .add(Button::new("처음 사용 가이드...").shortcut_text("F1"))
+                            .on_hover_text("처음 사용자용 4단계 작업 흐름과 자주 묻는 질문 보기")
                             .clicked()
                         {
-                            act_open_help = true;
+                            act_open_help = Some(HelpTab::QuickStart);
                         }
+                        if ui
+                            .button("화면 · 기능 설명...")
+                            .on_hover_text(
+                                "상단 보기 토글, 확대, 미인식 영역, 인쇄, 넘버링 기능 설명",
+                            )
+                            .clicked()
+                        {
+                            act_open_help = Some(HelpTab::Features);
+                        }
+                        if ui
+                            .button("계측기 · 상태 안내...")
+                            .on_hover_text("6종 계측기 기준과 자동/검토필요/확정 상태 의미 보기")
+                            .clicked()
+                        {
+                            act_open_help = Some(HelpTab::GaugesAndStatus);
+                        }
+                        if ui
+                            .button("단축키 안내...")
+                            .on_hover_text("전체 키보드·마우스 단축키 및 계측기 단축키 보기")
+                            .clicked()
+                        {
+                            act_open_help = Some(HelpTab::Shortcuts);
+                        }
+                        ui.separator();
                         let update_btn_text = if let Some(rel) = self.update.available_release() {
                             RichText::new(format!("● 업데이트 있음 (v{})...", rel.version))
                                 .strong()
@@ -2786,8 +2895,8 @@ impl FastOcrApp {
             self.open_settings_modal(tab);
         } else if act_toggle_theme {
             self.toggle_theme(ui.ctx());
-        } else if act_open_help {
-            self.show_help_modal = true;
+        } else if let Some(help_tab) = act_open_help {
+            self.open_help_modal(help_tab);
         } else if act_open_update {
             self.update.open_modal();
         } else if act_open_about {
@@ -2819,6 +2928,7 @@ impl FastOcrApp {
         let mut act_undo = false;
         let mut page_delta: Option<isize> = None;
         let mut open_settings = false;
+        let mut open_help = false;
 
         let toolbar_frame = Frame::NONE
             .fill(pal.card_bg)
@@ -2834,21 +2944,27 @@ impl FastOcrApp {
 
                     if ui
                         .add_enabled(!busy, Button::new("열기"))
-                        .on_hover_text("도면 파일 열기 (Ctrl+O)")
+                        .on_hover_text(
+                            "도면 파일(TIFF·PDF·PNG·JPG·EXR) 열기 (Ctrl+O)\n탐색기에서 창으로 파일을 끌어다 놓아도 열립니다.",
+                        )
                         .clicked()
                     {
                         act_open = true;
                     }
                     if ui
                         .add_enabled(!busy && is_marked, Button::new("내보내기"))
-                        .on_hover_text("PNG · CSV · JSON 내보내기 (Ctrl+S)")
+                        .on_hover_text(
+                            "검토·확정한 결과를 오버레이 PNG · CSV 검사표 · results.json으로 저장 (Ctrl+S)",
+                        )
                         .clicked()
                     {
                         act_export = true;
                     }
                     if ui
                         .add_enabled(!busy && has_session, Button::new("인쇄"))
-                        .on_hover_text("도면 인쇄 (Ctrl+P)")
+                        .on_hover_text(
+                            "인쇄 창 열기 (Ctrl+P)\n인쇄 전용 배지 크기(기본 200%, 50~500%)와 테두리 전용 모드를 설정해 출력합니다.",
+                        )
                         .clicked()
                     {
                         act_print = true;
@@ -2896,7 +3012,9 @@ impl FastOcrApp {
                                 .fill(pal.accent);
                         if ui
                             .add_enabled(can_remark, btn)
-                            .on_hover_text("오프라인 OCR로 치수를 인식해 계측기 마킹 실행 (F5)")
+                            .on_hover_text(
+                                "사내 PC 오프라인 OCR로 치수를 자동 판독하고 YAML 기준서에 따라 계측기를 배정합니다 (F5)",
+                            )
                             .clicked()
                         {
                             act_mark = true;
@@ -2909,7 +3027,9 @@ impl FastOcrApp {
                         });
                         if ui
                             .add_enabled(has_session && can_remark, btn)
-                            .on_hover_text("현재 규칙으로 다시 마킹 (F5)")
+                            .on_hover_text(
+                                "현재 판정 규칙 및 미인식 제외 영역을 반영해 다시 마킹합니다 (F5)",
+                            )
                             .clicked()
                         {
                             act_mark = true;
@@ -2920,7 +3040,7 @@ impl FastOcrApp {
 
                     if ui
                         .add_enabled(!busy && can_undo, Button::new("되돌리기"))
-                        .on_hover_text("마지막 작업 실행 취소 (Ctrl+Z)")
+                        .on_hover_text("마지막 마킹 수정·삭제 작업을 되돌립니다 (Ctrl+Z)")
                         .clicked()
                     {
                         act_undo = true;
@@ -3023,21 +3143,25 @@ impl FastOcrApp {
 
                         ui.separator();
                         for (flag, label, tip) in [
-                            (self.show_overlay, "마킹", "도면 위 마킹/배지 표시 전환 (O)"),
+                            (
+                                self.show_overlay,
+                                "마킹",
+                                "도면 위 계측기 배지와 지시선을 보이거나 숨깁니다 (O)\n원도면 선·글자만 깨끗하게 볼 때 끄세요.",
+                            ),
                             (
                                 self.badge_outline_only,
                                 "테두리",
-                                "계측기 배지 배경 없이 테두리만 표시 전환",
+                                "계측기 배지의 배경 색상을 빼고 색상 테두리·글자만 표시합니다.\n복잡한 도면선 가림을 줄일 때 유용하며 인쇄·저장에도 공통 반영됩니다.",
                             ),
                             (
                                 self.show_text_with_gauge,
                                 "원문",
-                                "배지에 원문 함께 표시 전환 (T)",
+                                "계측기 이름 옆에 OCR이 읽은 치수 원문을 함께 표시합니다 (T)\n예: V.C | 25±0.1",
                             ),
                             (
                                 self.spotlight_selected,
                                 "집중",
-                                "선택 치수 집중 강조 전환 (H)",
+                                "선택한 치수와 배지만 밝게 남기고 주변 도면을 어둡게 처리합니다 (H)\n대형 도면에서 현재 검토 위치를 한눈에 찾을 때 사용하세요.",
                             ),
                         ] {
                             let btn = Button::new(RichText::new(label).size(11.5).color(if flag {
@@ -3070,10 +3194,26 @@ impl FastOcrApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .button("설정")
-                            .on_hover_text("환경 설정 (Ctrl+,)")
+                            .on_hover_text(
+                                "판정 규칙(YAML), 자가 학습, 계측기 단축키, 화면·마킹 옵션, 진단 로그 열기 (Ctrl+,)",
+                            )
                             .clicked()
                         {
                             open_settings = true;
+                        }
+                        let help_btn = Button::new(
+                            RichText::new("? 도움말").strong().size(11.5).color(pal.accent),
+                        )
+                        .fill(pal.accent_bg)
+                        .stroke(Stroke::new(1.0, pal.accent));
+                        if ui
+                            .add(help_btn)
+                            .on_hover_text(
+                                "처음 사용 가이드 · 화면/기능 설명 · 계측기 기준 · 단축키 보기 (F1)",
+                            )
+                            .clicked()
+                        {
+                            open_help = true;
                         }
                         self.update.render_toolbar_badge(ui);
                     });
@@ -3097,11 +3237,25 @@ impl FastOcrApp {
             self.switch_page(target);
         } else if open_settings {
             self.open_settings_modal(self.settings_tab);
+        } else if open_help {
+            self.open_help_modal(default_help_tab_for_state(has_session, is_marked));
         }
     }
 
     fn render_bottom_status_bar(&self, ui: &mut Ui) {
         let pal = self.palette();
+        let (has_session, is_marked, needs_review, total_items) =
+            self.session.as_ref().map_or((false, false, 0, 0), |s| {
+                let c = s.summary_counts();
+                (true, s.is_marked, c.needs_review, c.total)
+            });
+        let step_hint = workflow_step_hint(
+            has_session,
+            is_marked,
+            needs_review,
+            total_items,
+            self.right_panel_tab,
+        );
         let bar_frame = Frame::NONE
             .fill(pal.panel_bg)
             .inner_margin(Margin::symmetric(10, 4))
@@ -3124,6 +3278,13 @@ impl FastOcrApp {
                                 .color(pal.text),
                         );
                     }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(step_hint)
+                            .strong()
+                            .size(11.0)
+                            .color(pal.accent),
+                    );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.session.is_some() {
@@ -3194,27 +3355,41 @@ impl FastOcrApp {
                 };
 
                 ui.columns(3, |cols| {
-                    for (idx, (tab, label)) in [
-                        (RightPanelTab::Dimensions, "치수·계측기".to_owned()),
-                        (RightPanelTab::Numbering, num_label),
-                        (RightPanelTab::Pages, pages_label),
+                    for (idx, (tab, label, tip)) in [
+                        (
+                            RightPanelTab::Dimensions,
+                            "치수·계측기".to_owned(),
+                            "인식된 치수 목록, 계측기 수정, 공통공차·미인식 제외 영역, 확대 미리보기",
+                        ),
+                        (
+                            RightPanelTab::Numbering,
+                            num_label,
+                            "확정된 치수에 검사 번호(순번·그룹·색상·테두리)를 부여하고 내보냅니다",
+                        ),
+                        (
+                            RightPanelTab::Pages,
+                            pages_label,
+                            "다중 페이지 도면의 썸네일과 페이지별 검토 진행률을 확인·전환합니다",
+                        ),
                     ]
                     .into_iter()
                     .enumerate()
                     {
                         let active = self.right_panel_tab == tab;
-                        let resp = cols[idx].add(
-                            Button::new(
-                                RichText::new(label).strong().size(12.0).color(if active {
-                                    pal.text
-                                } else {
-                                    pal.muted
-                                }),
+                        let resp = cols[idx]
+                            .add(
+                                Button::new(
+                                    RichText::new(label).strong().size(12.0).color(if active {
+                                        pal.text
+                                    } else {
+                                        pal.muted
+                                    }),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(cols[idx].available_width(), 24.0)),
                             )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .min_size(Vec2::new(cols[idx].available_width(), 24.0)),
-                        );
+                            .on_hover_text(tip);
                         if active {
                             let r = resp.rect;
                             cols[idx].painter().line_segment(
@@ -3265,39 +3440,100 @@ impl FastOcrApp {
             })
         else {
             self.hovered_list_item_id = None;
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("열려 있는 도면이 없습니다.")
-                    .strong()
-                    .size(13.0),
-            );
-            ui.label(
-                RichText::new("상단 '열기'를 누르거나 도면 파일을 창으로 끌어다 놓으세요.")
-                    .size(12.0)
-                    .color(pal.muted),
-            );
+            ui.add_space(10.0);
+            Frame::NONE
+                .fill(pal.surface_subtle)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("1단계 · 도면 파일을 열어 시작하세요")
+                            .strong()
+                            .size(13.0)
+                            .color(pal.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "상단 '열기(Ctrl+O)'를 누르거나 TIFF · PDF · 이미지 · results.json 파일을 화면으로 끌어다 놓으세요.",
+                        )
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("① 열기  →  ② 마킹 시작(F5)  →  ③ 검토·수정(N)  →  ④ 저장·인쇄")
+                            .strong()
+                            .size(11.0)
+                            .color(pal.accent),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .button("? 처음 사용 가이드 열기 (F1)")
+                        .on_hover_text("초보자용 4단계 안내, 화면 설명, 계측기 기준을 열어봅니다")
+                        .clicked()
+                    {
+                        self.open_help_modal(HelpTab::QuickStart);
+                    }
+                });
             return;
         };
 
         if !is_marked && self.pending_marking.is_none() {
             self.hovered_list_item_id = None;
-            ui.add_space(12.0);
-            ui.label(RichText::new("마킹 대기 중").strong().size(13.0));
-            ui.label(
-                RichText::new("도면을 확인한 뒤 '마킹 시작'을 누르면 치수와 계측기가 표시됩니다.")
-                    .size(12.0)
-                    .color(pal.muted),
-            );
-            ui.add_space(8.0);
-            let btn = Button::new(
-                RichText::new("계측기 마킹 시작")
-                    .strong()
-                    .color(pal.accent_text),
-            )
-            .fill(pal.accent)
-            .min_size(Vec2::new(ui.available_width(), 30.0));
-            if ui.add_enabled(can_remark && !self.is_busy(), btn).clicked() {
-                self.start_marking(ui.ctx());
+            ui.add_space(10.0);
+            let mut open_guide = false;
+            Frame::NONE
+                .fill(pal.accent_bg)
+                .stroke(Stroke::new(1.0, pal.accent))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("2단계 · 자동 계측기 마킹 대기 중")
+                            .strong()
+                            .size(13.0)
+                            .color(pal.accent),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "필요하면 위의 '공통공차'나 '미인식 마킹 영역(표제란 제외)'을 먼저 정한 뒤 마킹을 시작하세요.",
+                        )
+                        .size(11.5)
+                        .color(pal.text),
+                    );
+                    ui.add_space(8.0);
+                    let btn = Button::new(
+                        RichText::new("계측기 마킹 시작 (F5)")
+                            .strong()
+                            .color(pal.accent_text),
+                    )
+                    .fill(pal.accent)
+                    .min_size(Vec2::new(ui.available_width(), 30.0));
+                    if ui
+                        .add_enabled(can_remark && !self.is_busy(), btn)
+                        .on_hover_text(
+                            "도면 치수를 오프라인 OCR로 읽고 YAML 기준서에 따라 계측기를 배정합니다",
+                        )
+                        .clicked()
+                    {
+                        self.start_marking(ui.ctx());
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .button("? 화면 · 기능 설명 보기")
+                        .on_hover_text("마킹/테두리/원문/집중 및 검토 방법 설명 보기")
+                        .clicked()
+                    {
+                        open_guide = true;
+                    }
+                });
+            if open_guide {
+                self.open_help_modal(HelpTab::Features);
             }
             return;
         }
@@ -3417,11 +3653,23 @@ impl FastOcrApp {
             }
 
             if let Some(session) = self.session.as_mut() {
-                if ui.small_button("쪽 확정").clicked() {
+                if ui
+                    .small_button("쪽 확정")
+                    .on_hover_text(
+                        "현재 페이지의 '자동(Auto)' 항목을 한 번에 확정(Confirmed) 처리합니다.\n'검토 필요(NeedsReview)' 항목은 안전을 위해 유지됩니다.",
+                    )
+                    .clicked()
+                {
                     let n = session.confirm_current_page_auto();
                     self.status_message = format!("현재 페이지 Auto {n}건 확정");
                 }
-                if ui.small_button("전체 확정").clicked() {
+                if ui
+                    .small_button("전체 확정")
+                    .on_hover_text(
+                        "모든 페이지의 '자동(Auto)' 항목을 일괄 확정 처리합니다.\n'검토 필요' 항목은 직접 확인 후 확정하세요.",
+                    )
+                    .clicked()
+                {
                     let n = session.confirm_all_auto();
                     self.status_message = format!("전체 페이지 Auto {n}건 확정");
                 }
@@ -3827,7 +4075,10 @@ impl FastOcrApp {
         let filtering = !self.hidden_gauges.is_empty();
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("표시 계측기").strong().size(13.0));
+            ui.label(RichText::new("표시 계측기").strong().size(13.0))
+                .on_hover_text(
+                    "체크한 계측기만 도면과 치수 목록에 표시합니다.\n특정 계측기(예: M.M, 3차원)만 골라 집중 검토할 때 유용합니다.",
+                );
             ui.label(
                 RichText::new(format!("{visible_total}/{page_total}개"))
                     .monospace()
@@ -4704,6 +4955,13 @@ impl FastOcrApp {
         ui.collapsing(
             RichText::new(format!("미인식 마킹 영역 ({count})")).size(11.5),
             |ui| {
+                ui.label(
+                    RichText::new(
+                        "도면의 표제란·주기란 등 OCR 인식에서 제외할 사각형을 지정합니다. 도면 위 사각형 변·모서리를 드래그해 조절하세요.",
+                    )
+                    .size(10.5)
+                    .color(pal.muted),
+                );
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .small_button("+ 영역 추가")
@@ -4715,18 +4973,30 @@ impl FastOcrApp {
                                 .unwrap_or((0.68, 0.72, 0.98, 0.98)),
                         );
                     }
-                    if ui.small_button("표제란(우하)").clicked() {
+                    if ui
+                        .small_button("표제란(우하)")
+                        .on_hover_text("도면 오른쪽 아래 표제란 영역 프리셋을 추가합니다")
+                        .clicked()
+                    {
                         add_norm = Some((0.64, 0.74, 0.99, 0.99));
                     }
-                    if ui.small_button("주기란(우상)").clicked() {
+                    if ui
+                        .small_button("주기란(우상)")
+                        .on_hover_text("도면 오른쪽 위 주기란(노트) 영역 프리셋을 추가합니다")
+                        .clicked()
+                    {
                         add_norm = Some((0.68, 0.04, 0.99, 0.34));
                     }
-                    ui.checkbox(&mut self.show_exclusion_zones, "표시");
+                    ui.checkbox(&mut self.show_exclusion_zones, "표시")
+                        .on_hover_text("도면 위에 제외 영역 테두리를 표시하거나 숨깁니다");
                 });
                 if count > 0 {
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(is_marked, Button::new("영역 내 마킹 제거").small())
+                            .on_hover_text(
+                                "이미 마킹된 항목 중 현재 제외 영역 안에 들어온 항목을 즉시 제거합니다",
+                            )
                             .clicked()
                         {
                             apply_remove_items = true;
@@ -7327,49 +7597,195 @@ impl FastOcrApp {
                     let center = avail_rect.center();
                     let box_rect = Rect::from_center_size(
                         center,
-                        Vec2::new((avail_rect.width() - 80.0).clamp(280.0, 460.0), 140.0),
+                        Vec2::new(
+                            (avail_rect.width() - 64.0).clamp(420.0, 740.0),
+                            (avail_rect.height() - 48.0).clamp(300.0, 405.0),
+                        ),
                     );
-                    painter.rect_filled(box_rect, CornerRadius::same(4), pal.card_bg);
+                    painter.rect_filled(box_rect, CornerRadius::same(6), pal.card_bg);
                     painter.rect_stroke(
                         box_rect,
-                        CornerRadius::same(4),
+                        CornerRadius::same(6),
                         Stroke::new(1.0, pal.border),
                         StrokeKind::Outside,
                     );
                     let mut open_clicked = false;
+                    let mut open_json_clicked = false;
+                    let mut open_help_clicked = false;
                     let mut child_ui = ui.new_child(
                         egui::UiBuilder::new()
-                            .max_rect(box_rect.shrink(16.0))
+                            .max_rect(box_rect.shrink(20.0))
                             .layout(Layout::top_down(Align::Center)),
                     );
-                    let title = if let Some(load) = self.pending_load.as_ref() {
-                        format!("도면 불러오는 중: {}", load.target_name)
-                    } else {
-                        "열려 있는 도면이 없습니다".to_owned()
-                    };
-                    child_ui.label(RichText::new(title).strong().size(15.0));
-                    child_ui.add_space(6.0);
-                    child_ui.label(
-                        RichText::new(
-                            "TIFF · PDF · PNG · JPG · EXR 또는 results.json 파일을 끌어다 놓으세요",
-                        )
-                        .size(12.0)
-                        .color(pal.muted),
-                    );
-                    child_ui.add_space(10.0);
-                    if self.pending_load.is_none() {
-                        let btn = Button::new(
-                            RichText::new("도면 열기 (Ctrl+O)")
+                    if let Some(load) = self.pending_load.as_ref() {
+                        child_ui.add_space(48.0);
+                        child_ui.spinner();
+                        child_ui.add_space(8.0);
+                        child_ui.label(
+                            RichText::new(format!("도면 불러오는 중: {}", load.target_name))
                                 .strong()
-                                .color(pal.accent_text),
-                        )
-                        .fill(pal.accent);
-                        if child_ui.add_sized(Vec2::new(160.0, 28.0), btn).clicked() {
-                            open_clicked = true;
-                        }
+                                .size(16.0),
+                        );
+                        child_ui.add_space(6.0);
+                        child_ui.label(
+                            RichText::new(
+                                "고해상도 TIFF · 다중 페이지 PDF는 디코딩에 수 초 걸릴 수 있습니다.",
+                            )
+                            .size(12.0)
+                            .color(pal.muted),
+                        );
+                    } else {
+                        child_ui.label(
+                            RichText::new("MetroMark AI")
+                                .strong()
+                                .size(22.0)
+                                .color(pal.text),
+                        );
+                        child_ui.add_space(2.0);
+                        child_ui.label(
+                            RichText::new(
+                                "사내 오프라인 도면 치수 인식 · 계측기 자동 마킹 워크스테이션",
+                            )
+                            .size(12.5)
+                            .color(pal.muted),
+                        );
+                        child_ui.add_space(14.0);
+
+                        child_ui.columns(4, |cols| {
+                            for (idx, (step_num, step_title, step_desc)) in [
+                                ("1", "도면 열기", "TIFF · PDF · 이미지\n드래그 또는 Ctrl+O"),
+                                ("2", "자동 마킹", "상단 '마킹 시작'\n또는 F5 실행"),
+                                ("3", "검토 · 수정", "N키 순차 대조\n클릭 수정 · Enter 확정"),
+                                ("4", "저장 · 인쇄", "Ctrl+S 내보내기\nCtrl+P 2배 인쇄"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                Frame::NONE
+                                    .fill(pal.surface_subtle)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(8, 10))
+                                    .show(&mut cols[idx], |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.vertical_centered(|ui| {
+                                            Frame::NONE
+                                                .fill(pal.accent)
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(Margin::symmetric(7, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(step_num)
+                                                            .strong()
+                                                            .size(11.0)
+                                                            .color(pal.accent_text),
+                                                    );
+                                                });
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new(step_title)
+                                                    .strong()
+                                                    .size(12.5)
+                                                    .color(pal.text),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.label(
+                                                RichText::new(step_desc)
+                                                    .size(11.0)
+                                                    .color(pal.muted),
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+
+                        child_ui.add_space(14.0);
+                        child_ui.horizontal(|ui| {
+                            let avail_w = ui.available_width();
+                            let row_w = 156.0 + 168.0 + 164.0 + 16.0;
+                            if avail_w > row_w {
+                                ui.add_space((avail_w - row_w) * 0.5);
+                            }
+                            let btn = Button::new(
+                                RichText::new("도면 열기 (Ctrl+O)")
+                                    .strong()
+                                    .color(pal.accent_text),
+                            )
+                            .fill(pal.accent);
+                            if ui
+                                .add_sized(Vec2::new(156.0, 30.0), btn)
+                                .on_hover_text("새 도면 파일을 열어 계측기 마킹을 시작합니다")
+                                .clicked()
+                            {
+                                open_clicked = true;
+                            }
+                            if ui
+                                .add_sized(
+                                    Vec2::new(168.0, 30.0),
+                                    Button::new("검토 결과(.json) 열기"),
+                                )
+                                .on_hover_text(
+                                    "이전 작업에서 저장한 results.json 검토 상태를 이어서 엽니다",
+                                )
+                                .clicked()
+                            {
+                                open_json_clicked = true;
+                            }
+                            let guide_btn = Button::new(
+                                RichText::new("? 처음 사용 가이드 (F1)")
+                                    .strong()
+                                    .color(pal.accent),
+                            )
+                            .fill(pal.accent_bg)
+                            .stroke(Stroke::new(1.0, pal.accent));
+                            if ui
+                                .add_sized(Vec2::new(164.0, 30.0), guide_btn)
+                                .on_hover_text(
+                                    "기능 설명, 계측기 기준, 단축키가 정리된 사용 설명서를 엽니다",
+                                )
+                                .clicked()
+                            {
+                                open_help_clicked = true;
+                            }
+                        });
+
+                        child_ui.add_space(12.0);
+                        Frame::NONE
+                            .fill(pal.surface_subtle)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(&mut child_ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "지원 형식: TIFF · 다중 페이지 PDF(암호 포함) · PNG · JPG · WebP · EXR · results.json (드래그 지원)",
+                                        )
+                                        .size(11.0)
+                                        .color(pal.muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "핵심 팁: Alt+드래그 수동 마킹 추가 · Ctrl+드래그 다중 선택 · O(마킹) / 테두리 / T(원문) / H(집중)",
+                                        )
+                                        .size(11.0)
+                                        .color(pal.text),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(ADVISORY_NOTICE)
+                                            .size(10.5)
+                                            .color(pal.review),
+                                    );
+                                });
+                            });
                     }
                     if open_clicked {
                         self.pick_and_open_drawing(ui.ctx());
+                    } else if open_json_clicked {
+                        self.pick_and_open_json(ui.ctx());
+                    } else if open_help_clicked {
+                        self.open_help_modal(HelpTab::QuickStart);
                     }
                     return;
                 }
@@ -9256,6 +9672,68 @@ impl FastOcrApp {
                         }
                     }
                 }
+
+                // Helpful non-blocking banner when a drawing is loaded but not yet marked
+                let is_unmarked_ready = !self.is_busy()
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| !s.is_marked && s.has_clean_base_images);
+                if is_unmarked_ready && self.right_panel_tab != RightPanelTab::Numbering {
+                    let mut quick_start_marking = false;
+                    let mut quick_open_help = false;
+                    let banner_w = (avail_rect.width() - 40.0).clamp(320.0, 580.0);
+                    let banner_pos =
+                        Pos2::new(avail_rect.center().x - banner_w * 0.5, avail_rect.min.y + 12.0);
+                    Area::new(Id::unique("unmarked_guide_banner"))
+                        .order(Order::Foreground)
+                        .fixed_pos(banner_pos)
+                        .show(ui.ctx(), |ui| {
+                            Frame::NONE
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.5, pal.accent))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(12, 7))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(banner_w);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "2단계 준비 완료 — 우측 공통공차·제외영역 확인 후 마킹을 시작하세요",
+                                            )
+                                            .size(11.5)
+                                            .color(pal.text),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .small_button("? 가이드")
+                                                .on_hover_text(
+                                                    "처음 사용 가이드 및 기능 설명 열기 (F1)",
+                                                )
+                                                .clicked()
+                                            {
+                                                quick_open_help = true;
+                                            }
+                                            let start_btn = Button::new(
+                                                RichText::new("마킹 시작 (F5)")
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(pal.accent_text),
+                                            )
+                                            .fill(pal.accent);
+                                            if ui.add(start_btn).clicked() {
+                                                quick_start_marking = true;
+                                            }
+                                        });
+                                    });
+                                });
+                        });
+                    if quick_start_marking {
+                        self.start_marking(ui.ctx());
+                    } else if quick_open_help {
+                        self.open_help_modal(HelpTab::QuickStart);
+                    }
+                }
             });
     }
 
@@ -9370,6 +9848,13 @@ impl FastOcrApp {
                                     .strong()
                                     .size(12.0),
                             );
+                            ui.label(
+                                RichText::new(
+                                    "종이 출력 시 배지가 작게 보이지 않도록 기본 200%로 설정되어 있습니다. 필요에 따라 50~500%로 조절하세요.",
+                                )
+                                .size(11.0)
+                                .color(pal.muted),
+                            );
                             let mut print_pct = self.print_marking_scale * 100.0;
                             ui.add(
                                 Slider::new(
@@ -9428,6 +9913,9 @@ impl FastOcrApp {
                                 .checkbox(
                                     &mut outline_only,
                                     "계측기 배경 없이 테두리만 표시",
+                                )
+                                .on_hover_text(
+                                    "도면선 가림을 줄이기 위해 배지 배경을 투명하게 두고 색상 테두리와 글자만 인쇄합니다",
                                 )
                                 .changed()
                             {
@@ -9525,81 +10013,84 @@ impl FastOcrApp {
 
         if self.show_help_modal {
             let mut open = self.show_help_modal;
-            egui::Window::new("단축키 안내")
+            let mut close_clicked = false;
+            egui::Window::new("MetroMark AI 사용 가이드 · 도움말")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .default_width(680.0)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new(format!("MetroMark AI v{VERSION} · Windows Portable"))
-                            .strong(),
+                        RichText::new(format!(
+                            "MetroMark AI v{VERSION} · 사내 오프라인 도면 계측기 워크스테이션"
+                        ))
+                        .strong()
+                        .size(13.5),
                     );
                     ui.label(
-                        RichText::new("상단 메뉴/도구 모음 · 중앙 도면 캔버스 · 우측 치수 패널")
-                            .size(12.0)
-                            .color(pal.muted),
+                        RichText::new(
+                            "처음 사용하는 작업자도 순서대로 따라 하며 기능과 단축키를 익힐 수 있는 안내서입니다.",
+                        )
+                        .size(11.5)
+                        .color(pal.muted),
                     );
-                    ui.separator();
-                    Grid::new("shortcut_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 5.0])
-                        .show(ui, |ui| {
-                            for (key, desc) in [
-                                ("Ctrl + O", "도면(TIFF/PDF/이미지/EXR) 열기"),
-                                ("Ctrl + S", "PNG / CSV / JSON 내보내기"),
-                                ("Ctrl + P", "도면 인쇄"),
-                                ("Ctrl + ,", "환경 설정 열기"),
-                                ("F5", "계측기 마킹 시작 / 다시 마킹"),
-                                ("F1", "단축키 안내 열기"),
-                                ("N 또는 Space", "다음 검토 필요(NeedsReview) 항목 이동"),
-                                ("Enter", "선택 항목 확정(Confirmed)"),
-                                ("↑ / ↓", "우측 목록에서 이전/다음 치수 선택"),
-                                ("← / →", "이전/다음 도면 페이지 이동"),
-                                ("F", "선택 치수로 도면 중심 확대"),
-                                ("H", "선택 치수 집중 강조(주변 어둡게) 전환"),
-                                ("T", "도면 배지에 인식 원문 함께 표시 전환"),
-                                ("O", "도면 위 마킹/배지 표시 전환"),
-                                ("클릭 / Ctrl+클릭", "도면 마킹 선택 / 다중 토글"),
-                                ("Ctrl + 드래그", "도면 영역 다중 선택 (+Shift 추가)"),
-                                ("Alt + 드래그", "도면 영역 지정해 수동 마킹 추가 (단건 OCR)"),
-                                ("Delete / Backspace", "선택된 마킹 즉시 삭제 (팝업 없음)"),
-                                ("Ctrl + Z", "마지막 마킹 삭제/수정 되돌리기 (롤백)"),
-                                (
-                                    "마우스 휠 / 드래그 / 0",
-                                    "줌(1~50% 조절, 기본 25%) / 팬 / 화면 맞춤",
-                                ),
-                            ] {
-                                ui.label(RichText::new(key).strong().monospace().color(pal.accent));
-                                ui.label(desc);
-                                ui.end_row();
+                    ui.add_space(6.0);
+                    ui.columns(4, |cols| {
+                        for (idx, tab) in HelpTab::all().into_iter().enumerate() {
+                            let active = self.help_tab == tab;
+                            let btn = Button::new(RichText::new(tab.title()).strong().size(12.0).color(
+                                if active {
+                                    pal.accent
+                                } else {
+                                    pal.text
+                                },
+                            ))
+                            .fill(if active {
+                                pal.accent_bg
+                            } else {
+                                pal.surface_subtle
+                            })
+                            .stroke(Stroke::new(
+                                if active { 1.5 } else { 1.0 },
+                                if active { pal.accent } else { pal.border },
+                            ))
+                            .min_size(Vec2::new(cols[idx].available_width(), 28.0));
+                            if cols[idx].add(btn).clicked() {
+                                self.help_tab = tab;
                             }
-                            let gauge_hint: Vec<String> = self
-                                .configured_gauge_list()
-                                .into_iter()
-                                .filter_map(|g| {
-                                    self.gauge_shortcuts.get(&g).map(|ch| format!("{ch}={g}"))
-                                })
-                                .collect();
-                            if !gauge_hint.is_empty() {
-                                ui.label(
-                                    RichText::new("계측기 단축키")
-                                        .strong()
-                                        .monospace()
-                                        .color(pal.accent),
-                                );
-                                ui.label(gauge_hint.join(" · "));
-                                ui.end_row();
+                        }
+                    });
+                    ui.separator();
+
+                    ScrollArea::vertical()
+                        .id_salt("help_modal_scroll")
+                        .max_height(420.0)
+                        .show(ui, |ui| match self.help_tab {
+                            HelpTab::QuickStart => self.render_help_quick_start(ui, pal),
+                            HelpTab::Features => self.render_help_features(ui, pal),
+                            HelpTab::GaugesAndStatus => self.render_help_gauges(ui, pal),
+                            HelpTab::Shortcuts => self.render_help_shortcuts(ui, pal),
+                        });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(ADVISORY_NOTICE)
+                                .strong()
+                                .size(11.0)
+                                .color(pal.review),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("닫기 (Esc)").clicked() {
+                                close_clicked = true;
                             }
                         });
-                    ui.separator();
-                    ui.label(
-                        RichText::new(ADVISORY_NOTICE)
-                            .strong()
-                            .size(11.5)
-                            .color(pal.review),
-                    );
+                    });
                 });
+            if close_clicked || !self.show_help_modal {
+                open = false;
+            }
             self.show_help_modal = open;
         }
 
@@ -9760,6 +10251,341 @@ impl FastOcrApp {
         }
 
         self.update.render_modal(ctx, pal);
+    }
+
+    fn render_help_quick_start(&self, ui: &mut Ui, pal: Palette) {
+        for (step, title, action, tip) in [
+            (
+                "STEP 1",
+                "도면 파일 열기",
+                "상단 '열기(Ctrl+O)'를 누르거나 TIFF · 다중 페이지 PDF · PNG · JPG · EXR 파일을 창으로 끌어다 놓으세요. 이전 작업 파일(results.json)도 바로 이어 열 수 있습니다.",
+                "팁: PDF에 암호가 걸려 있으면 암호 입력 창이 자동으로 열립니다.",
+            ),
+            (
+                "STEP 2",
+                "공통공차 · 제외 영역 확인 후 자동 마킹 (F5)",
+                "우측 패널 상단에서 도면 표제란의 '공통공차(예: ±0.5)'를 확인하고, 표제란/주기란 등 OCR에서 뺄 영역이 있으면 '미인식 마킹 영역'을 지정한 뒤 '마킹 시작(F5)'을 누르세요.",
+                "팁: 사내 PC 오프라인 엔진만 사용하므로 도면이 외부로 전송되지 않습니다.",
+            ),
+            (
+                "STEP 3",
+                "검토 필요 항목 대조 · 수정 · 확정 (N / Enter)",
+                "'다음 검토(N)' 버튼을 누르면 확인이 필요한 치수로 도면이 자동 확대됩니다. 우측 확대 미리보기(루페)와 원문(ocr_source)을 보며 계측기를 고른 뒤 Enter로 확정하세요.",
+                "팁: 빠진 치수는 Alt+드래그로 즉시 추가하고, 불필요한 마킹은 Del 키로 팝업 없이 지울 수 있습니다.",
+            ),
+            (
+                "STEP 4",
+                "내보내기(Ctrl+S) · 인쇄(Ctrl+P) · 넘버링",
+                "'내보내기'로 오버레이 PNG · CSV 검사표 · results.json을 저장하고, '인쇄'에서 2배(200%) 배지 크기와 테두리 전용 모드로 출력하세요. 저장 후 '넘버링' 탭에서 검사 순번을 매길 수 있습니다.",
+                "팁: 넘버링 탭에서는 Shift+클릭으로 배경 없는 순번을 찍고 그룹 색상·테두리를 일괄 적용합니다.",
+            ),
+        ] {
+            Frame::NONE
+                .fill(pal.surface_subtle)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        Frame::NONE
+                            .fill(pal.accent)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(step)
+                                        .strong()
+                                        .size(10.5)
+                                        .color(pal.accent_text),
+                                );
+                            });
+                        ui.label(RichText::new(title).strong().size(13.0).color(pal.text));
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(action).size(11.5).color(pal.text));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(tip).size(11.0).color(pal.accent));
+                });
+            ui.add_space(6.0);
+        }
+
+        Frame::NONE
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("자주 묻는 질문").strong().size(12.5).color(pal.text));
+                ui.add_space(4.0);
+                for (q, a) in [
+                    (
+                        "Q. 표제란이나 주기란 글자까지 자꾸 마킹됩니다.",
+                        "우측 '미인식 마킹 영역'에서 '표제란(우하)' 또는 '+ 영역 추가'를 누른 뒤 '영역 내 마킹 제거'를 클릭하세요. '기본 위치/크기 저장'을 켜두면 다음 도면에도 자동 적용됩니다.",
+                    ),
+                    (
+                        "Q. AI가 놓친 치수를 수동으로 추가하고 싶습니다.",
+                        "도면 위에서 Alt 키를 누른 채 치수 영역을 드래그하면 해당 부분만 즉시 단건 OCR로 판독해 새 마킹을 추가합니다.",
+                    ),
+                    (
+                        "Q. 인쇄했을 때 계측기 글자가 너무 작거나 도면선을 가립니다.",
+                        "인쇄(Ctrl+P) 창에서 '인쇄 계측기 표시 크기'(기본 200%, 50~500%)를 키우거나, '계측기 배경 없이 테두리만 표시'(상단 '테두리' 버튼 동일)를 켜고 인쇄하세요.",
+                    ),
+                ] {
+                    ui.label(RichText::new(q).strong().size(11.5).color(pal.text));
+                    ui.label(RichText::new(a).size(11.0).color(pal.muted));
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
+    fn render_help_features(&self, ui: &mut Ui, pal: Palette) {
+        for (section, rows) in [
+            (
+                "상단 보기 전환 버튼",
+                vec![
+                    (
+                        "마킹 (O)",
+                        "도면 위에 표시된 모든 계측기 배지와 지시선을 한 번에 숨기거나 다시 표시해 원도면만 대조할 때 사용합니다.",
+                    ),
+                    (
+                        "테두리",
+                        "계측기 배지의 불투명 배경을 빼고 색상 테두리와 글자만 그립니다. 도면선·글자 가림을 줄이며 내보내기 PNG·인쇄에도 동일 적용됩니다.",
+                    ),
+                    (
+                        "원문 (T)",
+                        "배지 안에 계측기 이름과 OCR 인식 원문을 나란히 표시합니다(예: M.M | 57±0.02).",
+                    ),
+                    (
+                        "집중 (H)",
+                        "현재 선택한 치수와 배지만 밝게 남기고 나머지 영역을 어둡게 눌러 대형 도면에서 위치를 즉시 식별합니다.",
+                    ),
+                ],
+            ),
+            (
+                "확대 · 감도 · 배지 크기 조절",
+                vec![
+                    (
+                        "휠 (1~50%)",
+                        "마우스 휠 한 칸당 확대·축소 비율(기본 25%)을 조절합니다. '설정 → 화면 · 마킹 옵션'에서 기본값으로 저장할 수 있습니다.",
+                    ),
+                    (
+                        "선택확대 (25~400%)",
+                        "우측 목록 또는 도면 배지 클릭 시 자동으로 확대되는 목표 배율(기본 150%)과 우측 확대 미리보기 범위를 조절합니다.",
+                    ),
+                    (
+                        "마킹크기 (50~250%)",
+                        "화면·PNG 내보내기에 표시되는 배지와 글자, 지시선 크기를 조절합니다. 인쇄 전용 크기는 인쇄 창(기본 200%, 50~500%)에서 별도 조절합니다.",
+                    ),
+                ],
+            ),
+            (
+                "우측 3개 작업 탭",
+                vec![
+                    (
+                        "치수·계측기 탭",
+                        "공통공차 설정, 미인식 마킹 영역 관리, 상태 필터(전체/검토/자동/확정), 표시 계측기 선택, 선택 항목 편집기 및 실시간 확대 미리보기(루페)를 제공합니다.",
+                    ),
+                    (
+                        "넘버링 탭",
+                        "저장 후 또는 직접 전환해 확정 칸의 검사 순번을 매깁니다. 좌/상단 순차 생성, Shift+클릭 직접 추가, 그룹 색상·테두리, 중복(빨강)·누락 검증을 지원합니다.",
+                    ),
+                    (
+                        "페이지 탭",
+                        "다중 페이지 TIFF/PDF 도면의 각 쪽 썸네일과 페이지별 검토 진행 상태를 확인하고 즉시 전환합니다.",
+                    ),
+                ],
+            ),
+            (
+                "편집 · 규칙 승인 · 업데이트",
+                vec![
+                    (
+                        "다중 선택 / 즉시 삭제",
+                        "Ctrl+드래그(또는 Ctrl+클릭)로 여러 마킹을 골라 계측기를 한 번에 바꾸거나 Delete/Backspace로 즉시 삭제할 수 있습니다. 실수는 Ctrl+Z로 되돌립니다.",
+                    ),
+                    (
+                        "자가 학습 · 규칙 승인",
+                        "자가 학습은 기본 OFF입니다. 판정 규칙(YAML) 변경은 '설정 → 판정 규칙 → 품질 승인 검토'에서 전후 비교·사유 기록 후 공식 반영됩니다.",
+                    ),
+                    (
+                        "온라인 업데이트 알림",
+                        "온라인 빌드에서 새 GitHub 릴리스가 있으면 상단 메뉴·도구모음에 주황색 알림이 표시됩니다. 기본 방산 빌드는 외부 통신 없이 완전 오프라인으로 동작합니다.",
+                    ),
+                ],
+            ),
+        ] {
+            Frame::NONE
+                .fill(pal.surface_subtle)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(section).strong().size(12.5).color(pal.accent));
+                    ui.add_space(4.0);
+                    for (name, desc) in rows {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("• {name}:"))
+                                    .strong()
+                                    .size(11.5)
+                                    .color(pal.text),
+                            );
+                            ui.label(RichText::new(desc).size(11.5).color(pal.muted));
+                        });
+                    }
+                });
+            ui.add_space(6.0);
+        }
+    }
+
+    fn render_help_gauges(&self, ui: &mut Ui, pal: Palette) {
+        Frame::NONE
+            .fill(pal.surface_subtle)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("검토 상태 색상 안내").strong().size(12.5).color(pal.text));
+                ui.add_space(6.0);
+                for (label, col, bg, desc) in [
+                    (
+                        "자동 (Auto)",
+                        pal.auto,
+                        pal.auto_bg,
+                        "치수와 공차가 명확히 판독되어 사내 YAML 규칙에 따라 계측기가 자동 배정된 상태입니다. 확인 후 '확정' 또는 '쪽 확정'으로 마무리하세요.",
+                    ),
+                    (
+                        "검토 필요 (NeedsReview)",
+                        pal.review,
+                        pal.review_bg,
+                        "기하공차 프레임, 나사, 복구/보정 치수(6↔9 등), 또는 인식 신뢰도/픽셀 점검이 필요한 항목입니다. 원도면과 보정 전 OCR(ocr_source)을 꼭 대조해 확인하세요.",
+                    ),
+                    (
+                        "확정 (Confirmed)",
+                        pal.confirmed,
+                        pal.confirmed_bg,
+                        "작업자가 확인·수정을 마쳐 최종 승인한 상태입니다. 규칙 파일을 다시 적용해도 확정·수동 수정 항목은 보존됩니다.",
+                    ),
+                ] {
+                    Frame::NONE
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, col))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(label).strong().size(12.0).color(col));
+                            ui.label(RichText::new(desc).size(11.0).color(pal.text));
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+
+        ui.add_space(8.0);
+        Frame::NONE
+            .fill(pal.surface_subtle)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("계측기 6종 기본 판정 안내").strong().size(12.5).color(pal.text));
+                ui.label(
+                    RichText::new("실제 자동 판정 기준은 현재 불러온 config/gauge_rules.yaml 규칙을 따릅니다.")
+                        .size(11.0)
+                        .color(pal.muted),
+                );
+                ui.add_space(6.0);
+                for (code, title, desc) in [
+                    ("M.M", "마이크로미터 (정밀 ±0.03 이하 등)", "정밀 공차 일반 치수에 우선 추천됩니다."),
+                    ("V.C", "버니어 캘리퍼스 (일반 ±0.03~2.0 등)", "표준 길이·폭·지름 등 범용 치수에 추천됩니다."),
+                    ("3차원", "3차원 측정기 (기하공차·각도·복합 정밀)", "위치도·직각도·진직도·동심도 등 기하공차 및 보호 치수에서 항상 선택 가능합니다."),
+                    ("R.G", "반지름 게이지 (R 치수)", "도면의 R 표기(필렛·라운딩) 치수에 추천됩니다."),
+                    ("C.G", "모따기 게이지 (C 치수)", "도면의 C 표기(모따기) 치수에 추천됩니다."),
+                    ("줄자", "줄자 (±2.0 초과 대치수)", "자동 배정은 공차 ±2.0 이상 일반 치수로 제한되지만, 작업자가 직접 선택하면 모든 치수에서 수동 지정·확정할 수 있습니다."),
+                ] {
+                    let g_col = pal.gauge_color(Some(code));
+                    let g_bg = pal.gauge_soft_bg(Some(code));
+                    ui.horizontal_wrapped(|ui| {
+                        Frame::NONE
+                            .fill(g_bg)
+                            .stroke(Stroke::new(1.0, g_col))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(code).strong().size(11.5).color(g_col));
+                            });
+                        ui.label(RichText::new(title).strong().size(11.5).color(pal.text));
+                        ui.label(RichText::new(format!("— {desc}")).size(11.0).color(pal.muted));
+                    });
+                    ui.add_space(3.0);
+                }
+            });
+    }
+
+    fn render_help_shortcuts(&self, ui: &mut Ui, pal: Palette) {
+        Grid::new("shortcut_grid")
+            .num_columns(2)
+            .spacing([18.0, 6.0])
+            .show(ui, |ui| {
+                for (key, desc) in [
+                    ("Ctrl + O", "도면(TIFF/PDF/이미지/EXR) 열기"),
+                    (
+                        "Ctrl + S",
+                        "PNG / CSV / JSON 내보내기 (넘버링 탭에서는 넘버링 저장)",
+                    ),
+                    ("Ctrl + P", "도면 인쇄 창 열기"),
+                    ("Ctrl + ,", "환경 설정 열기"),
+                    ("F5", "계측기 마킹 시작 / 다시 마킹"),
+                    ("F1", "MetroMark AI 사용 가이드 · 도움말 열기"),
+                    ("N 또는 Space", "다음 검토 필요(NeedsReview) 항목 이동"),
+                    ("Enter", "선택 항목 확정(Confirmed)"),
+                    ("↑ / ↓", "우측 목록에서 이전/다음 치수 선택"),
+                    ("← / →", "이전/다음 도면 페이지 이동"),
+                    ("F", "선택 치수로 도면 중심 확대"),
+                    ("H", "선택 치수 집중 강조(주변 어둡게) 전환"),
+                    ("T", "도면 배지에 인식 원문 함께 표시 전환"),
+                    ("O", "도면 위 마킹/배지 표시 전환"),
+                    ("클릭 / Ctrl+클릭", "도면 마킹 선택 / 다중 토글"),
+                    ("Ctrl + 드래그", "도면 영역 다중 선택 (+Shift 추가)"),
+                    ("Alt + 드래그", "도면 영역 지정해 수동 마킹 추가 (단건 OCR)"),
+                    (
+                        "Shift + 클릭 (넘버링)",
+                        "배경 없는 순수 숫자 넘버링 즉시 추가",
+                    ),
+                    (
+                        "Delete / Backspace",
+                        "선택된 마킹 또는 넘버링 즉시 삭제 (팝업 없음)",
+                    ),
+                    ("Ctrl + Z", "마지막 마킹/넘버링 삭제·수정 되돌리기"),
+                    (
+                        "마우스 휠 / 드래그 / 0",
+                        "줌(1~50% 조절, 기본 25%) / 팬 / 화면 맞춤",
+                    ),
+                ] {
+                    ui.label(RichText::new(key).strong().monospace().color(pal.accent));
+                    ui.label(desc);
+                    ui.end_row();
+                }
+                let gauge_hint: Vec<String> = self
+                    .configured_gauge_list()
+                    .into_iter()
+                    .filter_map(|g| self.gauge_shortcuts.get(&g).map(|ch| format!("{ch}={g}")))
+                    .collect();
+                if !gauge_hint.is_empty() {
+                    ui.label(
+                        RichText::new("계측기 단축키")
+                            .strong()
+                            .monospace()
+                            .color(pal.accent),
+                    );
+                    ui.label(gauge_hint.join(" · "));
+                    ui.end_row();
+                }
+            });
     }
 }
 
@@ -11470,5 +12296,38 @@ mod tests {
         assert!(script.contains("ShowPhotoPrintingWizard"));
         assert!(script.contains("InvokeVerb('print')"));
         assert!(script.contains("Start-Process -FilePath"));
+    }
+
+    #[test]
+    fn help_tabs_cover_beginner_guide_and_default_by_state() {
+        let tabs = HelpTab::all();
+        assert_eq!(tabs.len(), 4);
+        assert_eq!(tabs[0], HelpTab::QuickStart);
+        assert_eq!(tabs[1], HelpTab::Features);
+        assert_eq!(tabs[2], HelpTab::GaugesAndStatus);
+        assert_eq!(tabs[3], HelpTab::Shortcuts);
+        for t in tabs {
+            assert!(!t.title().is_empty());
+        }
+        assert_eq!(
+            default_help_tab_for_state(false, false),
+            HelpTab::QuickStart
+        );
+        assert_eq!(default_help_tab_for_state(true, false), HelpTab::QuickStart);
+        assert_eq!(default_help_tab_for_state(true, true), HelpTab::Features);
+    }
+
+    #[test]
+    fn workflow_step_hint_guides_each_stage() {
+        assert!(
+            workflow_step_hint(false, false, 0, 0, RightPanelTab::Dimensions).contains("1단계")
+        );
+        assert!(workflow_step_hint(true, false, 0, 0, RightPanelTab::Dimensions).contains("2단계"));
+        assert!(workflow_step_hint(true, true, 3, 10, RightPanelTab::Dimensions).contains("3단계"));
+        assert!(workflow_step_hint(true, true, 0, 10, RightPanelTab::Dimensions).contains("4단계"));
+        assert!(
+            workflow_step_hint(true, true, 0, 0, RightPanelTab::Dimensions).contains("Alt+드래그")
+        );
+        assert!(workflow_step_hint(true, true, 0, 10, RightPanelTab::Numbering).contains("넘버링"));
     }
 }
