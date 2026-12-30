@@ -130,8 +130,8 @@ pub fn download_verified_release_zip(
     release: &ReleaseInfo,
     dest_dir: &Path,
 ) -> Result<VerifiedReleaseZip, UpdateError> {
-    let zip_asset = release.windows_zip_asset().ok_or_else(|| {
-        UpdateError::MissingReleaseAsset("fastocr-vX.Y.Z-windows-x64.zip".to_owned())
+    let zip_asset = release.windows_online_zip_asset().ok_or_else(|| {
+        UpdateError::MissingReleaseAsset("fastocr-vX.Y.Z-windows-x64-online.zip".to_owned())
     })?;
     let checksum_asset = release
         .checksum_asset()

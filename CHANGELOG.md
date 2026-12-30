@@ -2,6 +2,12 @@
 
 모든 주요 변경 사항은 마일스톤 단위로 기록한다. 자동 계측기 추천은 참고용이며 최종 확정은 검사 담당자 승인을 필요로 한다.
 
+## [0.2.33] - 2026-12-31
+
+- 포터블 배포본(`Fast-OCR.exe`)의 인앱 온라인 업데이트가 동작하도록 `apply_offline_bundle`에서 `Fast-OCR.exe`를 직접 교체하고, 이전 실행 시 남은 `.fastocr-update-backup-*` 백업 폴더를 정리하도록 수정했다(`cleanup_stale_backups`).
+- GitHub Releases 자산 선택 시 `online-update` 빌드가 `fastocr-v{버전}-windows-x64-online.zip`을 우선 사용하고 구버전 릴리스에서는 기본 Windows ZIP으로 폴백하도록 개선했다(`windows_online_zip_asset`).
+- [scripts/build-dist.ps1](scripts/build-dist.ps1), [scripts/build-portable.ps1](scripts/build-portable.ps1), [릴리스 워크플로](.github/workflows/release.yml)에 선택형 `-OnlineUpdate` 빌드를 추가해 기본 에어갭 번들과 함께 온라인 업데이트 활성(`-online`) 배포본을 병행 생성하도록 구성했다.
+
 ## [0.2.32] - 2026-12-31
 
 - Windows 인쇄 대화상자 실행 오류를 수정했다(`Start-Process -LiteralPath` 제거 후 `WIA.CommonDialog` 사진 인쇄 마법사를 기본 호출하고 `Shell.Application` `print` 동사와 `Start-Process -FilePath`로 순차 폴백하며 백그라운드 실행 결과를 보고).

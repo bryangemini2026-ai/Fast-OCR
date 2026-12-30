@@ -157,3 +157,55 @@ fn online_update_feature_validates_https_only() {
         Err(UpdateError::InvalidOnlineUrl(_))
     ));
 }
+
+#[test]
+fn portable_install_updates_fast_ocr_exe_in_place_and_cleans_stale_backups() {
+    let dir = fresh_temp_dir("portable");
+    let bundle = dir.join("bundle");
+    let target = dir.join("portable");
+    fs::create_dir_all(bundle.join("config")).unwrap();
+    fs::create_dir_all(target.join("config")).unwrap();
+
+    fs::write(bundle.join("fastocr.exe"), b"cli-new").unwrap();
+    fs::write(bundle.join("fastocr-gui.exe"), b"gui-new").unwrap();
+    fs::write(
+        bundle.join("config/gauge_rules.yaml"),
+        b"version: 1\n# new template\n",
+    )
+    .unwrap();
+    let files = ["config/gauge_rules.yaml", "fastocr-gui.exe", "fastocr.exe"];
+    let mut manifest = String::new();
+    for rel in files {
+        let hash = sha256_file(&bundle.join(rel)).unwrap();
+        manifest.push_str(&format!("{hash}  {rel}\n"));
+    }
+    fs::write(bundle.join(MANIFEST_FILE), manifest).unwrap();
+
+    // Portable layout ships Fast-OCR.exe instead of fastocr-gui.exe and may have an old backup folder.
+    fs::write(target.join("Fast-OCR.exe"), b"gui-old").unwrap();
+    fs::write(target.join("fastocr.exe"), b"cli-old").unwrap();
+    fs::write(
+        target.join("config/gauge_rules.yaml"),
+        b"version: 1\n# site rules\n",
+    )
+    .unwrap();
+    let stale = target.join(".fastocr-update-backup-999999-0");
+    fs::create_dir_all(&stale).unwrap();
+    fs::write(stale.join("0.bak"), b"stale").unwrap();
+
+    let report = apply_offline_bundle(&bundle, &target, &ApplyOptions::default()).unwrap();
+    assert_eq!(fs::read(target.join("Fast-OCR.exe")).unwrap(), b"gui-new");
+    assert_eq!(fs::read(target.join("fastocr.exe")).unwrap(), b"cli-new");
+    assert!(!target.join("fastocr-gui.exe").exists());
+    assert!(!stale.exists());
+    assert!(report.updated_files.iter().any(|p| p == "Fast-OCR.exe"));
+    assert_eq!(report.preserved_configs, vec!["config/gauge_rules.yaml"]);
+    assert!(
+        fs::read_to_string(target.join("config/gauge_rules.yaml"))
+            .unwrap()
+            .contains("# site rules")
+    );
+    assert!(target.join("config/gauge_rules.yaml.new").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}

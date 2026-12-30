@@ -1,7 +1,8 @@
 param(
     [string]$Version = '',
     [string]$OutRoot = '.\dist',
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$OnlineUpdate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,7 +24,15 @@ Push-Location $repoRoot
 try {
     if (-not $SkipBuild) {
         $env:CARGO_NET_OFFLINE = 'true'
-        & cargo +stable build --release --frozen -p fastocr-cli --bin fastocr -p fastocr-gui --bin fastocr-gui
+        $buildArgs = @(
+            '+stable', 'build', '--release', '--frozen',
+            '-p', 'fastocr-cli', '--bin', 'fastocr',
+            '-p', 'fastocr-gui', '--bin', 'fastocr-gui'
+        )
+        if ($OnlineUpdate) {
+            $buildArgs += @('--features', 'online-update')
+        }
+        & cargo @buildArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Release build failed with exit code $LASTEXITCODE"
         }
@@ -39,7 +48,8 @@ try {
     New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
     $resolvedOut = (Resolve-Path -LiteralPath $OutRoot).Path
 
-    $bundleName = "fastocr-v$Version-windows-x64"
+    $bundleSuffix = if ($OnlineUpdate) { '-online' } else { '' }
+    $bundleName = "fastocr-v$Version-windows-x64$bundleSuffix"
     $bundleDir = Join-Path $resolvedOut $bundleName
     $zipName = "$bundleName.zip"
     $zipPath = Join-Path $resolvedOut $zipName
@@ -84,8 +94,14 @@ try {
 
     Compress-Archive -LiteralPath $bundleDir -DestinationPath $zipPath -Force
     $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+    $rootManifestLines = Get-ChildItem -LiteralPath $resolvedOut -File -Filter "fastocr-v$Version-windows-x64*.zip" |
+        Sort-Object Name |
+        ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+        }
     $rootManifestPath = Join-Path $resolvedOut 'SHA256SUMS.txt'
-    [System.IO.File]::WriteAllLines($rootManifestPath, @("$zipHash  $zipName"), $utf8NoBom)
+    [System.IO.File]::WriteAllLines($rootManifestPath, $rootManifestLines, $utf8NoBom)
 
     Write-Host "Bundle: $bundleDir"
     Write-Host "Zip:    $zipPath"
