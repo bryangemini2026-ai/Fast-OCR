@@ -468,7 +468,14 @@ fn search_cell(
         return None;
     }
 
-    let pad = 4_u32.max(((bw.min(bh) as f32) * 0.50).round() as u32);
+    // Last resort for skewed feature-control frames only. The caller also
+    // verifies the closed, inked symbol compartment alongside this cell.
+    let skew = margin_half_heights == Some(5);
+    let pad = if skew {
+        bh
+    } else {
+        4_u32.max(((bw.min(bh) as f32) * 0.50).round() as u32)
+    };
     let xpad = margin_half_heights.map_or(pad, |m| bh.saturating_mul(m) / 2);
     let cx0 = x0.saturating_sub(xpad);
     let cy0 = y0.saturating_sub(pad);
@@ -487,6 +494,11 @@ fn search_cell(
         }
     }
 
+    let drift = if skew {
+        (bh as usize / 16).clamp(2, 5)
+    } else {
+        1
+    };
     let row_stride = cw + 1;
     let col_stride = ch + 1;
     let mut h_prefix = vec![0_u32; ch * row_stride];
@@ -495,8 +507,8 @@ fn search_cell(
         let mut h_acc = 0_u32;
         let mut d_acc = 0_u32;
         for x in 0..cw {
-            let y_lo = y.saturating_sub(1);
-            let y_hi = (y + 1).min(ch - 1);
+            let y_lo = y.saturating_sub(drift);
+            let y_hi = (y + drift).min(ch - 1);
             let h_on = (y_lo..=y_hi).any(|yy| dark[yy * cw + x]);
             if h_on {
                 h_acc += 1;
@@ -513,8 +525,8 @@ fn search_cell(
     for x in 0..cw {
         let mut v_acc = 0_u32;
         for y in 0..ch {
-            let x_lo = x.saturating_sub(1);
-            let x_hi = (x + 1).min(cw - 1);
+            let x_lo = x.saturating_sub(drift);
+            let x_hi = (x + drift).min(cw - 1);
             let v_on = (x_lo..=x_hi).any(|xx| dark[y * cw + xx]);
             if v_on {
                 v_acc += 1;
@@ -570,13 +582,17 @@ fn search_cell(
     }
 
     let min_fh = ((bh as f32 * 0.45).round() as usize).max(10);
-    let max_fh = if wide {
+    let max_fh = if skew {
+        bh as usize * 5 / 2
+    } else if wide {
         bh as usize * 2
     } else {
         ((bh as f32 * 1.65).round() as usize).max(min_fh)
     };
     let min_fw = ((bw as f32 * 0.50).round() as usize).max(10);
-    let max_fw = if wide {
+    let max_fw = if skew {
+        bw_us * 4
+    } else if wide {
         bw_us * 3
     } else {
         ((bw as f32 * 1.65).round() as usize).max(min_fw)

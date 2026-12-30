@@ -1,6 +1,8 @@
 # Fast-OCR
 
-## v0.2.30 원본과 스캔본 판독
+## v0.2.31 원본과 스캔본 판독
+
+양측공차의 공칭값이 한 자리로 읽혀도 앞에 두 글자의 획이 보이면 원도면에서 재판독하고 검토를 요청한다. 기울어진 지름 기호와 인접 숫자의 방향을 이용해 검출에서 빠진 치수도 찾는다. 기울어진 공차 프레임은 기호 칸과 수치 칸의 경계가 확인돼야 기하공차로 처리한다.
 
 세로로 쓴 두 자리 치수의 잘린 획을 확인하고, 같은 공차 프레임의 기호와 수치를 한 항목으로 처리한다. 화살촉 일부가 숫자로 읽히면 주변의 치수선을 확인한다.
 
@@ -18,7 +20,7 @@
 
 ## Windows 포터블 데스크톱 앱 (`Fast-OCR.exe`)
 
-[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.2.30-win64/`)와 ZIP을 생성한다.
+[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `Fast-OCR.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/Fast-OCR-Portable-v0.2.31-win64/`)와 ZIP을 생성한다.
 
 - **포함 구성**: `Fast-OCR.exe`(GUI), `fastocr.exe`(CLI), `config/gauge_rules.yaml`, SHA-256 검증된 `assets/`(PP-OCRv6/v5 모델·사전·`onnxruntime.dll`), `사용설명서.txt`, `THIRD_PARTY_LICENSES.md`, `SHA256SUMS.txt`.
 - **주요 GUI 기능**: 좌측 단일 사이드바(모든 메뉴·줌/페이지/표시 제어·`▶ 계측기 마킹 시작`·`검토`/`페이지`/`설정` 탭·확대 미리보기·원클릭 계측기/상태 편집) + 우측 100% 도면 작업 캔버스(스캔선 및 실시간 팝인 마킹 애니메이션·선택 영역 집중 강조 `H`·겹침 방지 배지·원문 병기 `T`), 드래그 앤 드롭(또는 탐색기에서 `Fast-OCR.exe`로 도면 끌어다 놓기), `다음 검토 항목(N)`, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.

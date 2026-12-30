@@ -2,7 +2,7 @@
 use super::*;
 use crate::polygon_clamped_bbox;
 
-fn leading_slash(image: &RgbImage) -> bool {
+pub(super) fn leading_slash(image: &RgbImage) -> bool {
     let (w, h) = (image.width() as usize, image.height() as usize);
     let Some((luma, t, _)) = to_luma_and_threshold(image) else {
         return false;
@@ -44,7 +44,7 @@ fn leading_slash(image: &RgbImage) -> bool {
 
 // Only change an ambiguous orientation if there is a distinct slashed
 // first glyph and exactly one closed loop in the adjacent digit.
-fn loop_after_diameter(image: &RgbImage) -> Option<char> {
+pub(super) fn loop_after_diameter(image: &RgbImage) -> Option<char> {
     let (lum, t, _) = to_luma_and_threshold(image)?;
     let (w, h) = (image.width() as usize, image.height() as usize);
     let mut glyphs = ink_components(&lum, w, h, t).into_iter().filter(|g| {
