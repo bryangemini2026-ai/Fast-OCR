@@ -26,7 +26,7 @@ Windows 기본 이미지 연결 프로그램과 무관하게 `WIA.CommonDialog` 
 
 ## Windows 포터블 데스크톱 앱 (`MetroMark-AI.exe`)
 
-[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `MetroMark-AI.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/MetroMark-AI-Portable-v0.2.34-win64/`, `-OnlineUpdate` 시 `-online`)와 ZIP을 생성한다.
+[scripts/build-portable.ps1](scripts/build-portable.ps1)는 별도 설치나 콘솔 창·환경변수 설정 없이 Windows 탐색기에서 `MetroMark-AI.exe`를 더블클릭해 바로 실행할 수 있는 포터블 폴더(`dist/MetroMark-AI-Portable-v0.2.35-win64/`, `-OnlineUpdate` 시 `-online`)와 ZIP을 생성한다.
 
 - **포함 구성**: `MetroMark-AI.exe`(GUI), `fastocr.exe`(CLI), `config/gauge_rules.yaml`, SHA-256 검증된 `assets/`(PP-OCRv6/v5 모델·사전·`onnxruntime.dll`), `사용설명서.txt`, `THIRD_PARTY_LICENSES.md`, `SHA256SUMS.txt`.
 - **주요 GUI 기능**: 좌측 단일 사이드바(모든 메뉴·줌/페이지/표시 제어·`▶ 계측기 마킹 시작`·`검토`/`페이지`/`설정` 탭·확대 미리보기·원클릭 계측기/상태 편집) + 우측 100% 도면 작업 캔버스(스캔선 및 실시간 팝인 마킹 애니메이션·선택 영역 집중 강조 `H`·겹침 방지 배지·원문 병기 `T`), 드래그 앤 드롭(또는 탐색기에서 `MetroMark-AI.exe`로 도면 끌어다 놓기), `다음 검토 항목(N)`, `Enter` 확정 및 `Ctrl+S` PNG/CSV/JSON 내보내기, 다크/라이트 테마, 미저장 종료 확인.
@@ -39,7 +39,7 @@ Windows 기본 이미지 연결 프로그램과 무관하게 `WIA.CommonDialog` 
 
 ### 인앱 업데이트 확인 (GitHub Releases)
 
-상단 메뉴 바 우측 끝에 현재 버전(`v0.2.34`)이 표시되고, 새 릴리스가 있으면 `● 업데이트 vX.Y.Z` 배지가 함께 표시된다. 버전·배지 또는 `도움말 → 업데이트 확인...`을 누르면 현재→최신 버전, 릴리스 이름·배포일·변경 사항(릴리스 노트)과 `다운로드 및 업데이트` / `릴리스 페이지 열기` / `다시 확인` 버튼이 있는 팝업이 열린다.
+상단 메뉴 바 우측 끝에 현재 버전(`v0.2.35`)이 표시되고, 새 릴리스가 있으면 `● 업데이트 vX.Y.Z` 배지가 함께 표시된다. 버전·배지 또는 `도움말 → 업데이트 확인...`을 누르면 현재→최신 버전, 릴리스 이름·배포일·변경 사항(릴리스 노트)과 `다운로드 및 업데이트` / `릴리스 페이지 열기` / `다시 확인` 버튼이 있는 팝업이 열린다.
 
 - 기본(방산 에어갭) 빌드에는 온라인 확인 코드가 컴파일되지 않는다. 팝업은 "온라인 업데이트 비활성화" 상태만 안내한다.
 - 온라인 확인을 포함해 빌드하려면 `cargo build --release -p fastocr-gui --features online-update` 또는 `.\scripts\build-portable.ps1 -OnlineUpdate` / `.\scripts\build-dist.ps1 -OnlineUpdate`를 사용한다. 앱 시작 시 백그라운드 스레드에서 GitHub Releases `/releases/latest`를 1회 조회하고, 실패(오프라인·타임아웃·Rate limit·파싱 오류)하면 조용히 무시한다.

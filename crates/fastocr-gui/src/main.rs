@@ -29,19 +29,20 @@ fn run() -> Result<()> {
         .as_deref()
         .and_then(Path::parent)
         .map(Path::to_path_buf);
-    let cwd = std::env::current_dir().ok();
-    let default_log_dir = logger::resolve_default_log_dir(exe_dir.as_deref(), cwd.as_deref());
-    let mut active_log_dir = logger::init(default_log_dir);
-    logger::install_panic_hook();
 
     let args = parse_gui_args_with_exe_dir(std::env::args_os(), exe_dir.as_deref())?;
     if args.show_help {
         println!("{}", usage_text());
         return Ok(());
     }
-    if let Some(custom_log_dir) = &args.log_dir {
-        active_log_dir = logger::init(custom_log_dir.clone());
-    }
+
+    let cwd = std::env::current_dir().ok();
+    let preferred_log_dir = args
+        .log_dir
+        .clone()
+        .unwrap_or_else(|| logger::resolve_default_log_dir(exe_dir.as_deref(), cwd.as_deref()));
+    let active_log_dir = logger::init(preferred_log_dir);
+    logger::install_panic_hook();
 
     if std::env::var_os("ORT_DISABLE_TELEMETRY").is_none() {
         // SAFETY: Called once during single-threaded startup before spawning workers or ORT sessions.

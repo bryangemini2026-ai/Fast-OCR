@@ -156,3 +156,9 @@
 - [ ] `MetroMark-AI.exe` 배포본 실행 및 GitHub Releases `v0.2.34` 게시 확인
 
 2026-12-31 · 전체 워크스페이스 오프라인 CI, `--features online-update` 검증, GitHub API 실조회를 통과한 뒤 PR 및 릴리스 태그로 반영한다.
+
+## v0.2.35 릴리스 스모크 테스트 및 `--help` 로깅 순서 수정
+
+- [x] `crates/fastocr-gui/src/main.rs`에서 `--help` 확인 후 로거를 초기화해 `--help` 호출이 번들 폴더에 `logs/`를 생성하지 않도록 수정
+- [x] `.github/workflows/release.yml` 스모크 테스트 순서를 번들 검증(`--verify-only`)·적용(`--target`) 우선 및 파이프 동기 `--help` 확인으로 정리
+- [ ] GitHub Actions `Windows Release v0.2.35` 자동 배포 성공 확인

@@ -69,16 +69,14 @@ jobs:
           foreach ($suffix in @('', '-online')) {
             $bundle = ".\dist\metromark-ai-v$env:DIST_VERSION-windows-x64$suffix"
             $target = ".\verify-install$suffix"
-            & "$bundle\fastocr.exe" --help
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & "$bundle\fastocr-gui.exe" --help
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & "$bundle\fastocr.exe" update --bundle $bundle --verify-only
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & "$bundle\fastocr.exe" update --bundle $bundle --target $target
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & "$target\fastocr.exe" --help
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $cliHelp = & "$target\fastocr.exe" --help | Out-String
+            if ($LASTEXITCODE -ne 0 -or $cliHelp -notmatch 'MetroMark AI') { exit 1 }
+            $guiHelp = & "$target\fastocr-gui.exe" --help | Out-String
+            if ($LASTEXITCODE -ne 0 -or $guiHelp -notmatch 'MetroMark AI GUI') { exit 1 }
           }
 
       - name: Upload Artifacts on Manual Dispatch
