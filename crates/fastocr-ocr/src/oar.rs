@@ -48,7 +48,7 @@ pub const REQUIRED_ASSET_FILES: [&str; 7] = [
 
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 const REC_BATCH_LIMIT: usize = 16;
-const STREAM_CHUNK_SIZE: usize = 8;
+const STREAM_CHUNK_SIZE: usize = 32;
 const ORI_BATCH_LIMIT: usize = 64;
 const MAX_POSTPROCESS_CROP_PIXELS: u64 = 4_000_000;
 const CROP_BORDER_PX: u32 = 4;
@@ -236,7 +236,18 @@ fn pad_border(crop: &RgbImage, border: u32) -> RgbImage {
         (sum / 4) as u8
     }));
     let mut padded = RgbImage::from_pixel(padded_w, padded_h, bg);
-    imageops::overlay(&mut padded, crop, i64::from(border), i64::from(border));
+    let src_raw = crop.as_raw();
+    let dst_raw = padded.as_mut();
+    let src_stride = w as usize * 3;
+    let dst_stride = padded_w as usize * 3;
+    let border_bytes = border as usize * 3;
+    let b_y = border as usize;
+    for y in 0..h as usize {
+        let src_off = y * src_stride;
+        let dst_off = (y + b_y) * dst_stride + border_bytes;
+        dst_raw[dst_off..dst_off + src_stride]
+            .copy_from_slice(&src_raw[src_off..src_off + src_stride]);
+    }
     padded
 }
 
@@ -336,7 +347,7 @@ fn to_luma_and_threshold(crop: &RgbImage) -> Option<(Vec<u8>, u8, f32)> {
     };
     let mut hist = [0u32; 256];
     let mut luma = Vec::with_capacity(cap);
-    for px in crop.pixels() {
+    for px in crop.as_raw().as_chunks::<3>().0 {
         let g =
             ((u16::from(px[0]) * 77 + u16::from(px[1]) * 150 + u16::from(px[2]) * 29) >> 8) as u8;
         hist[usize::from(g)] += 1;
@@ -508,39 +519,61 @@ fn extract_ink_clusters(luma: &[u8], w: usize, h: usize, threshold: u8) -> Vec<I
 }
 
 fn ink_components(luma: &[u8], w: usize, h: usize, threshold: u8) -> Vec<InkCluster> {
-    let mut visited = vec![false; w * h];
-    let mut queue = VecDeque::new();
+    let mut visited = Vec::new();
+    let mut stamp = 0u8;
+    let mut stack = Vec::new();
+    ink_components_with_scratch(luma, w, h, threshold, &mut visited, &mut stamp, &mut stack)
+}
+
+fn ink_components_with_scratch(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    threshold: u8,
+    visited: &mut Vec<u8>,
+    stamp: &mut u8,
+    stack: &mut Vec<(usize, usize)>,
+) -> Vec<InkCluster> {
+    let len = w * h;
+    if visited.len() < len {
+        visited.resize(len, 0);
+    }
+    *stamp = stamp.wrapping_add(1);
+    if *stamp == 0 {
+        visited[..len].fill(0);
+        *stamp = 1;
+    }
+    let mark = *stamp;
+    stack.clear();
     let mut components = Vec::new();
     for start_y in 0..h {
+        let start_row = start_y * w;
         for start_x in 0..w {
-            let start = start_y * w + start_x;
-            if visited[start] || luma[start] > threshold {
+            let start = start_row + start_x;
+            if visited[start] == mark || luma[start] > threshold {
                 continue;
             }
-            visited[start] = true;
-            queue.push_back((start_x, start_y));
+            visited[start] = mark;
+            stack.push((start_x, start_y));
             let (mut min_x, mut max_x, mut min_y, mut max_y) = (start_x, start_x, start_y, start_y);
             let mut area = 0usize;
-            while let Some((x, y)) = queue.pop_front() {
+            while let Some((x, y)) = stack.pop() {
                 area += 1;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
                 min_y = min_y.min(y);
                 max_y = max_y.max(y);
-                for dy in -1_isize..=1 {
-                    for dx in -1_isize..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let nx = x as isize + dx;
-                        let ny = y as isize + dy;
-                        if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
-                            continue;
-                        }
-                        let nidx = ny as usize * w + nx as usize;
-                        if !visited[nidx] && luma[nidx] <= threshold {
-                            visited[nidx] = true;
-                            queue.push_back((nx as usize, ny as usize));
+                let y_lo = y.saturating_sub(1);
+                let y_hi = (y + 1).min(h - 1);
+                let x_lo = x.saturating_sub(1);
+                let x_hi = (x + 1).min(w - 1);
+                for ny in y_lo..=y_hi {
+                    let row_off = ny * w;
+                    for nx in x_lo..=x_hi {
+                        let nidx = row_off + nx;
+                        if visited[nidx] != mark && luma[nidx] <= threshold {
+                            visited[nidx] = mark;
+                            stack.push((nx, ny));
                         }
                     }
                 }
@@ -1382,33 +1415,12 @@ impl OarEngine {
     }
 }
 
-impl OcrEngine for OarEngine {
-    fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
-        self.recognize_streaming(image, &mut |_| {})
-    }
-
-    fn recognize_crop(&self, crop: &RgbImage) -> Result<Option<(String, f32)>, OcrError> {
-        let (w, h) = crop.dimensions();
-        if w == 0 || h == 0 {
-            return Ok(None);
-        }
-        let padded = Arc::new(pad_border(crop, CROP_BORDER_PX));
-        // For tall or square manual crops, test all 4 rotations so vertical CAD text is read cleanly.
-        let kind = if (h as f32) >= 0.75 * (w as f32) {
-            OrientationKind::Square
-        } else {
-            OrientationKind::Wide
-        };
-        let mut results = self.recognize_crops(&[(padded, kind)])?;
-        Ok(results
-            .pop()
-            .and_then(|rec| rec.text.map(|t| (t, rec.confidence.unwrap_or(0.0)))))
-    }
-
-    fn recognize_streaming(
+impl OarEngine {
+    fn recognize_with_chunk_size(
         &self,
         image: &RgbImage,
-        on_progress: &mut dyn FnMut(OcrProgress),
+        chunk_size: usize,
+        mut on_progress: Option<&mut dyn FnMut(OcrProgress)>,
     ) -> Result<Vec<Region>, OcrError> {
         let det_result = self
             .detector
@@ -1440,41 +1452,80 @@ impl OcrEngine for OarEngine {
         valid_items.sort_by_key(|(det, _, _)| polygon_scan_key(&det.bbox.points));
 
         let total = valid_items.len();
-        let polygons = valid_items
-            .iter()
-            .map(|(det, _, _)| {
-                det.bbox
-                    .points
-                    .iter()
-                    .map(|p| Point { x: p.x, y: p.y })
-                    .collect()
-            })
-            .collect();
-        on_progress(OcrProgress::Detected {
-            polygons,
-            chunk_size: STREAM_CHUNK_SIZE,
-        });
+        let effective_chunk = chunk_size.max(1);
+        if let Some(cb) = on_progress.as_deref_mut() {
+            let polygons = valid_items
+                .iter()
+                .map(|(det, _, _)| {
+                    det.bbox
+                        .points
+                        .iter()
+                        .map(|p| Point { x: p.x, y: p.y })
+                        .collect()
+                })
+                .collect();
+            cb(OcrProgress::Detected {
+                polygons,
+                chunk_size: effective_chunk,
+            });
+        }
 
         let mut all_regions = Vec::with_capacity(total);
         let mut processed = 0usize;
-        for chunk in valid_items.chunks(STREAM_CHUNK_SIZE) {
+        for chunk in valid_items.chunks(effective_chunk) {
             let mut chunk_regions = self.recognize_chunk(chunk)?;
             self.refine_scan(image, &mut chunk_regions)?;
             for region in &mut chunk_regions {
                 precision::diameter(image, region);
             }
             processed += chunk.len();
-            all_regions.extend(chunk_regions.iter().cloned());
-            on_progress(OcrProgress::Batch {
-                regions: chunk_regions,
-                processed,
-                total,
-            });
+            if let Some(cb) = on_progress.as_deref_mut() {
+                all_regions.extend(chunk_regions.iter().cloned());
+                cb(OcrProgress::Batch {
+                    regions: chunk_regions,
+                    processed,
+                    total,
+                });
+            } else {
+                all_regions.extend(chunk_regions);
+            }
         }
 
         self.join_fragments(image, &mut all_regions)?;
         self.recover_unread(image, &mut all_regions)?;
         Ok(all_regions)
+    }
+}
+
+impl OcrEngine for OarEngine {
+    fn recognize(&self, image: &RgbImage) -> Result<Vec<Region>, OcrError> {
+        self.recognize_with_chunk_size(image, usize::MAX, None)
+    }
+
+    fn recognize_crop(&self, crop: &RgbImage) -> Result<Option<(String, f32)>, OcrError> {
+        let (w, h) = crop.dimensions();
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
+        let padded = Arc::new(pad_border(crop, CROP_BORDER_PX));
+        // For tall or square manual crops, test all 4 rotations so vertical CAD text is read cleanly.
+        let kind = if (h as f32) >= 0.75 * (w as f32) {
+            OrientationKind::Square
+        } else {
+            OrientationKind::Wide
+        };
+        let mut results = self.recognize_crops(&[(padded, kind)])?;
+        Ok(results
+            .pop()
+            .and_then(|rec| rec.text.map(|t| (t, rec.confidence.unwrap_or(0.0)))))
+    }
+
+    fn recognize_streaming(
+        &self,
+        image: &RgbImage,
+        on_progress: &mut dyn FnMut(OcrProgress),
+    ) -> Result<Vec<Region>, OcrError> {
+        self.recognize_with_chunk_size(image, STREAM_CHUNK_SIZE, Some(on_progress))
     }
 }
 

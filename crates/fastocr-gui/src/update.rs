@@ -6,7 +6,7 @@
 //!   1회 조회(논블로킹)하고, 새 버전이 있으면 우측 상단에 업데이트 배지를 표시한다. 팝업에서는
 //!   릴리스 노트 확인·다시 확인·릴리스 페이지 열기·배포 ZIP 다운로드 및 SHA-256 검증/적용을 제공한다.
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, TryRecvError},
     time::Duration,
 };
@@ -81,6 +81,8 @@ impl UpdateController {
         if let Some(dir) = install_dir.as_deref() {
             fastocr_update::cleanup_stale_backups(dir);
         }
+        #[cfg(feature = "online-update")]
+        cleanup_stale_staging_dirs(&update_staging_root());
         let mut controller = Self {
             version,
             status: UpdateStatus::Idle,
@@ -96,6 +98,24 @@ impl UpdateController {
         controller
     }
 
+    #[cfg_attr(not(feature = "online-update"), allow(dead_code))]
+    fn can_auto_check(&self) -> bool {
+        self.check_rx.is_none()
+            && !matches!(
+                self.job,
+                JobState::Running { .. } | JobState::Finished { ok: true, .. }
+            )
+    }
+
+    #[cfg_attr(not(feature = "online-update"), allow(dead_code))]
+    fn can_start_update(&self) -> bool {
+        self.install_dir.is_some()
+            && !matches!(
+                self.job,
+                JobState::Running { .. } | JobState::Finished { ok: true, .. }
+            )
+    }
+
     pub fn is_modal_open(&self) -> bool {
         self.show_modal
     }
@@ -103,7 +123,7 @@ impl UpdateController {
     pub fn open_modal(&mut self) {
         self.show_modal = true;
         #[cfg(feature = "online-update")]
-        if self.check_rx.is_none() && matches!(self.job, JobState::Idle) {
+        if self.can_auto_check() {
             let stale_or_failed =
                 matches!(self.status, UpdateStatus::Unavailable | UpdateStatus::Idle)
                     || self
@@ -126,6 +146,9 @@ impl UpdateController {
     fn start_check(&mut self) {
         #[cfg(feature = "online-update")]
         {
+            if matches!(self.job, JobState::Finished { ok: false, .. }) {
+                self.job = JobState::Idle;
+            }
             self.last_check_error = None;
             self.status = UpdateStatus::Checking;
             match spawn_release_check(self.version) {
@@ -176,8 +199,7 @@ impl UpdateController {
             }
         }
         #[cfg(feature = "online-update")]
-        if self.check_rx.is_none()
-            && matches!(self.job, JobState::Idle)
+        if self.can_auto_check()
             && self
                 .last_checked_at
                 .is_some_and(|t| t.elapsed() >= AUTO_RECHECK_INTERVAL)
@@ -581,8 +603,7 @@ impl UpdateController {
                         ui.add_space(8.0);
                         #[cfg(feature = "online-update")]
                         {
-                            let can_start = self.install_dir.is_some()
-                                && matches!(self.job, JobState::Idle);
+                            let can_start = self.can_start_update();
                             let btn = Button::new(
                                 RichText::new("다운로드 및 업데이트")
                                     .strong()
@@ -727,10 +748,13 @@ impl UpdateController {
                     &install_dir,
                     &mut progress,
                 )
-                .map(|report| UpdateApplySummary {
-                    version: report.version,
-                    updated_files: report.applied.updated_files.len(),
-                    preserved_configs: report.applied.preserved_configs,
+                .map(|report| {
+                    let _ = std::fs::remove_dir_all(&report.staging_dir);
+                    UpdateApplySummary {
+                        version: report.version,
+                        updated_files: report.applied.updated_files.len(),
+                        preserved_configs: report.applied.preserved_configs,
+                    }
                 })
                 .map_err(|err| err.to_string());
                 let _ = tx.send(UpdateJobEvent::Finished(result));
@@ -797,9 +821,92 @@ fn update_staging_root() -> PathBuf {
     std::env::temp_dir().join("metromark-ai-updates")
 }
 
+/// 이전 버전 업데이트 시 남은 임시 스테이징 폴더(`v*`)를 정리한다.
+#[cfg_attr(not(feature = "online-update"), allow(dead_code))]
+fn cleanup_stale_staging_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with('v') {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn can_start_update_and_can_auto_check_allow_retry_after_failure_but_block_after_success() {
+        let mut controller = UpdateController {
+            version: "0.2.36",
+            status: UpdateStatus::Idle,
+            check_rx: None,
+            last_check_error: None,
+            #[cfg(feature = "online-update")]
+            last_checked_at: None,
+            show_modal: false,
+            install_dir: Some(PathBuf::from("C:/bundle")),
+            job: JobState::Idle,
+        };
+        assert!(controller.can_auto_check());
+        assert!(controller.can_start_update());
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        controller.job = JobState::Running {
+            stage: "downloading".to_owned(),
+            rx,
+        };
+        assert!(!controller.can_auto_check());
+        assert!(!controller.can_start_update());
+
+        controller.job = JobState::Finished {
+            ok: false,
+            message: "network error".to_owned(),
+            detail: vec![],
+        };
+        assert!(controller.can_auto_check());
+        assert!(controller.can_start_update());
+
+        controller.job = JobState::Finished {
+            ok: true,
+            message: "done".to_owned(),
+            detail: vec![],
+        };
+        assert!(!controller.can_auto_check());
+        assert!(!controller.can_start_update());
+    }
+
+    #[test]
+    fn cleanup_stale_staging_dirs_removes_version_dirs_and_keeps_others() {
+        let root = std::env::temp_dir().join(format!("fastocr-stage-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stale = root.join("v0.2.35");
+        let keep_dir = root.join("other");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        std::fs::write(stale.join("temp.zip"), b"123").unwrap();
+        std::fs::write(root.join("v-note.txt"), b"keep").unwrap();
+
+        cleanup_stale_staging_dirs(&root);
+        assert!(!stale.exists());
+        assert!(keep_dir.is_dir());
+        assert!(root.join("v-note.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn is_local_ahead_distinguishes_newer_local_build_from_exact_match() {

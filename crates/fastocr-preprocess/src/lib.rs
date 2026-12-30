@@ -1196,8 +1196,34 @@ fn unpack_packed_samples(
     if stride == 0 || bytes.len() != stride * height {
         return Err(DecodeError::Layout);
     }
-    let mask = (1_u8 << bits) - 1;
     let mut pixels = Vec::with_capacity(width * height);
+    if bits == 1 {
+        let mut lut = [[0u8; 8]; 256];
+        for (byte_val, slot) in lut.iter_mut().enumerate() {
+            let b = byte_val as u8;
+            for (bit_idx, out_px) in slot.iter_mut().enumerate() {
+                let shift = if fill_order == 1 {
+                    7 - bit_idx
+                } else {
+                    bit_idx
+                };
+                *out_px = ((b >> shift) & 1) * scale;
+            }
+        }
+        let full_bytes = width / 8;
+        let rem = width % 8;
+        for row in bytes.chunks_exact(stride) {
+            for &b in &row[..full_bytes] {
+                pixels.extend_from_slice(&lut[usize::from(b)]);
+            }
+            if rem > 0 {
+                pixels.extend_from_slice(&lut[usize::from(row[full_bytes])][..rem]);
+            }
+        }
+        return Ok(pixels);
+    }
+
+    let mask = (1_u8 << bits) - 1;
     for row in bytes.chunks_exact(stride) {
         for x in 0..width {
             let pos_in_byte = x % per_byte;

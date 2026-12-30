@@ -91,19 +91,8 @@ pub fn build_loupe_crop_with_range(
     let out_w = ((crop_w as f32 * scale).round() as u32).clamp(1, max_w.max(1));
     let out_h = ((crop_h as f32 * scale).round() as u32).clamp(1, max_h.max(1));
 
-    let mut rgb = Vec::with_capacity((out_w * out_h * 3) as usize);
-    for oy in 0..out_h {
-        let sy = (crop_y + ((u64::from(oy) * u64::from(crop_h)) / u64::from(out_h)) as u32)
-            .min(img_h - 1);
-        for ox in 0..out_w {
-            let sx = (crop_x + ((u64::from(ox) * u64::from(crop_w)) / u64::from(out_w)) as u32)
-                .min(img_w - 1);
-            rgb.extend_from_slice(&image.get_pixel(sx, sy).0);
-        }
-    }
-
     LoupeCrop {
-        image: ColorImage::from_rgb([out_w as usize, out_h as usize], &rgb),
+        image: resample_rgb_to_color_image(image, crop_x, crop_y, crop_w, crop_h, out_w, out_h),
         meta: LoupeCropMeta {
             crop_x,
             crop_y,
@@ -130,6 +119,43 @@ pub fn build_loupe_crop(
 /// Maximum OpenGL texture edge used when uploading huge CAD scans to the viewport.
 pub const MAX_DISPLAY_TEXTURE_SIDE: u32 = 8192;
 
+fn resample_rgb_to_color_image(
+    image: &RgbImage,
+    src_x0: u32,
+    src_y0: u32,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> ColorImage {
+    let img_w = image.width().max(1);
+    let img_h = image.height().max(1);
+    let ow = out_w.max(1) as usize;
+    let oh = out_h.max(1) as usize;
+    let raw = image.as_raw();
+    let row_stride = img_w as usize * 3;
+    let sw = u64::from(src_w.max(1));
+    let sh = u64::from(src_h.max(1));
+
+    let mut sx_offsets = Vec::with_capacity(ow);
+    for ox in 0..out_w {
+        let sx = (src_x0 + ((u64::from(ox) * sw) / u64::from(out_w.max(1))) as u32).min(img_w - 1)
+            as usize;
+        sx_offsets.push(sx * 3);
+    }
+
+    let mut pixels = Vec::with_capacity(ow * oh);
+    for oy in 0..out_h {
+        let sy = (src_y0 + ((u64::from(oy) * sh) / u64::from(out_h.max(1))) as u32).min(img_h - 1)
+            as usize;
+        let row = &raw[sy * row_stride..(sy + 1) * row_stride];
+        for &off in &sx_offsets {
+            pixels.push(Color32::from_rgb(row[off], row[off + 1], row[off + 2]));
+        }
+    }
+    ColorImage::new([ow, oh], pixels)
+}
+
 /// Build a viewport `ColorImage`, capping extreme sides to `max_side` without altering normal pages.
 pub fn make_display_texture_image(image: &RgbImage, max_side: u32) -> ColorImage {
     let w = image.width().max(1);
@@ -142,17 +168,7 @@ pub fn make_display_texture_image(image: &RgbImage, max_side: u32) -> ColorImage
     let scale = (limit as f64 / f64::from(w)).min(limit as f64 / f64::from(h));
     let target_w = ((f64::from(w) * scale).round() as u32).clamp(1, limit);
     let target_h = ((f64::from(h) * scale).round() as u32).clamp(1, limit);
-    let mut rgb = Vec::with_capacity((target_w * target_h * 3) as usize);
-
-    for ty in 0..target_h {
-        let sy = ((u64::from(ty) * u64::from(h)) / u64::from(target_h)) as u32;
-        for tx in 0..target_w {
-            let sx = ((u64::from(tx) * u64::from(w)) / u64::from(target_w)) as u32;
-            let px = image.get_pixel(sx.min(w - 1), sy.min(h - 1)).0;
-            rgb.extend_from_slice(&px);
-        }
-    }
-    ColorImage::from_rgb([target_w as usize, target_h as usize], &rgb)
+    resample_rgb_to_color_image(image, 0, 0, w, h, target_w, target_h)
 }
 
 /// Downscale a page image into a compact RGB thumbnail texture payload.
@@ -161,17 +177,7 @@ pub fn make_thumbnail(image: &RgbImage, max_width: u32) -> ColorImage {
     let h = image.height().max(1);
     let target_w = max_width.min(w).max(1);
     let target_h = ((u64::from(h) * u64::from(target_w)) / u64::from(w)).max(1) as u32;
-    let mut rgb = Vec::with_capacity((target_w * target_h * 3) as usize);
-
-    for ty in 0..target_h {
-        let sy = ((u64::from(ty) * u64::from(h)) / u64::from(target_h)) as u32;
-        for tx in 0..target_w {
-            let sx = ((u64::from(tx) * u64::from(w)) / u64::from(target_w)) as u32;
-            let px = image.get_pixel(sx.min(w - 1), sy.min(h - 1)).0;
-            rgb.extend_from_slice(&px);
-        }
-    }
-    ColorImage::from_rgb([target_w as usize, target_h as usize], &rgb)
+    resample_rgb_to_color_image(image, 0, 0, w, h, target_w, target_h)
 }
 
 /// Paint four non-overlapping translucent rectangles around `focus_rect` inside `img_rect`.
@@ -313,15 +319,25 @@ pub fn compute_badge_layout(
                 .map(|occ| rect_intersection_area(cand.expand(2.0), *occ))
                 .sum();
             let overlap_penalty = (dim_overlap * 10.0 + badge_overlap * 8.0).round() as i64;
+            if overlap_penalty > best_score.0 {
+                continue;
+            }
 
-            let leader = compute_leader_polyline(screen_box, cand);
+            let (leader_arr, leader_len) = compute_leader_points_stack(screen_box, cand);
+            let leader = &leader_arr[..leader_len];
             let mut crossings = 0i64;
             let mut hits_other_dim = 0i64;
+            let mut prune_seg = false;
             for seg in leader.windows(2) {
                 for &(o0, o1) in existing_leaders {
                     if pos_segments_intersect(seg[0], seg[1], o0, o1) {
                         crossings += 1;
                     }
+                }
+                if overlap_penalty == best_score.0 && crossings * 4 + hits_other_dim > best_score.1
+                {
+                    prune_seg = true;
+                    break;
                 }
                 for (oi, maybe_dim) in dim_obstacles.iter().enumerate() {
                     if oi == own_idx {
@@ -331,8 +347,20 @@ pub fn compute_badge_layout(
                         && pos_segment_hits_rect(seg[0], seg[1], *other_dim)
                     {
                         hits_other_dim += 1;
+                        if overlap_penalty == best_score.0
+                            && crossings * 4 + hits_other_dim > best_score.1
+                        {
+                            prune_seg = true;
+                            break;
+                        }
                     }
                 }
+                if prune_seg {
+                    break;
+                }
+            }
+            if prune_seg {
+                continue;
             }
 
             let dist = rect_distance_sq(screen_box, cand).round() as i64;
@@ -354,8 +382,7 @@ pub fn compute_badge_layout(
     }
 }
 
-/// Build a crisp CAD callout leader polyline from the dimension box edge to the badge edge.
-pub fn compute_leader_polyline(screen_box: Rect, badge_rect: Rect) -> Vec<Pos2> {
+fn compute_leader_points_stack(screen_box: Rect, badge_rect: Rect) -> ([Pos2; 3], usize) {
     let badge_c = badge_rect.center();
     let bbox_c = screen_box.center();
     let anchor = nearest_point_on_rect(badge_c, screen_box);
@@ -365,31 +392,43 @@ pub fn compute_leader_polyline(screen_box: Rect, badge_rect: Rect) -> Vec<Pos2> 
         let shoulder = gap.min(10.0);
         let attach = Pos2::new(badge_rect.min.x, badge_c.y);
         if shoulder >= 2.0 {
-            vec![
-                anchor,
-                Pos2::new(badge_rect.min.x - shoulder, badge_c.y),
-                attach,
-            ]
+            (
+                [
+                    anchor,
+                    Pos2::new(badge_rect.min.x - shoulder, badge_c.y),
+                    attach,
+                ],
+                3,
+            )
         } else {
-            vec![anchor, attach]
+            ([anchor, attach, Pos2::ZERO], 2)
         }
     } else if screen_box.min.x - badge_rect.max.x >= 8.0 && badge_c.x < bbox_c.x {
         let gap = (anchor.x - badge_rect.max.x).max(0.0);
         let shoulder = gap.min(10.0);
         let attach = Pos2::new(badge_rect.max.x, badge_c.y);
         if shoulder >= 2.0 {
-            vec![
-                anchor,
-                Pos2::new(badge_rect.max.x + shoulder, badge_c.y),
-                attach,
-            ]
+            (
+                [
+                    anchor,
+                    Pos2::new(badge_rect.max.x + shoulder, badge_c.y),
+                    attach,
+                ],
+                3,
+            )
         } else {
-            vec![anchor, attach]
+            ([anchor, attach, Pos2::ZERO], 2)
         }
     } else {
         let attach = nearest_point_on_rect(anchor, badge_rect);
-        vec![anchor, attach]
+        ([anchor, attach, Pos2::ZERO], 2)
     }
+}
+
+/// Build a crisp CAD callout leader polyline from the dimension box edge to the badge edge.
+pub fn compute_leader_polyline(screen_box: Rect, badge_rect: Rect) -> Vec<Pos2> {
+    let (pts, len) = compute_leader_points_stack(screen_box, badge_rect);
+    pts[..len].to_vec()
 }
 
 fn rect_intersection_area(a: Rect, b: Rect) -> f32 {
