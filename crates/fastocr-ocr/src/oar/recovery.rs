@@ -255,6 +255,57 @@ fn clipped_vertical(image: &RgbImage, (l, t, r, b): Rect) -> Option<(RgbImage, u
     ))
 }
 
+fn merged_frame_value(s: &str) -> Option<&str> {
+    let mut fields = s.split_whitespace();
+    let symbol = fields.next()?;
+    let value = fields.next()?;
+    (matches!(symbol, "L" | "⊥" | "┴" | "∥" | "=")
+        && decimal(value)
+        && fields.all(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_uppercase()))
+    .then_some(value)
+}
+
+// The detached baseline of ± should follow the nominal, never split it.
+fn extra_nominal(im: &RgbImage) -> Option<RgbImage> {
+    let (w, h) = (im.width() as usize, im.height() as usize);
+    let (lum, t, _) = to_luma_and_threshold(im)?;
+    // Avoid joining the two glyphs via faint scan shadows.
+    let parts = ink_components(&lum, w, h, t.min(145));
+    let bar = parts.iter().find(|c| {
+        c.min_y > h / 2 && c.width() >= h / 5 && c.width() >= 3 * c.height() && c.max_x < w * 2 / 3
+    })?;
+    if !parts.iter().any(|c| {
+        c.max_y < bar.min_y
+            && c.height() >= h / 5
+            && c.min_x.abs_diff(bar.min_x) <= h / 8
+            && c.max_x.abs_diff(bar.max_x) <= h / 8
+    }) {
+        return None;
+    }
+    let mut glyphs = parts
+        .iter()
+        .filter(|c| c.max_x < bar.min_x && c.height() * 5 >= h * 2 && c.width() * 6 >= h);
+    let a = glyphs.next()?;
+    let b = glyphs.next()?;
+    if glyphs.next().is_some()
+        || a.max_x >= b.min_x
+        || a.min_y.abs_diff(b.min_y) > h / 6
+        || a.max_y.abs_diff(b.max_y) > h / 6
+    {
+        return None;
+    }
+    let p = h / 12;
+    Some(crop(
+        im,
+        (
+            a.min_x.saturating_sub(p) as u32,
+            a.min_y.min(b.min_y).saturating_sub(p) as u32,
+            ((b.max_x + 1 + p).min(bar.min_x)) as u32,
+            (a.max_y.max(b.max_y) + 1 + p).min(h) as u32,
+        ),
+    ))
+}
+
 impl OarEngine {
     pub(super) fn refine_scan(
         &self,
@@ -275,7 +326,60 @@ impl OarEngine {
             if w.min(h) < 8 || w.max(h) > 1024 {
                 continue;
             }
-            if let Some(suffix) = text.strip_prefix('.')
+            if let Some((nominal, tolerance)) = text.split_once('±')
+                && nominal.len() == 1
+                && digits(nominal)
+                && (h > 2 * w || w > 2 * h)
+            {
+                let upright = if h > w {
+                    imageops::rotate90(&crop(image, rect))
+                } else {
+                    crop(image, rect)
+                };
+                if let Some(pair) = extra_nominal(&upright) {
+                    // A confident single digit cannot explain two full glyphs.
+                    region.recognition_confidence = None;
+                    if let Some((value, score)) = self.recognize_crop(&pair)?
+                        && score >= MIN_PRIMARY_CONFIDENCE
+                        && value.len() == 2
+                        && digits(&value)
+                        && value.contains(nominal)
+                    {
+                        region.ocr_source = region.text.replace(format!("{value}±{tolerance}"));
+                    }
+                }
+            } else if let Some(value) = merged_frame_value(text)
+                && w > 2 * h
+            {
+                let inset = w / 4;
+                let center = [
+                    Point {
+                        x: (x0 + inset) as f32,
+                        y: (y0 + h / 5) as f32,
+                    },
+                    Point {
+                        x: (x1 - inset) as f32,
+                        y: (y1 - h / 5) as f32,
+                    },
+                ];
+                if crate::drawing::frame_symbol(image, &center).is_some() {
+                    region.ocr_source = region.text.replace(value.to_owned());
+                    region.recognition_confidence = None;
+                    region.polygon = [
+                        center[0],
+                        Point {
+                            x: center[1].x,
+                            y: center[0].y,
+                        },
+                        center[1],
+                        Point {
+                            x: center[0].x,
+                            y: center[1].y,
+                        },
+                    ]
+                    .to_vec();
+                }
+            } else if let Some(suffix) = text.strip_prefix('.')
                 && suffix.len() == 1
                 && suffix.as_bytes()[0].is_ascii_digit()
                 && region
@@ -410,6 +514,28 @@ impl OarEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nominal_pair_requires_two_glyphs_and_a_plus_minus() {
+        let patch = |two: bool, baseline: bool| {
+            RgbImage::from_fn(120, 40, |x, y| {
+                let glyph =
+                    (9..31).contains(&y) && ((6..18).contains(&x) || two && (21..34).contains(&x));
+                let sign = (41..55).contains(&x)
+                    && ((19..22).contains(&y) || baseline && (30..33).contains(&y))
+                    || (47..50).contains(&x) && (14..27).contains(&y);
+                Rgb([if glyph || sign { 12 } else { 246 }; 3])
+            })
+        };
+        assert!(extra_nominal(&patch(true, true)).is_some());
+        assert!(extra_nominal(&patch(false, true)).is_none());
+        assert!(extra_nominal(&patch(true, false)).is_none());
+    }
+    #[test]
+    fn merged_frame_needs_a_symbol_and_one_value() {
+        assert_eq!(merged_frame_value("L 0.025 B"), Some("0.025"));
+        assert_eq!(merged_frame_value("L 0.025 0.1"), None);
+        assert_eq!(merged_frame_value("R 0.2 A"), None);
+    }
     #[test]
     fn loop_position_follows_the_drawing_not_the_best_rotation() {
         let mut digit = RgbImage::from_pixel(36, 56, Rgb([255; 3]));

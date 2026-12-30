@@ -65,9 +65,19 @@ pub(super) fn metadata_zones(rows: &[TextRegionBox<'_>], zones: &mut Vec<Exclusi
                 && v.0.is_some_and(integer)
                 && rows.iter().any(|u| {
                     let (a, b) = center(u);
+                    let span = (a - x).abs();
+                    let scale_between = || {
+                        rows.iter().any(|s| {
+                            let (sx, sy) = center(s);
+                            header(s.0, &["척도", "scale"])
+                                && (sy - y).abs() < h
+                                && (sx - (x + a) * 0.5).abs() < span * 0.25
+                        })
+                    };
                     header(u.0, &["단위", "unit", "units"])
                         && (b - y).abs() < h * 0.7
-                        && (2. * h..14. * h).contains(&(a - x).abs())
+                        && ((2. * h..14. * h).contains(&span)
+                            || (14. * h..26. * h).contains(&span) && scale_between())
                         && rows.iter().any(|m| {
                             header(m.0, &["mm", "cm", "inch", "in"])
                                 && (center(m).0 - a).abs() < h
@@ -161,6 +171,22 @@ pub(super) fn metadata_zones(rows: &[TextRegionBox<'_>], zones: &mut Vec<Exclusi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wide_revision_table_requires_an_intervening_scale_header() {
+        let rows = [
+            (Some("Rev"), (0., 0., 40., 20.)),
+            (Some("42"), (4., 55., 36., 75.)),
+            (Some("UNIT"), (350., 0., 410., 20.)),
+            (Some("mm"), (360., 55., 400., 75.)),
+            (Some("SCALE"), (175., 0., 225., 20.)),
+        ];
+        let mut z = vec![];
+        metadata_zones(&rows[..4], &mut z);
+        assert!(z.is_empty());
+        metadata_zones(&rows, &mut z);
+        assert_eq!(z.len(), 1);
+        assert!(z[0].contains_center(20., 65.));
+    }
     #[test]
     fn revision_needs_units_column_and_only_excludes_one_value() {
         let rows = [

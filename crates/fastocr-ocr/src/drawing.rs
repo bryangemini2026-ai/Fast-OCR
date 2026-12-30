@@ -94,7 +94,7 @@ fn symbol_cell(image: &RgbImage, cell: Cell) -> Option<Cell> {
     if h < 12 || w < h || w > 4 * h || left < h * 3 / 4 {
         return None;
     }
-    let radius = (h / 12).clamp(2, 12);
+    let radius = (h / 8).clamp(3, 16);
     let x0 = (left.saturating_sub(h * 13 / 10)..=left - h * 3 / 4)
         .rev()
         .find(|&x| {
@@ -118,11 +118,11 @@ fn symbol_cell(image: &RgbImage, cell: Cell) -> Option<Cell> {
     })
 }
 
-fn frame_symbol(image: &RgbImage, polygon: &[Point]) -> Option<Cell> {
+pub(crate) fn frame_symbol(image: &RgbImage, polygon: &[Point]) -> Option<Cell> {
     // Prefer the nearest verified compartment. A wider search can otherwise
     // select a stronger rule from an adjacent column on skewed scans.
     let cell = |p: &[Point]| {
-        [3, 4].into_iter().find_map(|margin| {
+        [3, 4, 5].into_iter().find_map(|margin| {
             crate::search_cell(image, p, Some(margin)).and_then(|c| symbol_cell(image, c))
         })
     };
@@ -796,6 +796,22 @@ mod tests {
         assert!(!keep_dimension(&im, &r, &parsed));
     }
 
+    #[test]
+    fn slanted_frame_still_requires_an_inked_symbol() {
+        let mut im = RgbImage::from_pixel(540, 240, Rgb([255; 3]));
+        for x in 50..440 {
+            let y = 55 + x / 30;
+            ink(&mut im, x, y, 1, 3);
+            ink(&mut im, x, y + 100, 1, 3);
+        }
+        for x in [50, 150, 437] {
+            ink(&mut im, x, 55 + x / 30, 3, 102);
+        }
+        let rows = [region("0.045", 238, 84, 115, 61)];
+        assert_eq!(analyze_regions(&im, &rows).parsed[0].kind, Kind::Length);
+        ink(&mut im, 77, 105, 46, 4);
+        assert_eq!(analyze_regions(&im, &rows).parsed[0].kind, Kind::GdtFrame);
+    }
     #[test]
     fn wide_decimal_requires_a_real_symbol_and_empty_neighbor_is_not_gdt() {
         let mut im = RgbImage::from_pixel(450, 220, Rgb([255; 3]));
