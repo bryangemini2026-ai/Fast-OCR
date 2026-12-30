@@ -58,7 +58,7 @@ use crate::{
     },
     session::{PageStreamUpdate, ReviewSession, StatusFilter, finite_bbox, format_reason_korean},
     theme::{Palette, ThemeMode, apply_theme},
-    update::UpdateController,
+    update::{UPDATE_ALERT_BG, UpdateController},
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -2664,14 +2664,26 @@ impl FastOcrApp {
                         }
                     });
 
-                    ui.menu_button("도움말(H)", |ui| {
+                    let help_label = if self.update.available_release().is_some() {
+                        RichText::new("도움말(H) ●").strong().color(UPDATE_ALERT_BG)
+                    } else {
+                        RichText::new("도움말(H)")
+                    };
+                    ui.menu_button(help_label, |ui| {
                         if ui
                             .add(Button::new("단축키 안내...").shortcut_text("F1"))
                             .clicked()
                         {
                             act_open_help = true;
                         }
-                        if ui.button("업데이트 확인...").clicked() {
+                        let update_btn_text = if let Some(rel) = self.update.available_release() {
+                            RichText::new(format!("● 업데이트 있음 (v{})...", rel.version))
+                                .strong()
+                                .color(UPDATE_ALERT_BG)
+                        } else {
+                            RichText::new("업데이트 확인...")
+                        };
+                        if ui.button(update_btn_text).clicked() {
                             act_open_update = true;
                         }
                         if ui.button("MetroMark AI 정보...").clicked() {
@@ -3031,6 +3043,7 @@ impl FastOcrApp {
                         {
                             open_settings = true;
                         }
+                        self.update.render_toolbar_badge(ui);
                     });
                 });
             });

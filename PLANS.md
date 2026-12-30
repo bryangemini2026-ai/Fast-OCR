@@ -162,3 +162,9 @@
 - [x] `crates/fastocr-gui/src/main.rs`에서 `--help` 확인 후 로거를 초기화해 `--help` 호출이 번들 폴더에 `logs/`를 생성하지 않도록 수정
 - [x] `.github/workflows/release.yml` 스모크 테스트 순서를 번들 검증(`--verify-only`)·적용(`--target`) 우선 및 파이프 동기 `--help` 확인으로 정리
 - [ ] GitHub Actions `Windows Release v0.2.35` 자동 배포 성공 확인
+
+## v0.2.36 업데이트 알림 색상 강조 및 자동 재확인
+
+- [x] 업데이트 가능 시 메뉴바 버전/배지·`도움말(H) ●`·상단 도구 모음 배지 및 `다운로드 및 업데이트` 버튼 주황색(`#EA580C`) 강조
+- [x] 업데이트 창 열기 시/주기적 자동 재확인, 실패 상세 사유 보존, 로컬 선행 빌드 문구 구분
+- [ ] GitHub Releases 공개 버전 대비 구버전 포터블(`Fast-OCR-Portable-v0.2.31` 등) 또는 최신 온라인 포터블 UI에서 주황색 배지·원클릭 업데이트 확인
