@@ -487,10 +487,17 @@ fn search_cell(
         return None;
     }
 
-    let mut dark = vec![false; cw * ch];
+    let mut dark = Vec::with_capacity(cw * ch);
+    let raw_img = image.as_raw();
+    let img_stride = img_w as usize * 3;
+    let byte_x0 = cx0 as usize * 3;
+    let byte_len = cw * 3;
     for ry in 0..ch {
-        for rx in 0..cw {
-            dark[ry * cw + rx] = is_dark_pixel(image, cx0 + rx as u32, cy0 + ry as u32, 180);
+        let row_off = (cy0 as usize + ry) * img_stride + byte_x0;
+        for px in raw_img[row_off..row_off + byte_len].as_chunks::<3>().0 {
+            let luma =
+                (77 * u32::from(px[0]) + 150 * u32::from(px[1]) + 29 * u32::from(px[2])) >> 8;
+            dark.push(luma < 180);
         }
     }
 
@@ -733,10 +740,17 @@ fn has_solid_section_arrow(image: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32)
         return false;
     }
 
-    let mut dark = vec![false; cw * ch];
+    let mut dark = Vec::with_capacity(cw * ch);
+    let raw_img = image.as_raw();
+    let img_stride = img_w as usize * 3;
+    let byte_x0 = cx0 as usize * 3;
+    let byte_len = cw * 3;
     for ry in 0..ch {
-        for rx in 0..cw {
-            dark[ry * cw + rx] = is_dark_pixel(image, cx0 + rx as u32, cy0 + ry as u32, 185);
+        let row_off = (cy0 as usize + ry) * img_stride + byte_x0;
+        for px in raw_img[row_off..row_off + byte_len].as_chunks::<3>().0 {
+            let luma =
+                (77 * u32::from(px[0]) + 150 * u32::from(px[1]) + 29 * u32::from(px[2])) >> 8;
+            dark.push(luma < 185);
         }
     }
 
@@ -857,10 +871,17 @@ fn has_circled_balloon(image: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) -> 
         return false;
     }
 
-    let mut raw = vec![false; cw * ch];
+    let mut raw = Vec::with_capacity(cw * ch);
+    let raw_img = image.as_raw();
+    let img_stride = img_w as usize * 3;
+    let byte_x0 = cx0 as usize * 3;
+    let byte_len = cw * 3;
     for ry in 0..ch {
-        for rx in 0..cw {
-            raw[ry * cw + rx] = is_dark_pixel(image, cx0 + rx as u32, cy0 + ry as u32, 195);
+        let row_off = (cy0 as usize + ry) * img_stride + byte_x0;
+        for px in raw_img[row_off..row_off + byte_len].as_chunks::<3>().0 {
+            let luma =
+                (77 * u32::from(px[0]) + 150 * u32::from(px[1]) + 29 * u32::from(px[2])) >> 8;
+            raw.push(luma < 195);
         }
     }
     // 1px 4-neighbor dilation closes tiny scan breaks along circular balloon outlines.

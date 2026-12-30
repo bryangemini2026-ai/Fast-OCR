@@ -47,10 +47,10 @@ fn inclined_pair(
     let patch = RgbImage::from_fn(side + len.round() as u32, side, |u, v| {
         let u = u as f32 - side as f32 / 2.;
         let v = v as f32 - side as f32 / 2.;
-        let px = (origin.0 as f32 + x + (u * dx - v * dy) / len).round() as u32;
-        let py = (origin.1 as f32 + y + (u * dy + v * dx) / len).round() as u32;
-        if (l..r).contains(&px) && (t..d).contains(&py) {
-            *image.get_pixel(px, py)
+        let px = (origin.0 as f32 + x + (u * dx - v * dy) / len).round() as i64;
+        let py = (origin.1 as f32 + y + (u * dy + v * dx) / len).round() as i64;
+        if px >= i64::from(l) && px < i64::from(r) && py >= i64::from(t) && py < i64::from(d) {
+            *image.get_pixel(px as u32, py as u32)
         } else {
             Rgb([255; 3])
         }
@@ -84,30 +84,51 @@ fn candidates(
     }
     // Tiles overlap by more than one candidate; never allocate a full-page
     // component map for a high-DPI scan.
+    let raw = image.as_raw();
+    let img_stride = w as usize * 3;
+    let mut luma: Vec<u8> = Vec::with_capacity(832 * 832);
+    let mut visited: Vec<u8> = Vec::new();
+    let mut stamp = 0u8;
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+
     for y0 in (0..h).step_by(640) {
         for x0 in (0..w).step_by(640) {
             let tw = (w - x0).min(832);
             let th = (h - y0).min(832);
-            let luma: Vec<_> = imageops::crop_imm(image, x0, y0, tw, th)
-                .to_image()
-                .pixels()
-                .map(|p| {
-                    ((77 * u32::from(p[0]) + 150 * u32::from(p[1]) + 29 * u32::from(p[2])) >> 8)
-                        as u8
-                })
-                .collect();
-            let parts: Vec<_> = ink_components(&luma, tw as usize, th as usize, 145)
-                .into_iter()
-                .filter(|c| {
-                    (14..=144).contains(&c.height())
-                        && c.width() * 5 >= c.height()
-                        && c.width() * 3 <= c.height() * 4
-                        && c.min_x > 0
-                        && c.min_y > 0
-                        && c.max_x + 1 < tw as usize
-                        && c.max_y + 1 < th as usize
-                })
-                .collect();
+            let tw_us = tw as usize;
+            let th_us = th as usize;
+            luma.clear();
+            let row_byte_start = x0 as usize * 3;
+            let row_byte_len = tw_us * 3;
+            for dy in 0..th_us {
+                let src_off = (y0 as usize + dy) * img_stride + row_byte_start;
+                for p in raw[src_off..src_off + row_byte_len].as_chunks::<3>().0 {
+                    luma.push(
+                        ((77 * u32::from(p[0]) + 150 * u32::from(p[1]) + 29 * u32::from(p[2])) >> 8)
+                            as u8,
+                    );
+                }
+            }
+            let parts: Vec<_> = ink_components_with_scratch(
+                &luma,
+                tw_us,
+                th_us,
+                145,
+                &mut visited,
+                &mut stamp,
+                &mut stack,
+            )
+            .into_iter()
+            .filter(|c| {
+                (14..=144).contains(&c.height())
+                    && c.width() * 5 >= c.height()
+                    && c.width() * 3 <= c.height() * 4
+                    && c.min_x > 0
+                    && c.min_y > 0
+                    && c.max_x + 1 < tw_us
+                    && c.max_y + 1 < th_us
+            })
+            .collect();
             if parts.len() > 500 {
                 continue;
             }
@@ -247,12 +268,27 @@ impl OarEngine {
     ) -> Result<(), OcrError> {
         let mut inclined = vec![];
         let pending = candidates(image, regions, &mut inclined);
+        let region_bboxes: Vec<Option<Rect>> = regions
+            .iter()
+            .map(|p| polygon_clamped_bbox(&p.polygon, image.width(), image.height()))
+            .collect();
+
+        struct InclinedJob {
+            rect: Rect,
+            prior_idx: Option<usize>,
+        }
+        let mut batch_jobs: Vec<InclinedJob> = Vec::with_capacity(inclined.len());
+        let mut batch_inputs: Vec<(Arc<RgbImage>, OrientationKind)> =
+            Vec::with_capacity(inclined.len());
+
         for ((l, t, r, b), patch) in inclined {
-            let mut prior = regions.iter_mut().find(|p| {
-                polygon_clamped_bbox(&p.polygon, image.width(), image.height())
-                    .is_some_and(|q| inside(q, (l + r) / 2, (t + b) / 2))
-            });
-            if let Some(p) = prior.as_deref() {
+            let cx = (l + r) / 2;
+            let cy = (t + b) / 2;
+            let prior_idx = region_bboxes
+                .iter()
+                .position(|q| q.is_some_and(|rect| inside(rect, cx, cy)));
+            if let Some(pi) = prior_idx {
+                let p = &regions[pi];
                 let parsed = crate::parse_drawing_region(
                     p.text.as_deref(),
                     p.detection_confidence,
@@ -265,37 +301,93 @@ impl OarEngine {
                     continue;
                 }
             }
-            if let Some(p) = prior.as_deref_mut()
-                && matches!(p.text.as_deref(), Some("60" | "90"))
+            if let Some(pi) = prior_idx
+                && matches!(regions[pi].text.as_deref(), Some("60" | "90"))
             {
                 if let Some(digit) = precision::loop_after_diameter(&patch) {
+                    let p = &mut regions[pi];
                     p.ocr_source = p.text.replace(format!("Ø{digit}"));
                     p.recognition_confidence = None;
                 }
                 continue;
             }
-            if let Some((s, score)) = self.recognize_crop(&patch)?
-                && score >= MIN_UPRIGHT_CONFIDENCE
-                && let Some(v) = s.trim().strip_prefix(['Ø', 'ø', '∅', '⌀', '0', 'Φ'])
-                && v.len() == 1
-                && v.as_bytes()[0].is_ascii_digit()
-            {
-                let recovered = Region {
-                    text: Some(format!("Ø{v}")),
-                    ocr_source: prior.as_deref().and_then(|p| p.text.clone()).or(Some(s)),
-                    recognition_confidence: Some(score),
-                    detection_confidence: None,
-                    polygon: [(l, t), (r, t), (r, b), (l, b)]
-                        .map(|(x, y)| Point {
-                            x: x as f32,
-                            y: y as f32,
-                        })
-                        .to_vec(),
+            let (pw, ph) = patch.dimensions();
+            if pw == 0 || ph == 0 {
+                continue;
+            }
+            let padded = Arc::new(pad_border(&patch, CROP_BORDER_PX));
+            let kind = if (ph as f32) >= 0.75 * (pw as f32) {
+                OrientationKind::Square
+            } else {
+                OrientationKind::Wide
+            };
+            batch_jobs.push(InclinedJob {
+                rect: (l, t, r, b),
+                prior_idx,
+            });
+            batch_inputs.push((padded, kind));
+        }
+
+        if !batch_inputs.is_empty() {
+            let outputs = self.recognize_crops(&batch_inputs)?;
+            let mut updated_priors = std::collections::HashSet::new();
+            for (job, rec) in batch_jobs.into_iter().zip(outputs) {
+                let Some(s) = rec.text else {
+                    continue;
                 };
-                if let Some(p) = prior {
-                    *p = recovered;
+                let score = rec.confidence.unwrap_or(0.0);
+                if score < MIN_UPRIGHT_CONFIDENCE {
+                    continue;
+                }
+                let Some(v) = s.trim().strip_prefix(['Ø', 'ø', '∅', '⌀', '0', 'Φ']) else {
+                    continue;
+                };
+                if v.len() != 1 || !v.as_bytes()[0].is_ascii_digit() {
+                    continue;
+                }
+                let (l, t, r, b) = job.rect;
+                if let Some(pi) = job.prior_idx {
+                    if updated_priors.contains(&pi) {
+                        let p = &regions[pi];
+                        let parsed = crate::parse_drawing_region(
+                            p.text.as_deref(),
+                            p.detection_confidence,
+                            p.recognition_confidence,
+                        );
+                        if !matches!(p.text.as_deref(), Some("60" | "90"))
+                            && (crate::keep_dimension(image, p, &parsed)
+                                || p.text.as_deref().is_some_and(|txt| txt.chars().count() > 3))
+                        {
+                            continue;
+                        }
+                    }
+                    let recovered = Region {
+                        text: Some(format!("Ø{v}")),
+                        ocr_source: regions[pi].text.clone().or(Some(s)),
+                        recognition_confidence: Some(score),
+                        detection_confidence: None,
+                        polygon: [(l, t), (r, t), (r, b), (l, b)]
+                            .map(|(x, y)| Point {
+                                x: x as f32,
+                                y: y as f32,
+                            })
+                            .to_vec(),
+                    };
+                    regions[pi] = recovered;
+                    updated_priors.insert(pi);
                 } else {
-                    regions.push(recovered);
+                    regions.push(Region {
+                        text: Some(format!("Ø{v}")),
+                        ocr_source: Some(s),
+                        recognition_confidence: Some(score),
+                        detection_confidence: None,
+                        polygon: [(l, t), (r, t), (r, b), (l, b)]
+                            .map(|(x, y)| Point {
+                                x: x as f32,
+                                y: y as f32,
+                            })
+                            .to_vec(),
+                    });
                 }
             }
         }
@@ -407,4 +499,37 @@ fn missing_pair_requires_an_aligned_row_and_cannot_duplicate_a_region() {
     );
     rs.push(anchor(161.));
     assert!(candidates(&im, &rs, &mut vec![]).is_empty());
+}
+
+#[test]
+fn inclined_pair_does_not_smear_origin_pixel_on_negative_sample_coords() {
+    let mut im = RgbImage::from_pixel(125, 125, Rgb([255; 3]));
+    // Black pixel right at (0, 0): negative rotated coordinates must map to white, never clamp to 0.
+    im.put_pixel(0, 0, Rgb([0; 3]));
+    // Draw a ring centered near (20, 20) with a horizontal slash and companion near (44, 44)
+    // so radius reaches into negative image coordinates while l = 0, t = 0.
+    let a = InkCluster {
+        min_x: 0,
+        max_x: 40,
+        min_y: 0,
+        max_y: 40,
+    };
+    let b = InkCluster {
+        min_x: 39,
+        max_x: 65,
+        min_y: 39,
+        max_y: 65,
+    };
+    for y in 0..45u32 {
+        for x in 0..45u32 {
+            let d = (x as f32 - 20.).hypot(y as f32 - 20.);
+            if (16.0..20.0).contains(&d) || (18..=22).contains(&y) && d < 20. {
+                im.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+    }
+    if let Some((_, patch)) = inclined_pair(&im, (0, 0), a, b) {
+        // Outer corner at (0, 0) corresponds to negative source coordinates and must stay white.
+        assert_eq!(patch.get_pixel(0, 0).0, [255, 255, 255]);
+    }
 }

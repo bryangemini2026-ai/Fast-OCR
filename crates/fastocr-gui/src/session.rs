@@ -111,6 +111,7 @@ pub struct ReviewSession {
     pub filter: StatusFilter,
     pub dirty: bool,
     undo_stack: Vec<UndoEntry>,
+    revision: u64,
 }
 
 impl ReviewSession {
@@ -402,18 +403,32 @@ impl ReviewSession {
         let all_boxes = analysis.boxes;
         let parsed_dims = analysis.parsed;
         // Regions that survive streaming unchanged reuse the boxed flag computed once per chunk;
-        // merged regions change polygon/text (and drop entries), so recompute them.
-        let boxed_flags: Vec<bool> =
-            if regions.len() == stream_boxed.len() && regions == stream_regions {
-                stream_boxed
-            } else {
-                regions
-                    .iter()
-                    .map(|r| {
-                        is_boxed_critical_dimension(&page.raw_image, &r.polygon, r.text.as_deref())
-                    })
+        // merged or post-processed regions reuse matching entries and only scan new/changed boxes.
+        let boxed_flags: Vec<bool> = if regions.len() == stream_boxed.len()
+            && regions == stream_regions
+        {
+            stream_boxed
+        } else {
+            let poly_key = |poly: &[OcrPoint]| -> Vec<(u32, u32)> {
+                poly.iter()
+                    .map(|p| (p.x.to_bits(), p.y.to_bits()))
                     .collect()
             };
+            let mut cached_boxed = std::collections::HashMap::with_capacity(stream_regions.len());
+            for (sr, &boxed) in stream_regions.iter().zip(stream_boxed.iter()) {
+                cached_boxed.insert((sr.text.as_deref(), poly_key(&sr.polygon)), boxed);
+            }
+            regions
+                .iter()
+                .map(|r| {
+                    if let Some(&b) = cached_boxed.get(&(r.text.as_deref(), poly_key(&r.polygon))) {
+                        b
+                    } else {
+                        is_boxed_critical_dimension(&page.raw_image, &r.polygon, r.text.as_deref())
+                    }
+                })
+                .collect()
+        };
         let mut decisions = rules.evaluate_page_with_options(
             &parsed_dims,
             general_tolerance_override,
@@ -540,13 +555,22 @@ impl ReviewSession {
             filter: StatusFilter::All,
             dirty: false,
             undo_stack: Vec::new(),
+            revision: 0,
         })
+    }
+
+    /// Monotonic counter incremented whenever page items or statuses change.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Append incrementally recognized dimension items into one page during streaming OCR.
     pub fn append_live_items(&mut self, page_idx: usize, new_items: Vec<AnnotationItem>) {
-        if let Some(slot) = self.document.pages.get_mut(page_idx) {
+        if !new_items.is_empty()
+            && let Some(slot) = self.document.pages.get_mut(page_idx)
+        {
             slot.items.extend(new_items);
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -558,6 +582,7 @@ impl ReviewSession {
                 self.selected_item_id = first_selectable_id(&self.document, page_idx);
                 self.selected_item_ids = self.selected_item_id.into_iter().collect();
             }
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -611,6 +636,7 @@ impl ReviewSession {
             filter: StatusFilter::All,
             dirty: false,
             undo_stack: Vec::new(),
+            revision: 0,
         })
     }
 
@@ -707,6 +733,7 @@ impl ReviewSession {
             filter: StatusFilter::All,
             dirty: corrected,
             undo_stack: Vec::new(),
+            revision: 0,
         })
     }
 
@@ -826,6 +853,7 @@ impl ReviewSession {
             }
         }
 
+        self.revision = self.revision.wrapping_add(1);
         summary
     }
 
@@ -940,6 +968,7 @@ impl ReviewSession {
         self.selected_item_ids = entry.selected_item_ids;
         self.is_marked = entry.is_marked;
         self.dirty = entry.dirty;
+        self.revision = self.revision.wrapping_add(1);
         Some(entry.label)
     }
 
@@ -1000,6 +1029,7 @@ impl ReviewSession {
         }
         if changed > 0 {
             self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
         }
         changed
     }
@@ -1079,6 +1109,7 @@ impl ReviewSession {
         }
         if changed > 0 {
             self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
         }
         changed
     }
@@ -1109,6 +1140,7 @@ impl ReviewSession {
         };
         item.inspector_note = normalized;
         self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -1142,6 +1174,7 @@ impl ReviewSession {
         item.manual_override = false;
         item.status = auto_status;
         self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -1186,6 +1219,7 @@ impl ReviewSession {
         }
         if changed > 0 {
             self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
         }
         changed
     }
@@ -1217,6 +1251,7 @@ impl ReviewSession {
         let count = confirm_auto_in_page(page);
         if count > 0 {
             self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
         }
         count
     }
@@ -1238,6 +1273,7 @@ impl ReviewSession {
         }
         if count > 0 {
             self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
         }
         count
     }
@@ -1355,6 +1391,7 @@ impl ReviewSession {
         let removed = before.saturating_sub(page.items.len());
         if removed > 0 {
             self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
             if page_idx == self.current_page_idx {
                 self.selected_item_ids.retain(|id| !del_set.contains(id));
                 if self.selected_item_id.is_some_and(|id| {
@@ -1545,6 +1582,7 @@ impl ReviewSession {
         self.document.pages[page_idx].items.push(item);
         self.is_marked = true;
         self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
         if page_idx == self.current_page_idx {
             self.select_single_item(Some(next_id));
         }
@@ -1757,9 +1795,12 @@ impl ReviewSession {
         let removed = before.saturating_sub(page.items.len());
         if removed > 0 {
             self.dirty = true;
-            self.selected_item_ids.retain(|id| !id_set.contains(id));
-            if self.selected_item_id.is_some_and(|id| id_set.contains(&id)) {
-                self.selected_item_id = self.selected_item_ids.first().copied();
+            self.revision = self.revision.wrapping_add(1);
+            if page_idx == self.current_page_idx {
+                self.selected_item_ids.retain(|id| !id_set.contains(id));
+                if self.selected_item_id.is_some_and(|id| id_set.contains(&id)) {
+                    self.selected_item_id = self.selected_item_ids.first().copied();
+                }
             }
         }
         removed

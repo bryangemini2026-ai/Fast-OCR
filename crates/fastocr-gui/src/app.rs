@@ -41,12 +41,12 @@ use rfd::FileDialog;
 use crate::{
     args::GuiArgs,
     canvas::{
-        LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, PlacedBadge, ScanHudState,
-        build_loupe_crop_with_range, compute_badge_dropdown_pos, compute_badge_layout,
-        format_overlay_label, hit_test_screen_markings, make_display_texture_image, make_thumbnail,
-        markings_in_marquee, paint_add_marking_box, paint_cyber_scan_overlay, paint_exclusion_rect,
-        paint_item_badge, paint_item_leader, paint_item_polygon, paint_marquee_box,
-        paint_spotlight_dim, screen_rect_to_image_bbox,
+        LoupeCropMeta, MAX_DISPLAY_TEXTURE_SIDE, ScanHudState, build_loupe_crop_with_range,
+        compute_badge_dropdown_pos, compute_badge_layout, format_overlay_label,
+        hit_test_screen_markings, make_display_texture_image, make_thumbnail, markings_in_marquee,
+        paint_add_marking_box, paint_cyber_scan_overlay, paint_exclusion_rect, paint_item_badge,
+        paint_item_leader, paint_item_polygon, paint_marquee_box, paint_spotlight_dim,
+        screen_rect_to_image_bbox,
     },
     logger,
     numbering::{
@@ -175,6 +175,39 @@ struct ListRow {
     min_conf: Option<f32>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CanvasLayoutKey {
+    page_idx: usize,
+    revision: u64,
+    zoom_bits: u32,
+    marking_scale_bits: u32,
+    ppp_bits: u32,
+    theme_mode: ThemeMode,
+    show_overlay: bool,
+    show_text_with_gauge: bool,
+    badge_outline_only: bool,
+    filter: StatusFilter,
+    search_query: String,
+    hidden_gauges: Vec<Option<String>>,
+    extra_selected_ids: Vec<usize>,
+}
+
+struct CachedOverlayEntry {
+    item_idx: usize,
+    item_id: usize,
+    rel_screen_box: Rect,
+    rel_badge_rect: Rect,
+    rel_leader_pts: Vec<Pos2>,
+    galley: Arc<egui::Galley>,
+    color: Color32,
+}
+
+struct CachedCanvasLayout {
+    key: CanvasLayoutKey,
+    visible_ids: HashSet<usize>,
+    entries: Vec<CachedOverlayEntry>,
+}
+
 pub struct FastOcrApp {
     rules_path: PathBuf,
     assets_dir: PathBuf,
@@ -258,6 +291,7 @@ pub struct FastOcrApp {
     auto_apply_default_exclusion: bool,
     post_save_numbering_modal: bool,
     last_placed_badges: HashMap<(usize, usize), PlacedBadgeImg>,
+    badge_layout_cache: Option<CachedCanvasLayout>,
     numbering_pages: HashMap<usize, Vec<NumberingItem>>,
     numbering_undo: Vec<(usize, Vec<NumberingItem>)>,
     next_numbering_id: usize,
@@ -317,13 +351,15 @@ impl FastOcrApp {
 
         let initial_shortcuts = load_gauge_shortcuts(&shortcuts_config_path(&args.rules_path));
         let settings_path = gui_settings_path(&args.rules_path);
-        let initial_wheel_default = load_default_wheel_zoom_step_pct(&settings_path);
-        let (initial_focus_pct, initial_auto_zoom) = load_focus_zoom_settings(&settings_path);
-        let initial_marking_scale = load_marking_scale(&settings_path);
-        let initial_print_marking_scale = load_print_marking_scale(&settings_path);
-        let initial_badge_outline_only = load_badge_outline_only(&settings_path);
-        let (initial_excl_norm, initial_auto_excl) = load_default_exclusion(&settings_path);
-        let (initial_num_font, initial_num_color) = load_numbering_style(&settings_path);
+        let settings_map = read_gui_settings_map(&settings_path);
+        let initial_wheel_default = load_default_wheel_zoom_step_pct_from_map(&settings_map);
+        let (initial_focus_pct, initial_auto_zoom) =
+            load_focus_zoom_settings_from_map(&settings_map);
+        let initial_marking_scale = load_marking_scale_from_map(&settings_map);
+        let initial_print_marking_scale = load_print_marking_scale_from_map(&settings_map);
+        let initial_badge_outline_only = load_badge_outline_only_from_map(&settings_map);
+        let (initial_excl_norm, initial_auto_excl) = load_default_exclusion_from_map(&settings_map);
+        let (initial_num_font, initial_num_color) = load_numbering_style_from_map(&settings_map);
         let initial_learning = LearningStore::load_file(learning_config_path(&args.rules_path));
         let update = UpdateController::new(VERSION);
 
@@ -414,6 +450,7 @@ impl FastOcrApp {
             auto_apply_default_exclusion: initial_auto_excl,
             post_save_numbering_modal: false,
             last_placed_badges: HashMap::new(),
+            badge_layout_cache: None,
             numbering_pages: HashMap::new(),
             numbering_undo: Vec::new(),
             next_numbering_id: 1,
@@ -756,6 +793,7 @@ impl FastOcrApp {
             })
             .collect();
         self.last_placed_badges.clear();
+        self.badge_layout_cache = None;
         logger::log_info(&format!(
             "계측기 마킹 시작: file={} | pages={} | engine_cached={} | filter_non_dimensions={} | rules={} | assets={}",
             source_file,
@@ -1181,6 +1219,7 @@ impl FastOcrApp {
         self.selected_exclusion_id = None;
         self.exclusion_drag = None;
         self.last_placed_badges.clear();
+        self.badge_layout_cache = None;
         self.numbering_pages.clear();
         self.numbering_undo.clear();
         self.selected_numbering_id = None;
@@ -1391,7 +1430,8 @@ impl FastOcrApp {
         let include_markings = self.print_include_markings;
         let print_scale = self.print_marking_scale;
         let outline_only = self.badge_outline_only;
-        let font = if include_markings {
+        let with_markings = include_markings && self.session.as_ref().is_some_and(|s| s.is_marked);
+        let font = if with_markings {
             match self.ensure_render_font() {
                 Ok(face) => Some(face.clone()),
                 Err(msg) => {
@@ -1405,23 +1445,23 @@ impl FastOcrApp {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let out_dir = std::env::temp_dir().join("fastocr-print");
-        let (paths, list_file) = match write_print_job_pages(
-            session,
-            font.as_ref(),
-            all_pages,
-            include_markings,
-            print_scale,
-            outline_only,
-            &out_dir,
-        ) {
-            Ok(res) => res,
+        let inputs = match collect_print_page_inputs(session, all_pages, with_markings) {
+            Ok(inputs) => inputs,
             Err(err) => {
-                self.set_error(format!("인쇄 파일 생성 실패: {err}"));
+                self.set_error(format!("인쇄 파일 준비 실패: {err}"));
                 return;
             }
         };
-        match spawn_system_print_dialog(&paths, &list_file, ctx.clone()) {
+        let page_count = inputs.len();
+        let out_dir = std::env::temp_dir().join("fastocr-print");
+        match spawn_print_job(
+            inputs,
+            font,
+            print_scale,
+            outline_only,
+            out_dir,
+            ctx.clone(),
+        ) {
             Ok(rx) => {
                 self.pending_print = Some(rx);
             }
@@ -1431,20 +1471,12 @@ impl FastOcrApp {
             }
         }
         logger::log_info(&format!(
-            "인쇄 대화상자 실행: pages={} | first={} | all_pages={} | markings={} | print_scale={:.2} | outline_only={}",
-            paths.len(),
-            paths
-                .first()
-                .map_or_else(String::new, |p| p.display().to_string()),
-            all_pages,
-            include_markings,
-            print_scale,
-            outline_only,
+            "인쇄 대화상자 백그라운드 실행: pages={page_count} | all_pages={all_pages} | markings={include_markings} | print_scale={print_scale:.2} | outline_only={outline_only}"
         ));
         self.show_print_modal = false;
         self.last_error = None;
         self.status_message = format!(
-            "Windows 인쇄 대화상자를 여는 중... (인쇄 마킹 크기 {:.0}%)",
+            "인쇄 이미지 생성 및 Windows 인쇄 대화상자를 여는 중... (인쇄 마킹 크기 {:.0}%)",
             print_scale * 100.0
         );
     }
@@ -2311,13 +2343,13 @@ impl FastOcrApp {
         if no_mods && ctx.input(|i| i.key_pressed(Key::O)) {
             self.show_overlay = !self.show_overlay;
         }
-        if ctx.input(|i| i.key_pressed(Key::H)) {
+        if no_mods && ctx.input(|i| i.key_pressed(Key::H)) {
             self.spotlight_selected = !self.spotlight_selected;
         }
-        if ctx.input(|i| i.key_pressed(Key::T)) {
+        if no_mods && ctx.input(|i| i.key_pressed(Key::T)) {
             self.show_text_with_gauge = !self.show_text_with_gauge;
         }
-        if ctx.input(|i| i.key_pressed(Key::F)) {
+        if no_mods && ctx.input(|i| i.key_pressed(Key::F)) {
             self.focus_selected_item_force_zoom();
         }
         if ctx.input(|i| i.key_pressed(Key::Num0)) {
@@ -2360,7 +2392,7 @@ impl FastOcrApp {
                     self.loupe_cache = None;
                     self.status_message = "마킹 선택을 해제했습니다.".to_owned();
                 }
-            } else if ctx.input(|i| i.key_pressed(Key::N) || i.key_pressed(Key::Space)) {
+            } else if no_mods && ctx.input(|i| i.key_pressed(Key::N) || i.key_pressed(Key::Space)) {
                 self.jump_next_needs_review();
             } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
                 self.canvas_badge_menu = None;
@@ -7510,18 +7542,21 @@ impl FastOcrApp {
                 };
 
                 struct PreparedOverlay {
-                    item: AnnotationItem,
-                    dimmed: bool,
+                    item_idx: usize,
+                    item_id: usize,
                     reveal: f32,
-                    screen_box: Rect,
-                    layout: PlacedBadge,
+                    badge_rect: Rect,
+                    leader_pts: Vec<Pos2>,
                     galley: Arc<egui::Galley>,
                     color: Color32,
                 }
 
-                let mut prepared: Vec<PreparedOverlay> = Vec::new();
+                let mut active_visible_ids: Option<HashSet<usize>> = None;
+                let mut active_prepared: Vec<PreparedOverlay> = Vec::new();
                 let mut hit_entries: Vec<(usize, Rect, Rect)> = Vec::new();
                 let numbering_mode = self.right_panel_tab == RightPanelTab::Numbering;
+                let has_active_arrivals = self.item_arrivals.keys().any(|&(p, _)| p == page_idx);
+                let mut using_cached_layout = false;
 
                 if numbering_mode {
                     let img_pos_from_screen = |pos: Pos2| {
@@ -7942,128 +7977,81 @@ impl FastOcrApp {
                 if let Some(session) = self.session.as_ref()
                     && let Some(page) = session.document.pages.get(page_idx)
                 {
-                    let initial_selected_set: HashSet<usize> =
-                        session.selected_ids_sorted().into_iter().collect();
-                    let visible_ids: HashSet<usize> = session
-                        .visible_items_filtered(page_idx, &self.search_query)
-                        .into_iter()
-                        .map(|it| it.id)
-                        .collect();
+                    let img_origin_vec = img_rect.min.to_vec2();
+                    if has_active_arrivals {
+                        self.badge_layout_cache = None;
+                        let initial_selected_set: HashSet<usize> =
+                            session.selected_ids_sorted().into_iter().collect();
+                        let visible_ids: HashSet<usize> = session
+                            .visible_items_filtered(page_idx, &self.search_query)
+                            .into_iter()
+                            .map(|it| it.id)
+                            .collect();
 
-                    let dim_obstacles: Vec<Option<Rect>> = page
-                        .items
-                        .iter()
-                        .map(|it| {
-                            if !self.is_gauge_visible(it.gauge.as_deref()) {
-                                return None;
-                            }
-                            live_reveal_progress(&self.item_arrivals, page_idx, it.id, now)?;
-                            finite_bbox(&it.polygon).map(|(x0, y0, x1, y1)| {
-                                Rect::from_min_max(to_screen(x0, y0), to_screen(x1, y1)).expand(4.0)
+                        let dim_obstacles: Vec<Option<Rect>> = page
+                            .items
+                            .iter()
+                            .map(|it| {
+                                if !self.is_gauge_visible(it.gauge.as_deref()) {
+                                    return None;
+                                }
+                                live_reveal_progress(&self.item_arrivals, page_idx, it.id, now)?;
+                                finite_bbox(&it.polygon).map(|(x0, y0, x1, y1)| {
+                                    Rect::from_min_max(to_screen(x0, y0), to_screen(x1, y1))
+                                        .expand(4.0)
+                                })
                             })
-                        })
-                        .collect();
+                            .collect();
 
-                    let ms = self.marking_scale.clamp(MIN_MARKING_SCALE, MAX_MARKING_SCALE);
-                    let font_size = (13.0 * self.zoom.clamp(0.7, 1.3) * ms).clamp(9.0, 38.0);
-                    let badge_pad = Vec2::new(10.0 * ms, 4.0 * ms);
-                    let layout_bounds = img_rect.expand(56.0);
-                    let mut placed_badges: Vec<Rect> = Vec::with_capacity(page.items.len());
-                    let mut placed_leaders: Vec<(Pos2, Pos2)> =
-                        Vec::with_capacity(page.items.len() * 2);
-                    let mut deferred_dimmed = Vec::new();
+                        let ms = self.marking_scale.clamp(MIN_MARKING_SCALE, MAX_MARKING_SCALE);
+                        let font_size = (13.0 * self.zoom.clamp(0.7, 1.3) * ms).clamp(9.0, 38.0);
+                        let badge_pad = Vec2::new(10.0 * ms, 4.0 * ms);
+                        let layout_bounds = img_rect.expand(56.0);
+                        let mut placed_badges: Vec<Rect> = Vec::with_capacity(page.items.len());
+                        let mut placed_leaders: Vec<(Pos2, Pos2)> =
+                            Vec::with_capacity(page.items.len() * 2);
+                        let mut deferred_dimmed = Vec::new();
 
-                    let outline_only = self.badge_outline_only;
-                    let badge_text_color = |gauge_color: Color32, reveal: f32| {
-                        let base = if outline_only {
-                            gauge_color
-                        } else {
-                            Color32::WHITE
+                        let outline_only = self.badge_outline_only;
+                        let badge_text_color = |gauge_color: Color32, reveal: f32| {
+                            let base = if outline_only {
+                                gauge_color
+                            } else {
+                                Color32::WHITE
+                            };
+                            let ease = 1.0 - (1.0 - reveal.clamp(0.0, 1.0)).powi(3);
+                            let alpha = ((255.0 * ease).round().clamp(0.0, 255.0)) as u8;
+                            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
                         };
-                        let ease = 1.0 - (1.0 - reveal.clamp(0.0, 1.0)).powi(3);
-                        let alpha = ((255.0 * ease).round().clamp(0.0, 255.0)) as u8;
-                        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
-                    };
 
-                    // Compute deterministic badge positions for all revealed visible items BEFORE pointer hit-testing.
-                    for (idx, item) in page.items.iter().enumerate() {
-                        if !self.is_gauge_visible(item.gauge.as_deref()) {
-                            continue;
-                        }
-                        let Some(reveal) =
-                            live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
-                        else {
-                            continue;
-                        };
-                        let is_selected = initial_selected_set.contains(&item.id);
-                        let is_dimmed = !visible_ids.contains(&item.id);
-                        if !self.show_overlay && !is_selected {
-                            continue;
-                        }
-                        if is_dimmed {
-                            if is_selected {
-                                deferred_dimmed.push((idx, item, reveal));
+                        for (idx, item) in page.items.iter().enumerate() {
+                            if !self.is_gauge_visible(item.gauge.as_deref()) {
+                                continue;
                             }
-                            continue;
-                        }
-                        let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon) else {
-                            continue;
-                        };
-                        let screen_box =
-                            Rect::from_min_max(to_screen(min_x, min_y), to_screen(max_x, max_y));
-                        let color = pal.gauge_color(item.gauge.as_deref());
-                        let label = format_overlay_label(item, self.show_text_with_gauge);
-                        let galley = painter.layout_no_wrap(
-                            label,
-                            FontId::proportional(font_size),
-                            badge_text_color(color, reveal),
-                        );
-                        let badge_size = galley.size() + badge_pad;
-                        let layout = compute_badge_layout(
-                            screen_box,
-                            badge_size,
-                            layout_bounds,
-                            idx,
-                            &dim_obstacles,
-                            &placed_badges,
-                            &placed_leaders,
-                        );
-                        let br = layout.badge_rect;
-                        let anc = layout.leader_pts.first().copied().unwrap_or(screen_box.center());
-                        self.last_placed_badges.insert(
-                            (page_idx, item.id),
-                            (
-                                (
-                                    (br.min.x - img_rect.min.x) / self.zoom,
-                                    (br.min.y - img_rect.min.y) / self.zoom,
-                                    (br.max.x - img_rect.min.x) / self.zoom,
-                                    (br.max.y - img_rect.min.y) / self.zoom,
-                                ),
-                                (
-                                    (anc.x - img_rect.min.x) / self.zoom,
-                                    (anc.y - img_rect.min.y) / self.zoom,
-                                ),
-                            ),
-                        );
-                        placed_badges.push(layout.badge_rect);
-                        for seg in layout.leader_pts.windows(2) {
-                            placed_leaders.push((seg[0], seg[1]));
-                        }
-                        hit_entries.push((item.id, screen_box, layout.badge_rect));
-                        prepared.push(PreparedOverlay {
-                            item: item.clone(),
-                            dimmed: false,
-                            reveal,
-                            screen_box,
-                            layout,
-                            galley,
-                            color,
-                        });
-                    }
-                    for (idx, item, reveal) in deferred_dimmed {
-                        if let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon) {
-                            let screen_box =
-                                Rect::from_min_max(to_screen(min_x, min_y), to_screen(max_x, max_y));
+                            let Some(reveal) =
+                                live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
+                            else {
+                                continue;
+                            };
+                            let is_selected = initial_selected_set.contains(&item.id);
+                            let is_dimmed = !visible_ids.contains(&item.id);
+                            if !self.show_overlay && !is_selected {
+                                continue;
+                            }
+                            if is_dimmed {
+                                if is_selected {
+                                    deferred_dimmed.push((idx, item, reveal));
+                                }
+                                continue;
+                            }
+                            let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon)
+                            else {
+                                continue;
+                            };
+                            let screen_box = Rect::from_min_max(
+                                to_screen(min_x, min_y),
+                                to_screen(max_x, max_y),
+                            );
                             let color = pal.gauge_color(item.gauge.as_deref());
                             let label = format_overlay_label(item, self.show_text_with_gauge);
                             let galley = painter.layout_no_wrap(
@@ -8081,20 +8069,305 @@ impl FastOcrApp {
                                 &placed_badges,
                                 &placed_leaders,
                             );
+                            let br = layout.badge_rect;
+                            let anc = layout.leader_pts.first().copied().unwrap_or(screen_box.center());
+                            self.last_placed_badges.insert(
+                                (page_idx, item.id),
+                                (
+                                    (
+                                        (br.min.x - img_rect.min.x) / self.zoom,
+                                        (br.min.y - img_rect.min.y) / self.zoom,
+                                        (br.max.x - img_rect.min.x) / self.zoom,
+                                        (br.max.y - img_rect.min.y) / self.zoom,
+                                    ),
+                                    (
+                                        (anc.x - img_rect.min.x) / self.zoom,
+                                        (anc.y - img_rect.min.y) / self.zoom,
+                                    ),
+                                ),
+                            );
                             placed_badges.push(layout.badge_rect);
                             for seg in layout.leader_pts.windows(2) {
                                 placed_leaders.push((seg[0], seg[1]));
                             }
                             hit_entries.push((item.id, screen_box, layout.badge_rect));
-                            prepared.push(PreparedOverlay {
-                                item: item.clone(),
-                                dimmed: true,
+                            active_prepared.push(PreparedOverlay {
+                                item_idx: idx,
+                                item_id: item.id,
                                 reveal,
-                                screen_box,
-                                layout,
+                                badge_rect: layout.badge_rect,
+                                leader_pts: layout.leader_pts,
                                 galley,
                                 color,
                             });
+                        }
+                        for (idx, item, reveal) in deferred_dimmed {
+                            if let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon) {
+                                let screen_box = Rect::from_min_max(
+                                    to_screen(min_x, min_y),
+                                    to_screen(max_x, max_y),
+                                );
+                                let color = pal.gauge_color(item.gauge.as_deref());
+                                let label = format_overlay_label(item, self.show_text_with_gauge);
+                                let galley = painter.layout_no_wrap(
+                                    label,
+                                    FontId::proportional(font_size),
+                                    badge_text_color(color, reveal),
+                                );
+                                let badge_size = galley.size() + badge_pad;
+                                let layout = compute_badge_layout(
+                                    screen_box,
+                                    badge_size,
+                                    layout_bounds,
+                                    idx,
+                                    &dim_obstacles,
+                                    &placed_badges,
+                                    &placed_leaders,
+                                );
+                                placed_badges.push(layout.badge_rect);
+                                for seg in layout.leader_pts.windows(2) {
+                                    placed_leaders.push((seg[0], seg[1]));
+                                }
+                                hit_entries.push((item.id, screen_box, layout.badge_rect));
+                                active_prepared.push(PreparedOverlay {
+                                    item_idx: idx,
+                                    item_id: item.id,
+                                    reveal,
+                                    badge_rect: layout.badge_rect,
+                                    leader_pts: layout.leader_pts,
+                                    galley,
+                                    color,
+                                });
+                            }
+                        }
+                        active_visible_ids = Some(visible_ids);
+                    } else {
+                        let revision = session.revision();
+                        let zoom_bits = cur_zoom.to_bits();
+                        let marking_scale_bits = self.marking_scale.to_bits();
+                        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+                        let mut hidden_sorted: Vec<Option<String>> =
+                            self.hidden_gauges.iter().cloned().collect();
+                        hidden_sorted.sort();
+                        let selected_sorted = session.selected_ids_sorted();
+
+                        let cache_hit = self.badge_layout_cache.as_ref().is_some_and(|cached| {
+                            if cached.key.page_idx != page_idx
+                                || cached.key.revision != revision
+                                || cached.key.zoom_bits != zoom_bits
+                                || cached.key.marking_scale_bits != marking_scale_bits
+                                || cached.key.ppp_bits != ppp_bits
+                                || cached.key.theme_mode != self.theme_mode
+                                || cached.key.show_overlay != self.show_overlay
+                                || cached.key.show_text_with_gauge != self.show_text_with_gauge
+                                || cached.key.badge_outline_only != self.badge_outline_only
+                                || cached.key.filter != session.filter
+                                || cached.key.search_query != self.search_query
+                                || cached.key.hidden_gauges != hidden_sorted
+                            {
+                                return false;
+                            }
+                            let mut extra_sel = cached.key.extra_selected_ids.iter().copied();
+                            for &id in &selected_sorted {
+                                    if (!self.show_overlay || !cached.visible_ids.contains(&id))
+                                        && extra_sel.next() != Some(id)
+                                    {
+                                        return false;
+                                    }
+                            }
+                            extra_sel.next().is_none()
+                        });
+
+                        if !cache_hit {
+                            let initial_selected_set: HashSet<usize> =
+                                selected_sorted.iter().copied().collect();
+                            let visible_ids: HashSet<usize> = session
+                                .visible_items_filtered(page_idx, &self.search_query)
+                                .into_iter()
+                                .map(|it| it.id)
+                                .collect();
+                            let extra_selected_ids: Vec<usize> = selected_sorted
+                                .iter()
+                                .copied()
+                                .filter(|id| !self.show_overlay || !visible_ids.contains(id))
+                                .collect();
+
+                            let to_rel = |x: f32, y: f32| Pos2::new(x * cur_zoom, y * cur_zoom);
+                            let dim_obstacles: Vec<Option<Rect>> = page
+                                .items
+                                .iter()
+                                .map(|it| {
+                                    if !self.is_gauge_visible(it.gauge.as_deref()) {
+                                        return None;
+                                    }
+                                    finite_bbox(&it.polygon).map(|(x0, y0, x1, y1)| {
+                                        Rect::from_min_max(to_rel(x0, y0), to_rel(x1, y1))
+                                            .expand(4.0)
+                                    })
+                                })
+                                .collect();
+
+                            let ms = self.marking_scale.clamp(MIN_MARKING_SCALE, MAX_MARKING_SCALE);
+                            let font_size =
+                                (13.0 * cur_zoom.clamp(0.7, 1.3) * ms).clamp(9.0, 38.0);
+                            let badge_pad = Vec2::new(10.0 * ms, 4.0 * ms);
+                            let layout_bounds = Rect::from_min_size(Pos2::ZERO, draw_size).expand(56.0);
+                            let mut placed_badges: Vec<Rect> = Vec::with_capacity(page.items.len());
+                            let mut placed_leaders: Vec<(Pos2, Pos2)> =
+                                Vec::with_capacity(page.items.len() * 2);
+                            let mut deferred_dimmed = Vec::new();
+                            let mut cached_entries = Vec::with_capacity(page.items.len());
+
+                            let outline_only = self.badge_outline_only;
+                            let badge_text_color = |gauge_color: Color32| {
+                                if outline_only {
+                                    gauge_color
+                                } else {
+                                    Color32::WHITE
+                                }
+                            };
+
+                            for (idx, item) in page.items.iter().enumerate() {
+                                if !self.is_gauge_visible(item.gauge.as_deref()) {
+                                    continue;
+                                }
+                                let is_selected = initial_selected_set.contains(&item.id);
+                                let is_dimmed = !visible_ids.contains(&item.id);
+                                if !self.show_overlay && !is_selected {
+                                    continue;
+                                }
+                                if is_dimmed {
+                                    if is_selected {
+                                        deferred_dimmed.push((idx, item));
+                                    }
+                                    continue;
+                                }
+                                let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon)
+                                else {
+                                    continue;
+                                };
+                                let rel_box = Rect::from_min_max(
+                                    to_rel(min_x, min_y),
+                                    to_rel(max_x, max_y),
+                                );
+                                let color = pal.gauge_color(item.gauge.as_deref());
+                                let label = format_overlay_label(item, self.show_text_with_gauge);
+                                let galley = painter.layout_no_wrap(
+                                    label,
+                                    FontId::proportional(font_size),
+                                    badge_text_color(color),
+                                );
+                                let badge_size = galley.size() + badge_pad;
+                                let layout = compute_badge_layout(
+                                    rel_box,
+                                    badge_size,
+                                    layout_bounds,
+                                    idx,
+                                    &dim_obstacles,
+                                    &placed_badges,
+                                    &placed_leaders,
+                                );
+                                let br = layout.badge_rect;
+                                let anc = layout.leader_pts.first().copied().unwrap_or(rel_box.center());
+                                self.last_placed_badges.insert(
+                                    (page_idx, item.id),
+                                    (
+                                        (
+                                            br.min.x / cur_zoom,
+                                            br.min.y / cur_zoom,
+                                            br.max.x / cur_zoom,
+                                            br.max.y / cur_zoom,
+                                        ),
+                                        (anc.x / cur_zoom, anc.y / cur_zoom),
+                                    ),
+                                );
+                                placed_badges.push(layout.badge_rect);
+                                for seg in layout.leader_pts.windows(2) {
+                                    placed_leaders.push((seg[0], seg[1]));
+                                }
+                                cached_entries.push(CachedOverlayEntry {
+                                    item_idx: idx,
+                                    item_id: item.id,
+                                    rel_screen_box: rel_box,
+                                    rel_badge_rect: layout.badge_rect,
+                                    rel_leader_pts: layout.leader_pts,
+                                    galley,
+                                    color,
+                                });
+                            }
+                            for (idx, item) in deferred_dimmed {
+                                if let Some((min_x, min_y, max_x, max_y)) =
+                                    finite_bbox(&item.polygon)
+                                {
+                                    let rel_box = Rect::from_min_max(
+                                        to_rel(min_x, min_y),
+                                        to_rel(max_x, max_y),
+                                    );
+                                    let color = pal.gauge_color(item.gauge.as_deref());
+                                    let label =
+                                        format_overlay_label(item, self.show_text_with_gauge);
+                                    let galley = painter.layout_no_wrap(
+                                        label,
+                                        FontId::proportional(font_size),
+                                        badge_text_color(color),
+                                    );
+                                    let badge_size = galley.size() + badge_pad;
+                                    let layout = compute_badge_layout(
+                                        rel_box,
+                                        badge_size,
+                                        layout_bounds,
+                                        idx,
+                                        &dim_obstacles,
+                                        &placed_badges,
+                                        &placed_leaders,
+                                    );
+                                    placed_badges.push(layout.badge_rect);
+                                    for seg in layout.leader_pts.windows(2) {
+                                        placed_leaders.push((seg[0], seg[1]));
+                                    }
+                                    cached_entries.push(CachedOverlayEntry {
+                                        item_idx: idx,
+                                        item_id: item.id,
+                                        rel_screen_box: rel_box,
+                                        rel_badge_rect: layout.badge_rect,
+                                        rel_leader_pts: layout.leader_pts,
+                                        galley,
+                                        color,
+                                    });
+                                }
+                            }
+
+                            self.badge_layout_cache = Some(CachedCanvasLayout {
+                                key: CanvasLayoutKey {
+                                    page_idx,
+                                    revision,
+                                    zoom_bits,
+                                    marking_scale_bits,
+                                    ppp_bits,
+                                    theme_mode: self.theme_mode,
+                                    show_overlay: self.show_overlay,
+                                    show_text_with_gauge: self.show_text_with_gauge,
+                                    badge_outline_only: self.badge_outline_only,
+                                    filter: session.filter,
+                                    search_query: self.search_query.clone(),
+                                    hidden_gauges: hidden_sorted,
+                                    extra_selected_ids,
+                                },
+                                visible_ids,
+                                entries: cached_entries,
+                            });
+                        }
+
+                        if let Some(cached) = self.badge_layout_cache.as_ref() {
+                            hit_entries.reserve(cached.entries.len());
+                            for entry in &cached.entries {
+                                hit_entries.push((
+                                    entry.item_id,
+                                    entry.rel_screen_box.translate(img_origin_vec),
+                                    entry.rel_badge_rect.translate(img_origin_vec),
+                                ));
+                            }
+                            using_cached_layout = true;
                         }
                     }
                 }
@@ -8304,6 +8577,9 @@ impl FastOcrApp {
                         self.draft_key = None;
                         self.scroll_list_to_selected = true;
                         self.right_panel_tab = RightPanelTab::Dimensions;
+                        if !self.show_overlay {
+                            ui.ctx().request_repaint();
+                        }
                     } else if !ctrl_down {
                         self.canvas_badge_menu = None;
                         if let Some(session) = self.session.as_mut()
@@ -8344,6 +8620,9 @@ impl FastOcrApp {
                         self.draft_key = None;
                         self.scroll_list_to_selected = true;
                         self.right_panel_tab = RightPanelTab::Dimensions;
+                        if !self.show_overlay {
+                            ui.ctx().request_repaint();
+                        }
                     } else {
                         self.canvas_badge_menu = None;
                     }
@@ -8379,16 +8658,32 @@ impl FastOcrApp {
                 if let Some(session) = self.session.as_ref()
                     && let Some(page) = session.document.pages.get(page_idx)
                 {
+                    let img_origin_vec = img_rect.min.to_vec2();
+                    let cached_opt = if using_cached_layout {
+                        self.badge_layout_cache
+                            .as_ref()
+                            .filter(|c| c.key.page_idx == page_idx)
+                    } else {
+                        None
+                    };
                     let selected_ids_now: HashSet<usize> = session
                         .selected_ids_sorted()
                         .into_iter()
                         .chain(marquee_preview_set.iter().copied())
                         .collect();
-                    let visible_ids: HashSet<usize> = session
-                        .visible_items_filtered(page_idx, &self.search_query)
-                        .into_iter()
-                        .map(|it| it.id)
-                        .collect();
+                    let fallback_visible_ids;
+                    let visible_ids: &HashSet<usize> = if let Some(cached) = cached_opt {
+                        &cached.visible_ids
+                    } else if let Some(ref vis) = active_visible_ids {
+                        vis
+                    } else {
+                        fallback_visible_ids = session
+                            .visible_items_filtered(page_idx, &self.search_query)
+                            .into_iter()
+                            .map(|it| it.id)
+                            .collect();
+                        &fallback_visible_ids
+                    };
 
                     if self.spotlight_selected
                         && self.show_overlay
@@ -8403,10 +8698,17 @@ impl FastOcrApp {
                     {
                         let mut focus_screen =
                             Rect::from_min_max(to_screen(bx0, by0), to_screen(bx1, by1));
-                        if let Some(placed) =
-                            prepared.iter().find(|p| p.item.id == sel_item.id)
+                        if let Some(cached) = cached_opt {
+                            if let Some(placed) =
+                                cached.entries.iter().find(|p| p.item_id == sel_item.id)
+                            {
+                                focus_screen = focus_screen
+                                    .union(placed.rel_badge_rect.translate(img_origin_vec));
+                            }
+                        } else if let Some(placed) =
+                            active_prepared.iter().find(|p| p.item_id == sel_item.id)
                         {
-                            focus_screen = focus_screen.union(placed.layout.badge_rect);
+                            focus_screen = focus_screen.union(placed.badge_rect);
                         }
                         paint_spotlight_dim(&painter, img_rect, focus_screen, pal.dim_overlay);
                     }
@@ -8430,115 +8732,213 @@ impl FastOcrApp {
                     }
 
                     // Layer 1: Polygons (dimmed items + normal non-selected/non-hovered items).
-                    for pass_dimmed in [true, false] {
-                        for item in &page.items {
-                            if !self.is_gauge_visible(item.gauge.as_deref()) {
-                                continue;
-                            }
-                            let Some(reveal) =
-                                live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
-                            else {
-                                continue;
-                            };
-                            let is_selected = selected_ids_now.contains(&item.id);
-                            let is_hovered = effective_hovered_id == Some(item.id);
-                            let is_dimmed = !visible_ids.contains(&item.id);
-                            if !is_selected && !is_hovered && is_dimmed == pass_dimmed && self.show_overlay {
-                                paint_item_polygon(
-                                    &painter,
-                                    item,
-                                    false,
-                                    false,
-                                    is_dimmed,
-                                    self.badge_outline_only,
-                                    reveal,
-                                    self.marking_scale,
-                                    pal,
-                                    &to_screen,
-                                );
+                    if self.show_overlay {
+                        for pass_dimmed in [true, false] {
+                            for item in &page.items {
+                                if !gauge_is_visible(&self.hidden_gauges, item.gauge.as_deref()) {
+                                    continue;
+                                }
+                                let Some(reveal) =
+                                    live_reveal_progress(&self.item_arrivals, page_idx, item.id, now)
+                                else {
+                                    continue;
+                                };
+                                let is_selected = selected_ids_now.contains(&item.id);
+                                let is_hovered = effective_hovered_id == Some(item.id);
+                                let is_dimmed = !visible_ids.contains(&item.id);
+                                if !is_selected && !is_hovered && is_dimmed == pass_dimmed {
+                                    paint_item_polygon(
+                                        &painter,
+                                        item,
+                                        false,
+                                        false,
+                                        is_dimmed,
+                                        self.badge_outline_only,
+                                        reveal,
+                                        self.marking_scale,
+                                        pal,
+                                        &to_screen,
+                                    );
+                                }
                             }
                         }
                     }
 
-                    // Layer 2: Normal CAD leader lines underneath ALL badges.
-                    for entry in prepared.iter().filter(|e| {
-                        !selected_ids_now.contains(&e.item.id)
-                            && effective_hovered_id != Some(e.item.id)
-                    }) {
-                        paint_item_leader(
-                            &painter,
-                            &entry.layout.leader_pts,
-                            entry.color,
-                            false,
-                            false,
-                            entry.reveal,
-                            self.marking_scale,
-                        );
-                    }
-                    // Layer 3: Normal pill badges cleanly above all leaders.
-                    for entry in prepared.iter().filter(|e| {
-                        !selected_ids_now.contains(&e.item.id)
-                            && effective_hovered_id != Some(e.item.id)
-                    }) {
-                        paint_item_badge(
-                            &painter,
-                            entry.layout.badge_rect,
-                            Arc::clone(&entry.galley),
-                            entry.color,
-                            false,
-                            self.badge_outline_only,
-                            entry.reveal,
-                            self.marking_scale,
-                            pal,
-                        );
-                    }
-                    // Layer 4: Hovered, then Selected items (polygon + leader + badge) crisp on top.
-                    for pass_selected in [false, true] {
-                        for entry in prepared.iter().filter(|e| {
-                            let is_sel = selected_ids_now.contains(&e.item.id);
-                            let is_hov = effective_hovered_id == Some(e.item.id);
-                            if pass_selected {
-                                is_sel
-                            } else {
-                                is_hov && !is_sel
+                    if let Some(cached) = cached_opt {
+                        let mut pts_buf = [Pos2::ZERO; 3];
+                        let translate_pts = |src: &[Pos2], dst: &mut [Pos2; 3]| -> usize {
+                            let n = src.len().min(3);
+                            for (dst_pt, &src_pt) in dst.iter_mut().zip(src.iter()).take(n) {
+                                *dst_pt = src_pt + img_origin_vec;
                             }
+                            n
+                        };
+                        // Layer 2: Normal CAD leader lines underneath ALL badges.
+                        for entry in cached.entries.iter().filter(|e| {
+                            !selected_ids_now.contains(&e.item_id)
+                                && effective_hovered_id != Some(e.item_id)
                         }) {
-                            let is_sel = selected_ids_now.contains(&entry.item.id);
-                            let is_hov = effective_hovered_id == Some(entry.item.id);
-                            let _ = entry.screen_box;
-                            let _ = entry.dimmed;
-                            paint_item_polygon(
+                            let n = translate_pts(&entry.rel_leader_pts, &mut pts_buf);
+                            paint_item_leader(
                                 &painter,
-                                &entry.item,
-                                is_sel,
-                                is_hov,
+                                &pts_buf[..n],
+                                entry.color,
+                                false,
+                                false,
+                                1.0,
+                                self.marking_scale,
+                            );
+                        }
+                        // Layer 3: Normal pill badges cleanly above all leaders.
+                        for entry in cached.entries.iter().filter(|e| {
+                            !selected_ids_now.contains(&e.item_id)
+                                && effective_hovered_id != Some(e.item_id)
+                        }) {
+                            paint_item_badge(
+                                &painter,
+                                entry.rel_badge_rect.translate(img_origin_vec),
+                                Arc::clone(&entry.galley),
+                                entry.color,
+                                false,
+                                self.badge_outline_only,
+                                1.0,
+                                self.marking_scale,
+                                pal,
+                            );
+                        }
+                        // Layer 4: Hovered, then Selected items (polygon + leader + badge) crisp on top.
+                        for pass_selected in [false, true] {
+                            for entry in cached.entries.iter().filter(|e| {
+                                let is_sel = selected_ids_now.contains(&e.item_id);
+                                let is_hov = effective_hovered_id == Some(e.item_id);
+                                if pass_selected {
+                                    is_sel
+                                } else {
+                                    is_hov && !is_sel
+                                }
+                            }) {
+                                let Some(item) = page.items.get(entry.item_idx) else {
+                                    continue;
+                                };
+                                let is_sel = selected_ids_now.contains(&entry.item_id);
+                                let is_hov = effective_hovered_id == Some(entry.item_id);
+                                paint_item_polygon(
+                                    &painter,
+                                    item,
+                                    is_sel,
+                                    is_hov,
+                                    false,
+                                    self.badge_outline_only,
+                                    1.0,
+                                    self.marking_scale,
+                                    pal,
+                                    &to_screen,
+                                );
+                                let n = translate_pts(&entry.rel_leader_pts, &mut pts_buf);
+                                paint_item_leader(
+                                    &painter,
+                                    &pts_buf[..n],
+                                    entry.color,
+                                    is_sel,
+                                    is_hov,
+                                    1.0,
+                                    self.marking_scale,
+                                );
+                                paint_item_badge(
+                                    &painter,
+                                    entry.rel_badge_rect.translate(img_origin_vec),
+                                    Arc::clone(&entry.galley),
+                                    entry.color,
+                                    is_sel,
+                                    self.badge_outline_only,
+                                    1.0,
+                                    self.marking_scale,
+                                    pal,
+                                );
+                            }
+                        }
+                    } else {
+                        // Layer 2: Normal CAD leader lines underneath ALL badges.
+                        for entry in active_prepared.iter().filter(|e| {
+                            !selected_ids_now.contains(&e.item_id)
+                                && effective_hovered_id != Some(e.item_id)
+                        }) {
+                            paint_item_leader(
+                                &painter,
+                                &entry.leader_pts,
+                                entry.color,
+                                false,
+                                false,
+                                entry.reveal,
+                                self.marking_scale,
+                            );
+                        }
+                        // Layer 3: Normal pill badges cleanly above all leaders.
+                        for entry in active_prepared.iter().filter(|e| {
+                            !selected_ids_now.contains(&e.item_id)
+                                && effective_hovered_id != Some(e.item_id)
+                        }) {
+                            paint_item_badge(
+                                &painter,
+                                entry.badge_rect,
+                                Arc::clone(&entry.galley),
+                                entry.color,
                                 false,
                                 self.badge_outline_only,
                                 entry.reveal,
                                 self.marking_scale,
                                 pal,
-                                &to_screen,
                             );
-                            paint_item_leader(
-                                &painter,
-                                &entry.layout.leader_pts,
-                                entry.color,
-                                is_sel,
-                                is_hov,
-                                entry.reveal,
-                                self.marking_scale,
-                            );
-                            paint_item_badge(
-                                &painter,
-                                entry.layout.badge_rect,
-                                Arc::clone(&entry.galley),
-                                entry.color,
-                                is_sel,
-                                self.badge_outline_only,
-                                entry.reveal,
-                                self.marking_scale,
-                                pal,
-                            );
+                        }
+                        // Layer 4: Hovered, then Selected items (polygon + leader + badge) crisp on top.
+                        for pass_selected in [false, true] {
+                            for entry in active_prepared.iter().filter(|e| {
+                                let is_sel = selected_ids_now.contains(&e.item_id);
+                                let is_hov = effective_hovered_id == Some(e.item_id);
+                                if pass_selected {
+                                    is_sel
+                                } else {
+                                    is_hov && !is_sel
+                                }
+                            }) {
+                                let Some(item) = page.items.get(entry.item_idx) else {
+                                    continue;
+                                };
+                                let is_sel = selected_ids_now.contains(&entry.item_id);
+                                let is_hov = effective_hovered_id == Some(entry.item_id);
+                                paint_item_polygon(
+                                    &painter,
+                                    item,
+                                    is_sel,
+                                    is_hov,
+                                    false,
+                                    self.badge_outline_only,
+                                    entry.reveal,
+                                    self.marking_scale,
+                                    pal,
+                                    &to_screen,
+                                );
+                                paint_item_leader(
+                                    &painter,
+                                    &entry.leader_pts,
+                                    entry.color,
+                                    is_sel,
+                                    is_hov,
+                                    entry.reveal,
+                                    self.marking_scale,
+                                );
+                                paint_item_badge(
+                                    &painter,
+                                    entry.badge_rect,
+                                    Arc::clone(&entry.galley),
+                                    entry.color,
+                                    is_sel,
+                                    self.badge_outline_only,
+                                    entry.reveal,
+                                    self.marking_scale,
+                                    pal,
+                                );
+                            }
                         }
                     }
 
@@ -9415,6 +9815,69 @@ fn render_status_filter_tab(
     }
 }
 
+type PrintPageInput = (Arc<image::RgbImage>, Option<Vec<AnnotationItem>>);
+
+fn collect_print_page_inputs(
+    session: &ReviewSession,
+    all_pages: bool,
+    with_markings: bool,
+) -> Result<Vec<PrintPageInput>, String> {
+    if session.raw_pages.is_empty() {
+        return Err("인쇄할 페이지가 없습니다.".to_owned());
+    }
+    let indices: Vec<usize> = if all_pages {
+        (0..session.raw_pages.len()).collect()
+    } else {
+        vec![
+            session
+                .current_page_idx
+                .min(session.raw_pages.len().saturating_sub(1)),
+        ]
+    };
+    let mut inputs = Vec::with_capacity(indices.len());
+    for pidx in indices {
+        let raw = session
+            .raw_pages
+            .get(pidx)
+            .ok_or_else(|| format!("페이지 {} 이미지를 찾을 수 없습니다.", pidx + 1))?;
+        let items = if with_markings {
+            let page_ann = session
+                .document
+                .pages
+                .get(pidx)
+                .ok_or_else(|| format!("페이지 {} 주석 정보를 찾을 수 없습니다.", pidx + 1))?;
+            Some(page_ann.items.clone())
+        } else {
+            None
+        };
+        inputs.push((Arc::clone(&raw.raw_image), items));
+    }
+    Ok(inputs)
+}
+
+fn render_print_input(
+    (raw_image, items): &PrintPageInput,
+    font: Option<&FontFace>,
+    marking_scale: f32,
+    badge_outline_only: bool,
+) -> Result<image::RgbImage, String> {
+    if let Some(items) = items {
+        let face = font.ok_or_else(|| "인쇄 라벨용 폰트가 준비되지 않았습니다.".to_owned())?;
+        Ok(render_page_overlay(
+            raw_image,
+            items,
+            face,
+            &RenderOptions {
+                badge_scale: marking_scale,
+                badge_outline_only,
+                ..RenderOptions::default()
+            },
+        ))
+    } else {
+        Ok((**raw_image).clone())
+    }
+}
+
 fn render_page_for_print(
     session: &ReviewSession,
     page_idx: usize,
@@ -9449,16 +9912,14 @@ fn render_page_for_print(
     }
 }
 
-fn write_print_job_pages(
-    session: &ReviewSession,
+fn write_print_job_pages_from_inputs(
+    inputs: &[PrintPageInput],
     font: Option<&FontFace>,
-    all_pages: bool,
-    include_markings: bool,
     marking_scale: f32,
     badge_outline_only: bool,
     out_dir: &Path,
 ) -> Result<(Vec<PathBuf>, PathBuf), String> {
-    if session.raw_pages.is_empty() {
+    if inputs.is_empty() {
         return Err("인쇄할 페이지가 없습니다.".to_owned());
     }
     fs::create_dir_all(out_dir).map_err(|e| format!("임시 인쇄 폴더 생성 실패: {e}"))?;
@@ -9473,31 +9934,15 @@ fn write_print_job_pages(
             }
         }
     }
-    let indices: Vec<usize> = if all_pages {
-        (0..session.raw_pages.len()).collect()
-    } else {
-        vec![
-            session
-                .current_page_idx
-                .min(session.raw_pages.len().saturating_sub(1)),
-        ]
-    };
-    let mut paths = Vec::with_capacity(indices.len());
-    for (idx, &pidx) in indices.iter().enumerate() {
-        let filename = if indices.len() == 1 {
+    let mut paths = Vec::with_capacity(inputs.len());
+    for (idx, input) in inputs.iter().enumerate() {
+        let filename = if inputs.len() == 1 {
             "fastocr-print-page.png".to_owned()
         } else {
             format!("fastocr-print-page-{:03}.png", idx + 1)
         };
         let path = out_dir.join(filename);
-        let img = render_page_for_print(
-            session,
-            pidx,
-            font,
-            include_markings,
-            marking_scale,
-            badge_outline_only,
-        )?;
+        let img = render_print_input(input, font, marking_scale, badge_outline_only)?;
         img.save_with_format(&path, ImageFormat::Png)
             .map_err(|e| format!("PNG 저장 실패: {e}"))?;
         paths.push(path);
@@ -9511,6 +9956,21 @@ fn write_print_job_pages(
     fs::write(&list_file, list_body.as_bytes())
         .map_err(|e| format!("인쇄 목록 파일 쓰기 실패: {e}"))?;
     Ok((paths, list_file))
+}
+
+#[cfg(test)]
+fn write_print_job_pages(
+    session: &ReviewSession,
+    font: Option<&FontFace>,
+    all_pages: bool,
+    include_markings: bool,
+    marking_scale: f32,
+    badge_outline_only: bool,
+    out_dir: &Path,
+) -> Result<(Vec<PathBuf>, PathBuf), String> {
+    let inputs =
+        collect_print_page_inputs(session, all_pages, include_markings && session.is_marked)?;
+    write_print_job_pages_from_inputs(&inputs, font, marking_scale, badge_outline_only, out_dir)
 }
 
 #[cfg(target_os = "windows")]
@@ -9566,60 +10026,81 @@ try {
 exit 1"#
 }
 
-fn spawn_system_print_dialog(
-    paths: &[PathBuf],
-    list_file: &Path,
+fn spawn_print_job(
+    inputs: Vec<PrintPageInput>,
+    font: Option<FontFace>,
+    marking_scale: f32,
+    badge_outline_only: bool,
+    out_dir: PathBuf,
     ctx: egui::Context,
 ) -> Result<Receiver<Result<(), String>>, String> {
-    if paths.is_empty() {
+    if inputs.is_empty() {
         return Err("인쇄할 페이지 파일이 없습니다.".to_owned());
     }
     #[cfg(target_os = "windows")]
     {
         let (tx, rx) = mpsc::channel();
-        let list_path = list_file.to_path_buf();
-        thread::spawn(move || {
-            let mut cmd = Command::new("powershell");
-            cmd.args([
-                "-NoProfile",
-                "-STA",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                build_windows_print_ps_script(),
-            ])
-            .env("FASTOCR_PRINT_LIST", &list_path)
-            .creation_flags(CREATE_NO_WINDOW);
-            let outcome = match cmd.output() {
-                Ok(out) if out.status.success() => Ok(()),
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                    let detail = if !stderr.is_empty() {
-                        stderr
-                    } else if !stdout.is_empty() {
-                        stdout
-                    } else {
-                        format!("종료 코드 {:?}", out.status.code())
-                    };
-                    logger::log_error(&format!("Windows 인쇄 대화상자 실패: {detail}"));
-                    Err(format!(
-                        "Windows 인쇄 대화상자 열기 실패: {detail} ('인쇄용 이미지 저장...'으로 저장 후 인쇄할 수 있습니다)"
-                    ))
-                }
-                Err(err) => {
-                    logger::log_error(&format!("PowerShell 인쇄 실행 실패: {err}"));
-                    Err(format!("인쇄 대화상자 실행 실패: {err}"))
-                }
-            };
-            let _ = tx.send(outcome);
-            ctx.request_repaint();
-        });
+        thread::Builder::new()
+            .name("fastocr-print".to_owned())
+            .spawn(move || {
+                let outcome = (|| -> Result<(), String> {
+                    let (_paths, list_file) = write_print_job_pages_from_inputs(
+                        &inputs,
+                        font.as_ref(),
+                        marking_scale,
+                        badge_outline_only,
+                        &out_dir,
+                    )?;
+                    let mut cmd = Command::new("powershell");
+                    cmd.args([
+                        "-NoProfile",
+                        "-STA",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        build_windows_print_ps_script(),
+                    ])
+                    .env("FASTOCR_PRINT_LIST", &list_file)
+                    .creation_flags(CREATE_NO_WINDOW);
+                    match cmd.output() {
+                        Ok(out) if out.status.success() => Ok(()),
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                            let detail = if !stderr.is_empty() {
+                                stderr
+                            } else if !stdout.is_empty() {
+                                stdout
+                            } else {
+                                format!("종료 코드 {:?}", out.status.code())
+                            };
+                            logger::log_error(&format!("Windows 인쇄 대화상자 실패: {detail}"));
+                            Err(format!(
+                                "Windows 인쇄 대화상자 열기 실패: {detail} ('인쇄용 이미지 저장...'으로 저장 후 인쇄할 수 있습니다)"
+                            ))
+                        }
+                        Err(err) => {
+                            logger::log_error(&format!("PowerShell 인쇄 실행 실패: {err}"));
+                            Err(format!("인쇄 대화상자 실행 실패: {err}"))
+                        }
+                    }
+                })();
+                let _ = tx.send(outcome);
+                ctx.request_repaint();
+            })
+            .map_err(|err| format!("인쇄 작업 스레드 시작 실패: {err}"))?;
         Ok(rx)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (list_file, ctx);
+        let _ = (
+            inputs,
+            font,
+            marking_scale,
+            badge_outline_only,
+            out_dir,
+            ctx,
+        );
         Err("이 OS에서는 '인쇄용 이미지 저장'을 사용하세요.".to_owned())
     }
 }
@@ -10105,14 +10586,18 @@ fn write_gui_settings_map(path: &Path, entries: &BTreeMap<String, String>) -> Re
         .map_err(|err| format!("화면 설정 저장 실패 ({}): {err}", path.display()))
 }
 
-fn load_default_wheel_zoom_step_pct(path: &Path) -> f32 {
-    let map = read_gui_settings_map(path);
+fn load_default_wheel_zoom_step_pct_from_map(map: &BTreeMap<String, String>) -> f32 {
     map.get("default_wheel_zoom_step_pct")
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v >= 1.0)
         .map_or(DEFAULT_WHEEL_ZOOM_STEP_PCT, |v| {
             v.clamp(1.0, MAX_WHEEL_ZOOM_STEP_PCT)
         })
+}
+
+#[cfg(test)]
+fn load_default_wheel_zoom_step_pct(path: &Path) -> f32 {
+    load_default_wheel_zoom_step_pct_from_map(&read_gui_settings_map(path))
 }
 
 fn save_default_wheel_zoom_step_pct(path: &Path, step_pct: f32) -> Result<(), String> {
@@ -10129,8 +10614,7 @@ fn save_default_wheel_zoom_step_pct(path: &Path, step_pct: f32) -> Result<(), St
     write_gui_settings_map(path, &entries)
 }
 
-fn load_focus_zoom_settings(path: &Path) -> (f32, bool) {
-    let map = read_gui_settings_map(path);
+fn load_focus_zoom_settings_from_map(map: &BTreeMap<String, String>) -> (f32, bool) {
     let pct = map
         .get("default_focus_zoom_pct")
         .and_then(|s| s.trim().parse::<f32>().ok())
@@ -10143,6 +10627,11 @@ fn load_focus_zoom_settings(path: &Path) -> (f32, bool) {
         .map(|s| s.trim().to_ascii_lowercase())
         .is_none_or(|s| !matches!(s.as_str(), "false" | "0" | "off"));
     (pct, auto_zoom)
+}
+
+#[cfg(test)]
+fn load_focus_zoom_settings(path: &Path) -> (f32, bool) {
+    load_focus_zoom_settings_from_map(&read_gui_settings_map(path))
 }
 
 fn save_focus_zoom_settings(path: &Path, pct: f32, auto_zoom: bool) -> Result<(), String> {
@@ -10160,14 +10649,18 @@ fn save_focus_zoom_settings(path: &Path, pct: f32, auto_zoom: bool) -> Result<()
     write_gui_settings_map(path, &entries)
 }
 
-fn load_marking_scale(path: &Path) -> f32 {
-    let map = read_gui_settings_map(path);
+fn load_marking_scale_from_map(map: &BTreeMap<String, String>) -> f32 {
     map.get("marking_scale")
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
         .map_or(DEFAULT_MARKING_SCALE, |v| {
             v.clamp(MIN_MARKING_SCALE, MAX_MARKING_SCALE)
         })
+}
+
+#[cfg(test)]
+fn load_marking_scale(path: &Path) -> f32 {
+    load_marking_scale_from_map(&read_gui_settings_map(path))
 }
 
 fn save_marking_scale(path: &Path, scale: f32) -> Result<(), String> {
@@ -10181,14 +10674,18 @@ fn save_marking_scale(path: &Path, scale: f32) -> Result<(), String> {
     write_gui_settings_map(path, &entries)
 }
 
-fn load_print_marking_scale(path: &Path) -> f32 {
-    let map = read_gui_settings_map(path);
+fn load_print_marking_scale_from_map(map: &BTreeMap<String, String>) -> f32 {
     map.get("print_marking_scale")
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
         .map_or(DEFAULT_PRINT_MARKING_SCALE, |v| {
             v.clamp(MIN_PRINT_MARKING_SCALE, MAX_PRINT_MARKING_SCALE)
         })
+}
+
+#[cfg(test)]
+fn load_print_marking_scale(path: &Path) -> f32 {
+    load_print_marking_scale_from_map(&read_gui_settings_map(path))
 }
 
 fn save_print_marking_scale(path: &Path, scale: f32) -> Result<(), String> {
@@ -10202,11 +10699,15 @@ fn save_print_marking_scale(path: &Path, scale: f32) -> Result<(), String> {
     write_gui_settings_map(path, &entries)
 }
 
-fn load_badge_outline_only(path: &Path) -> bool {
-    let map = read_gui_settings_map(path);
+fn load_badge_outline_only_from_map(map: &BTreeMap<String, String>) -> bool {
     map.get("badge_outline_only")
         .map(|s| s.trim().to_ascii_lowercase())
         .is_some_and(|s| matches!(s.as_str(), "true" | "1" | "on"))
+}
+
+#[cfg(test)]
+fn load_badge_outline_only(path: &Path) -> bool {
+    load_badge_outline_only_from_map(&read_gui_settings_map(path))
 }
 
 fn save_badge_outline_only(path: &Path, outline_only: bool) -> Result<(), String> {
@@ -10218,8 +10719,9 @@ fn save_badge_outline_only(path: &Path, outline_only: bool) -> Result<(), String
     write_gui_settings_map(path, &entries)
 }
 
-fn load_default_exclusion(path: &Path) -> (Option<(f32, f32, f32, f32)>, bool) {
-    let map = read_gui_settings_map(path);
+fn load_default_exclusion_from_map(
+    map: &BTreeMap<String, String>,
+) -> (Option<(f32, f32, f32, f32)>, bool) {
     let norm = map.get("default_exclusion_norm").and_then(|s| {
         let parts: Vec<f32> = s
             .split(',')
@@ -10241,6 +10743,11 @@ fn load_default_exclusion(path: &Path) -> (Option<(f32, f32, f32, f32)>, bool) {
         .map(|s| s.trim().to_ascii_lowercase())
         .is_some_and(|s| matches!(s.as_str(), "true" | "1" | "on"));
     (norm, auto)
+}
+
+#[cfg(test)]
+fn load_default_exclusion(path: &Path) -> (Option<(f32, f32, f32, f32)>, bool) {
+    load_default_exclusion_from_map(&read_gui_settings_map(path))
 }
 
 fn save_default_exclusion(
@@ -10273,8 +10780,7 @@ fn save_default_exclusion(
     write_gui_settings_map(path, &entries)
 }
 
-fn load_numbering_style(path: &Path) -> (f32, [u8; 3]) {
-    let map = read_gui_settings_map(path);
+fn load_numbering_style_from_map(map: &BTreeMap<String, String>) -> (f32, [u8; 3]) {
     let font_size = map
         .get("numbering_font_size")
         .and_then(|s| s.trim().parse::<f32>().ok())
@@ -10291,6 +10797,11 @@ fn load_numbering_style(path: &Path) -> (f32, [u8; 3]) {
         })
         .unwrap_or(DEFAULT_NUMBERING_COLOR);
     (font_size, color)
+}
+
+#[cfg(test)]
+fn load_numbering_style(path: &Path) -> (f32, [u8; 3]) {
+    load_numbering_style_from_map(&read_gui_settings_map(path))
 }
 
 fn save_numbering_style(path: &Path, font_size: f32, color: [u8; 3]) -> Result<(), String> {

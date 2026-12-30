@@ -1,4 +1,6 @@
 //! Overlay bounding-box and Korean badge rendering with local collision avoidance.
+use std::collections::HashMap;
+
 use ab_glyph::{Font, PxScale, ScaleFont, point};
 use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
@@ -242,6 +244,9 @@ pub fn render_page_overlay(
     let _ = &mut dim_obstacles;
 
     let badge_gap_pad = (3.0 * badge_scale.max(1.0)).round() as i32;
+    let max_bw = (img_w - 4).max(8);
+    let max_bh = (img_h - 4).max(8);
+    let mut text_measure_cache: HashMap<String, (i32, i32)> = HashMap::new();
     for (idx, (item, maybe_bbox)) in items.iter().zip(item_boxes.iter()).enumerate() {
         let color = Rgb(gauge_rgb(item.gauge.as_deref()));
         draw_polygon_outline(&mut canvas, &item.polygon, color, line_thickness);
@@ -250,9 +255,11 @@ pub fn render_page_overlay(
             continue;
         };
         let label = badge_label(item);
-        let (text_w, text_h) = measure_text(font.as_font(), scale, &label);
-        let bw = (text_w + pad_x * 2).min((img_w - 4).max(8));
-        let bh = (text_h + pad_y * 2).min((img_h - 4).max(8));
+        let (text_w, text_h) = *text_measure_cache
+            .entry(label.clone())
+            .or_insert_with(|| measure_text(font.as_font(), scale, &label));
+        let bw = (text_w + pad_x * 2).min(max_bw);
+        let bh = (text_h + pad_y * 2).min(max_bh);
 
         let badge = choose_badge_rect(
             bbox,
@@ -678,15 +685,25 @@ fn choose_badge_rect(
                 .map(|occ| cand.overlap_area(*occ))
                 .sum();
             let overlap_penalty = dim_overlap * 10 + badge_overlap * 8;
+            if overlap_penalty > best_score.0 {
+                continue;
+            }
 
-            let leader = compute_leader_points(bbox, cand);
+            let (leader_arr, leader_len) = compute_leader_points_stack(bbox, cand);
+            let leader = &leader_arr[..leader_len];
             let mut crossings = 0i64;
             let mut hits_other_dim = 0i64;
+            let mut prune_seg = false;
             for seg in leader.windows(2) {
                 for &other in existing_leaders {
                     if segments_intersect(seg[0], seg[1], other.0, other.1) {
                         crossings += 1;
                     }
+                }
+                if overlap_penalty == best_score.0 && crossings * 4 + hits_other_dim > best_score.1
+                {
+                    prune_seg = true;
+                    break;
                 }
                 for (oi, maybe_dim) in dim_obstacles.iter().enumerate() {
                     if oi == own_idx {
@@ -696,8 +713,20 @@ fn choose_badge_rect(
                         && segment_hits_rect(seg[0], seg[1], *other_dim)
                     {
                         hits_other_dim += 1;
+                        if overlap_penalty == best_score.0
+                            && crossings * 4 + hits_other_dim > best_score.1
+                        {
+                            prune_seg = true;
+                            break;
+                        }
                     }
                 }
+                if prune_seg {
+                    break;
+                }
+            }
+            if prune_seg {
+                continue;
             }
 
             let dist = cand.distance_sq_to(bbox);
@@ -714,7 +743,7 @@ fn choose_badge_rect(
     best
 }
 
-fn compute_leader_points(bbox: Rect, badge: Rect) -> Vec<(i32, i32)> {
+fn compute_leader_points_stack(bbox: Rect, badge: Rect) -> ([(i32, i32); 3], usize) {
     let badge_cx = (badge.x0 + badge.x1) / 2;
     let badge_cy = (badge.y0 + badge.y1) / 2;
     let bbox_cx = (bbox.x0 + bbox.x1) / 2;
@@ -729,9 +758,9 @@ fn compute_leader_points(bbox: Rect, badge: Rect) -> Vec<(i32, i32)> {
         let attach = (badge.x0, badge_cy);
         let elbow = (badge.x0 - shoulder, badge_cy);
         if elbow == attach {
-            vec![anchor, attach]
+            ([anchor, attach, (0, 0)], 2)
         } else {
-            vec![anchor, elbow, attach]
+            ([anchor, elbow, attach], 3)
         }
     } else if bbox.x0 - badge.x1 >= 8 && badge_cx < bbox_cx {
         let gap = anchor.0 - badge.x1;
@@ -739,14 +768,19 @@ fn compute_leader_points(bbox: Rect, badge: Rect) -> Vec<(i32, i32)> {
         let attach = (badge.x1, badge_cy);
         let elbow = (badge.x1 + shoulder, badge_cy);
         if elbow == attach {
-            vec![anchor, attach]
+            ([anchor, attach, (0, 0)], 2)
         } else {
-            vec![anchor, elbow, attach]
+            ([anchor, elbow, attach], 3)
         }
     } else {
         let (p0, p1) = bbox.nearest_points(badge);
-        vec![p0, p1]
+        ([p0, p1, (0, 0)], 2)
     }
+}
+
+fn compute_leader_points(bbox: Rect, badge: Rect) -> Vec<(i32, i32)> {
+    let (pts, len) = compute_leader_points_stack(bbox, badge);
+    pts[..len].to_vec()
 }
 
 fn segments_intersect(a0: (i32, i32), a1: (i32, i32), b0: (i32, i32), b1: (i32, i32)) -> bool {
@@ -993,13 +1027,37 @@ fn draw_text(
 fn fill_rect_alpha(canvas: &mut RgbImage, rect: Rect, color: Rgb<u8>, alpha: f32) {
     let w = i32::try_from(canvas.width()).unwrap_or(i32::MAX);
     let h = i32::try_from(canvas.height()).unwrap_or(i32::MAX);
-    let x0 = rect.x0.clamp(0, w);
-    let x1 = rect.x1.clamp(0, w);
-    let y0 = rect.y0.clamp(0, h);
-    let y1 = rect.y1.clamp(0, h);
+    let x0 = rect.x0.clamp(0, w) as usize;
+    let x1 = rect.x1.clamp(0, w) as usize;
+    let y0 = rect.y0.clamp(0, h) as usize;
+    let y1 = rect.y1.clamp(0, h) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let row_stride = canvas.width() as usize * 3;
+    let raw = canvas.as_mut();
+    let [cr, cg, cb] = color.0;
+    if alpha >= 0.999 {
+        for y in y0..y1 {
+            let row = &mut raw[y * row_stride + x0 * 3..y * row_stride + x1 * 3];
+            for px in row.as_chunks_mut::<3>().0 {
+                px[0] = cr;
+                px[1] = cg;
+                px[2] = cb;
+            }
+        }
+        return;
+    }
+    let inv = 1.0 - alpha;
+    let r_a = f32::from(cr) * alpha;
+    let g_a = f32::from(cg) * alpha;
+    let b_a = f32::from(cb) * alpha;
     for y in y0..y1 {
-        for x in x0..x1 {
-            blend_pixel(canvas, x, y, color, alpha);
+        let row = &mut raw[y * row_stride + x0 * 3..y * row_stride + x1 * 3];
+        for px in row.as_chunks_mut::<3>().0 {
+            px[0] = (f32::from(px[0]) * inv + r_a).round().clamp(0.0, 255.0) as u8;
+            px[1] = (f32::from(px[1]) * inv + g_a).round().clamp(0.0, 255.0) as u8;
+            px[2] = (f32::from(px[2]) * inv + b_a).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -1013,12 +1071,31 @@ fn draw_thick_line(
     color: Rgb<u8>,
     thickness: i32,
 ) {
+    let span = (thickness - 1).max(0);
+    if x0 == x1 || y0 == y1 {
+        let rx0 = x0.min(x1);
+        let ry0 = y0.min(y1);
+        let rx1 = x0.max(x1).saturating_add(span).saturating_add(1);
+        let ry1 = y0.max(y1).saturating_add(span).saturating_add(1);
+        fill_rect_alpha(
+            canvas,
+            Rect {
+                x0: rx0,
+                y0: ry0,
+                x1: rx1,
+                y1: ry1,
+            },
+            color,
+            1.0,
+        );
+        return;
+    }
+
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
     let sy = if y0 < y1 { 1 } else { -1 };
     let mut err = dx + dy;
-    let span = (thickness - 1).max(0);
 
     loop {
         for oy in 0..=span {

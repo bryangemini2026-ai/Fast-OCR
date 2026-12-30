@@ -1771,3 +1771,34 @@ fn legacy_learned_box_is_rechecked_and_mixed_edits_are_atomic() {
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn remove_items_in_zones_on_other_page_preserves_current_page_selection() {
+    let dir = fresh_temp_dir("zone-sel");
+    let path = dir.join("zone.tif");
+    write_two_page_tiff(&path);
+    let rules = RuleEngine::from_approved_file(repo_rules_path()).unwrap();
+    let mut s =
+        ReviewSession::from_tiff(&path, repo_rules_path(), &rules, &MockEngine::new()).unwrap();
+
+    // Select items #1 and #2 on page 0. MockEngine produces item id=1 on page 1 as well.
+    assert_eq!(s.current_page_idx, 0);
+    s.set_selected_items([1, 2], false);
+    assert_eq!(s.selected_ids_sorted(), vec![1, 2]);
+
+    // Removing item #1 (at 200..280, 240..280) on page 1 must NOT touch selection on page 0.
+    let removed = s.remove_items_in_zones(
+        1,
+        &[fastocr_parse::ExclusionZone {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 400.0,
+            y1: 300.0,
+        }],
+    );
+    assert_eq!(removed, 1);
+    assert_eq!(s.selected_ids_sorted(), vec![1, 2]);
+    assert_eq!(s.selected_item_id, Some(2));
+
+    let _ = fs::remove_dir_all(dir);
+}
