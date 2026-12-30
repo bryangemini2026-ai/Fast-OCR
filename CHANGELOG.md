@@ -2,6 +2,11 @@
 
 모든 주요 변경 사항은 마일스톤 단위로 기록한다. 자동 계측기 추천은 참고용이며 최종 확정은 검사 담당자 승인을 필요로 한다.
 
+## [0.2.35] - 2026-12-31
+
+- `MetroMark-AI.exe --help` 실행 시 인자 파싱보다 먼저 `logs/` 파일을 생성해 번들 `SHA256SUMS.txt` 검증과 충돌하던 문제를 수정했다(`args.show_help` 확인 후 로거 초기화).
+- [릴리스 워크플로](.github/workflows/release.yml)의 스모크 테스트가 깨끗한 번들에 대해 `--verify-only` 및 `--target` 설치를 먼저 수행한 뒤 설치 대상의 CLI/GUI `--help`를 파이프로 동기 확인하도록 순서를 정리했다.
+
 ## [0.2.34] - 2026-12-31
 
 - 사용자 노출 제품 명칭을 `Fast-OCR`에서 `MetroMark AI`로 전환했다(GUI 창 제목·정보·단축키·업데이트 창·결과 JSON 필터·로그·CLI/GUI 도움말, 포터블 실행 파일 `MetroMark-AI.exe`, 포터블 패키지 `MetroMark-AI-Portable-v<버전>-win64[-online]`, 릴리스 ZIP `metromark-ai-v<버전>-windows-x64[-online].zip`).
