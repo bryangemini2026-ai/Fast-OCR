@@ -94,12 +94,14 @@ try {
 
     Compress-Archive -LiteralPath $bundleDir -DestinationPath $zipPath -Force
     $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
-    $rootManifestLines = Get-ChildItem -LiteralPath $resolvedOut -File -Filter "metromark-ai-v$Version-windows-x64*.zip" |
-        Sort-Object Name |
-        ForEach-Object {
-            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
-            "$h  $($_.Name)"
-        }
+    $rootManifestLines = [string[]]@(
+        Get-ChildItem -LiteralPath $resolvedOut -File -Filter "metromark-ai-v$Version-windows-x64*.zip" |
+            Sort-Object Name |
+            ForEach-Object {
+                $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+                "$h  $($_.Name)"
+            }
+    )
     $rootManifestPath = Join-Path $resolvedOut 'SHA256SUMS.txt'
     [System.IO.File]::WriteAllLines($rootManifestPath, $rootManifestLines, $utf8NoBom)
 

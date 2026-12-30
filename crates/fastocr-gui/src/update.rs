@@ -11,15 +11,25 @@ use std::{
     time::Duration,
 };
 #[cfg(feature = "online-update")]
-use std::{sync::mpsc, thread};
+use std::{sync::mpsc, thread, time::Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Button, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
-    Ui, Vec2,
+    self, Align, Align2, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText,
+    ScrollArea, Stroke, Ui, Vec2,
 };
 use fastocr_update::release::{ReleaseInfo, SemVer, UpdateStatus};
 
 use crate::{logger, theme::Palette};
+
+/// 업데이트 가능 시 메뉴바·도움말·도구모음 배지에 사용하는 강조 주황색.
+pub const UPDATE_ALERT_BG: Color32 = Color32::from_rgb(234, 88, 12);
+pub const UPDATE_ALERT_BORDER: Color32 = Color32::from_rgb(194, 65, 12);
+pub const UPDATE_ALERT_FG: Color32 = Color32::WHITE;
+
+#[cfg(feature = "online-update")]
+const AUTO_RECHECK_INTERVAL: Duration = Duration::from_secs(600);
+#[cfg(feature = "online-update")]
+const MODAL_RECHECK_MIN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 백그라운드 업데이트 적용 작업이 UI로 보내는 이벤트.
 #[cfg_attr(not(feature = "online-update"), allow(dead_code))]
@@ -54,7 +64,11 @@ enum JobState {
 pub struct UpdateController {
     version: &'static str,
     status: UpdateStatus,
-    check_rx: Option<Receiver<UpdateStatus>>,
+    check_rx: Option<Receiver<(UpdateStatus, Option<String>)>>,
+    #[cfg_attr(not(feature = "online-update"), allow(dead_code))]
+    last_check_error: Option<String>,
+    #[cfg(feature = "online-update")]
+    last_checked_at: Option<Instant>,
     show_modal: bool,
     #[cfg_attr(not(feature = "online-update"), allow(dead_code))]
     install_dir: Option<PathBuf>,
@@ -71,6 +85,9 @@ impl UpdateController {
             version,
             status: UpdateStatus::Idle,
             check_rx: None,
+            last_check_error: None,
+            #[cfg(feature = "online-update")]
+            last_checked_at: None,
             show_modal: false,
             install_dir,
             job: JobState::Idle,
@@ -85,6 +102,17 @@ impl UpdateController {
 
     pub fn open_modal(&mut self) {
         self.show_modal = true;
+        #[cfg(feature = "online-update")]
+        if self.check_rx.is_none() && matches!(self.job, JobState::Idle) {
+            let stale_or_failed =
+                matches!(self.status, UpdateStatus::Unavailable | UpdateStatus::Idle)
+                    || self
+                        .last_checked_at
+                        .is_none_or(|t| t.elapsed() >= MODAL_RECHECK_MIN_INTERVAL);
+            if stale_or_failed {
+                self.start_check();
+            }
+        }
     }
 
     pub fn close_modal(&mut self) {
@@ -98,11 +126,14 @@ impl UpdateController {
     fn start_check(&mut self) {
         #[cfg(feature = "online-update")]
         {
+            self.last_check_error = None;
             self.status = UpdateStatus::Checking;
             match spawn_release_check(self.version) {
                 Ok(rx) => self.check_rx = Some(rx),
                 Err(err) => {
                     logger::log_info(&format!("업데이트 확인 스레드 시작 실패(무시): {err}"));
+                    self.last_check_error = Some(err.to_string());
+                    self.last_checked_at = Some(Instant::now());
                     self.status = UpdateStatus::Unavailable;
                 }
             }
@@ -117,9 +148,14 @@ impl UpdateController {
     pub fn poll(&mut self, ctx: &egui::Context) {
         if let Some(rx) = self.check_rx.as_ref() {
             match rx.try_recv() {
-                Ok(status) => {
+                Ok((status, err)) => {
                     if matches!(status, UpdateStatus::Unavailable) {
                         logger::log_info("업데이트 확인 실패 — 앱 실행에는 영향 없음");
+                    }
+                    self.last_check_error = err;
+                    #[cfg(feature = "online-update")]
+                    {
+                        self.last_checked_at = Some(Instant::now());
                     }
                     self.status = status;
                     self.check_rx = None;
@@ -128,10 +164,25 @@ impl UpdateController {
                     ctx.request_repaint_after(Duration::from_millis(150));
                 }
                 Err(TryRecvError::Disconnected) => {
+                    self.last_check_error =
+                        Some("업데이트 확인 스레드가 예기치 않게 종료되었습니다.".to_owned());
+                    #[cfg(feature = "online-update")]
+                    {
+                        self.last_checked_at = Some(Instant::now());
+                    }
                     self.status = UpdateStatus::Unavailable;
                     self.check_rx = None;
                 }
             }
+        }
+        #[cfg(feature = "online-update")]
+        if self.check_rx.is_none()
+            && matches!(self.job, JobState::Idle)
+            && self
+                .last_checked_at
+                .is_some_and(|t| t.elapsed() >= AUTO_RECHECK_INTERVAL)
+        {
+            self.start_check();
         }
 
         let mut finished: Option<Result<UpdateApplySummary, String>> = None;
@@ -202,28 +253,111 @@ impl UpdateController {
 
     /// 상단 메뉴 바 우측 정렬 영역에 현재 버전과 업데이트 배지를 표시한다.
     pub fn render_menu_bar_controls(&mut self, ui: &mut Ui, pal: Palette) {
-        if ui
-            .small_button(format!("v{}", self.version))
-            .on_hover_text("현재 버전 · 클릭하여 업데이트 확인")
-            .clicked()
-        {
-            self.show_modal = true;
-        }
-        if let Some(release) = self.status.available_release() {
-            let badge = Button::new(
-                RichText::new(format!("● 업데이트 v{}", release.version))
-                    .strong()
-                    .size(11.5)
-                    .color(pal.accent_text),
-            )
-            .fill(pal.accent);
-            let hover = format!(
-                "새 버전 v{}을(를) 사용할 수 있습니다 — 클릭하여 변경 사항 확인",
-                release.version
-            );
-            if ui.add(badge).on_hover_text(hover).clicked() {
-                self.show_modal = true;
+        let mut should_open = false;
+        match &self.status {
+            UpdateStatus::Available(release) => {
+                let ver_btn = Button::new(
+                    RichText::new(format!("v{}", self.version))
+                        .strong()
+                        .color(pal.review),
+                )
+                .fill(pal.review_bg)
+                .stroke(Stroke::new(1.0, UPDATE_ALERT_BG));
+                if ui
+                    .add(ver_btn)
+                    .on_hover_text(format!(
+                        "새 버전 v{} 업데이트 가능 — 클릭하여 확인",
+                        release.version
+                    ))
+                    .clicked()
+                {
+                    should_open = true;
+                }
+
+                let badge = Button::new(
+                    RichText::new(format!("● 업데이트 v{}", release.version))
+                        .strong()
+                        .size(11.5)
+                        .color(UPDATE_ALERT_FG),
+                )
+                .fill(UPDATE_ALERT_BG)
+                .stroke(Stroke::new(1.2, UPDATE_ALERT_BORDER));
+                let hover = format!(
+                    "새 버전 v{}을(를) 사용할 수 있습니다 — 클릭하여 변경 사항 확인 및 업데이트",
+                    release.version
+                );
+                if ui.add(badge).on_hover_text(hover).clicked() {
+                    should_open = true;
+                }
             }
+            UpdateStatus::UpToDate { current, latest } => {
+                let label = RichText::new(format!("v{}", self.version))
+                    .strong()
+                    .color(pal.confirmed);
+                let hover = if is_local_ahead(*current, *latest) {
+                    format!("로컬 v{current} (GitHub 공개 최신 v{latest}) · 클릭하여 다시 확인")
+                } else {
+                    format!("최신 버전 (GitHub v{latest}) · 클릭하여 다시 확인")
+                };
+                if ui.small_button(label).on_hover_text(hover).clicked() {
+                    should_open = true;
+                }
+            }
+            UpdateStatus::Idle | UpdateStatus::Checking => {
+                if ui
+                    .small_button(format!("v{} 확인중", self.version))
+                    .on_hover_text("GitHub Releases 최신 버전을 확인하는 중입니다")
+                    .clicked()
+                {
+                    should_open = true;
+                }
+            }
+            UpdateStatus::Unavailable => {
+                let label = RichText::new(format!("v{} !", self.version))
+                    .strong()
+                    .color(pal.review);
+                let tip = match self.last_check_error.as_deref() {
+                    Some(err) => format!("업데이트 확인 실패: {err} · 클릭하여 다시 시도"),
+                    None => "업데이트 확인 실패 · 클릭하여 다시 시도".to_owned(),
+                };
+                if ui.small_button(label).on_hover_text(tip).clicked() {
+                    should_open = true;
+                }
+            }
+            UpdateStatus::Disabled => {
+                if ui
+                    .small_button(format!("v{}", self.version))
+                    .on_hover_text("현재 버전 · 오프라인 전용 빌드")
+                    .clicked()
+                {
+                    should_open = true;
+                }
+            }
+        }
+        if should_open {
+            self.open_modal();
+        }
+    }
+
+    /// 상단 도구 모음 우측에 새 업데이트 알림 버튼을 눈에 띄는 주황색으로 표시한다.
+    pub fn render_toolbar_badge(&mut self, ui: &mut Ui) {
+        let Some(release) = self.status.available_release() else {
+            return;
+        };
+        let badge = Button::new(
+            RichText::new(format!("● 업데이트 v{}", release.version))
+                .strong()
+                .size(11.5)
+                .color(UPDATE_ALERT_FG),
+        )
+        .fill(UPDATE_ALERT_BG)
+        .stroke(Stroke::new(1.2, UPDATE_ALERT_BORDER));
+        let hover = format!(
+            "새 버전 v{} 업데이트 가능 — 클릭하여 다운로드 및 적용",
+            release.version
+        );
+        if ui.add(badge).on_hover_text(hover).clicked() {
+            self.open_modal();
         }
     }
 
@@ -292,7 +426,8 @@ impl UpdateController {
                         ui.label(
                             RichText::new("업데이트 정보를 확인할 수 없습니다.")
                                 .strong()
-                                .size(13.0),
+                                .size(13.0)
+                                .color(pal.review),
                         );
                         ui.add_space(2.0);
                         ui.label(
@@ -302,33 +437,68 @@ impl UpdateController {
                             .size(12.0)
                             .color(pal.muted),
                         );
+                        if let Some(detail) = self.last_check_error.as_deref() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("상세 원인: {detail}"))
+                                    .size(11.0)
+                                    .color(pal.danger),
+                            );
+                        }
                     }
                     UpdateStatus::UpToDate { current, latest } => {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("v{current}"))
-                                    .strong()
-                                    .size(15.0)
-                                    .color(pal.confirmed),
-                            );
-                            ui.label(
-                                RichText::new("최신 버전을 사용 중입니다.")
+                        if is_local_ahead(*current, *latest) {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("v{current}"))
+                                        .strong()
+                                        .size(15.0)
+                                        .color(pal.confirmed),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "(GitHub 공개 최신 v{latest}보다 앞선 빌드)"
+                                    ))
                                     .strong()
                                     .size(13.0),
+                                );
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(
+                                    "방금 배포한 태그가 있다면 GitHub Actions 릴리스 빌드 완료 후 '다시 확인'으로 반영됩니다.",
+                                )
+                                .size(11.5)
+                                .color(pal.muted),
                             );
-                        });
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "GitHub 최신 릴리스: v{latest} · 확인 시각 기준",
-                            ))
-                            .size(11.5)
-                            .color(pal.muted),
-                        );
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("v{current}"))
+                                        .strong()
+                                        .size(15.0)
+                                        .color(pal.confirmed),
+                                );
+                                ui.label(
+                                    RichText::new("최신 버전을 사용 중입니다.")
+                                        .strong()
+                                        .size(13.0),
+                                );
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "GitHub 최신 릴리스: v{latest} · 확인 시각 기준",
+                                ))
+                                .size(11.5)
+                                .color(pal.muted),
+                            );
+                        }
                     }
                     UpdateStatus::Available(release) => {
                         Frame::NONE
-                            .fill(pal.accent_bg)
+                            .fill(pal.review_bg)
+                            .stroke(Stroke::new(1.5, UPDATE_ALERT_BG))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
@@ -338,18 +508,18 @@ impl UpdateController {
                                             .size(13.0)
                                             .color(pal.muted),
                                     );
-                                    ui.label(RichText::new("→").strong().color(pal.muted));
+                                    ui.label(RichText::new("→").strong().color(UPDATE_ALERT_BG));
                                     ui.label(
                                         RichText::new(format!("v{}", release.version))
                                             .strong()
                                             .size(17.0)
-                                            .color(pal.accent),
+                                            .color(UPDATE_ALERT_BG),
                                     );
                                     ui.label(
-                                        RichText::new("새 버전")
+                                        RichText::new("새 버전 업데이트 가능")
                                             .strong()
                                             .size(11.5)
-                                            .color(pal.accent),
+                                            .color(UPDATE_ALERT_BG),
                                     );
                                 });
                             });
@@ -417,12 +587,16 @@ impl UpdateController {
                                 RichText::new("다운로드 및 업데이트")
                                     .strong()
                                     .color(if can_start {
-                                        pal.accent_text
+                                        UPDATE_ALERT_FG
                                     } else {
                                         pal.muted
                                     }),
                             )
-                            .fill(if can_start { pal.accent } else { pal.panel_bg });
+                            .fill(if can_start {
+                                UPDATE_ALERT_BG
+                            } else {
+                                pal.panel_bg
+                            });
                             if ui
                                 .add_enabled(can_start, btn)
                                 .on_hover_text(
@@ -572,21 +746,31 @@ impl UpdateController {
 }
 
 #[cfg(feature = "online-update")]
-fn spawn_release_check(version: &'static str) -> std::io::Result<Receiver<UpdateStatus>> {
+fn spawn_release_check(
+    version: &'static str,
+) -> std::io::Result<Receiver<(UpdateStatus, Option<String>)>> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("fastocr-update-check".to_owned())
         .spawn(move || {
-            let status = match fastocr_update::online::fetch_latest_release() {
-                Ok(release) => fastocr_update::release::evaluate_latest_release(version, release),
+            let outcome = match fastocr_update::online::fetch_latest_release() {
+                Ok(release) => (
+                    fastocr_update::release::evaluate_latest_release(version, release),
+                    None,
+                ),
                 Err(err) => {
-                    logger::log_info(&format!("업데이트 확인 실패(무시): {err}"));
-                    UpdateStatus::Unavailable
+                    let msg = err.to_string();
+                    logger::log_info(&format!("업데이트 확인 실패(무시): {msg}"));
+                    (UpdateStatus::Unavailable, Some(msg))
                 }
             };
-            let _ = tx.send(status);
+            let _ = tx.send(outcome);
         })?;
     Ok(rx)
+}
+
+fn is_local_ahead(current: SemVer, latest: SemVer) -> bool {
+    current > latest
 }
 
 /// 실행 파일이 배포 번들 폴더(fastocr.exe + SHA256SUMS.txt) 안에 있을 때만 자동 적용을 허용한다.
@@ -611,4 +795,28 @@ fn update_staging_root() -> PathBuf {
         return PathBuf::from(local).join("MetroMark-AI").join("updates");
     }
     std::env::temp_dir().join("metromark-ai-updates")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_local_ahead_distinguishes_newer_local_build_from_exact_match() {
+        assert!(is_local_ahead(SemVer::new(0, 2, 35), SemVer::new(0, 2, 32)));
+        assert!(!is_local_ahead(
+            SemVer::new(0, 2, 35),
+            SemVer::new(0, 2, 35)
+        ));
+        assert!(!is_local_ahead(
+            SemVer::new(0, 2, 32),
+            SemVer::new(0, 2, 35)
+        ));
+    }
+
+    #[test]
+    fn update_alert_palette_uses_high_contrast_colors() {
+        assert_ne!(UPDATE_ALERT_BG, UPDATE_ALERT_FG);
+        assert_ne!(UPDATE_ALERT_BORDER, UPDATE_ALERT_FG);
+    }
 }
