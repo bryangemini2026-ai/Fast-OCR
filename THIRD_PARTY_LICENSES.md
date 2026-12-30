@@ -1,6 +1,6 @@
 # Third-Party Licenses
 
-Fast-OCR Windows x64 릴리스에 포함되는 Rust 크레이트 및 별도 배포·런타임 자산의 라이선스 목록이다. Rust 크레이트 목록은 `cargo +stable metadata --locked --filter-platform x86_64-pc-windows-msvc`에서 추출했다.
+MetroMark AI Windows x64 릴리스에 포함되는 Rust 크레이트 및 별도 배포·런타임 자산의 라이선스 목록이다. Rust 크레이트 목록은 `cargo +stable metadata --locked --filter-platform x86_64-pc-windows-msvc`에서 추출했다.
 
 ## 1. 로컬 OCR 모델·런타임·시스템 폰트
 

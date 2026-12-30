@@ -67,7 +67,7 @@ jobs:
       - name: Smoke Test Packaged Binaries and Offline Bundle Update
         run: |
           foreach ($suffix in @('', '-online')) {
-            $bundle = ".\dist\fastocr-v$env:DIST_VERSION-windows-x64$suffix"
+            $bundle = ".\dist\metromark-ai-v$env:DIST_VERSION-windows-x64$suffix"
             $target = ".\verify-install$suffix"
             & "$bundle\fastocr.exe" --help
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -85,9 +85,9 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: fastocr-windows-dist
+          name: metromark-ai-windows-dist
           path: |
-            dist/fastocr-v*-windows-x64*.zip
+            dist/metromark-ai-v*-windows-x64*.zip
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release on Tag
@@ -96,7 +96,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = '${{ github.ref_name }}'
-          $zip = ".\dist\fastocr-v$env:DIST_VERSION-windows-x64.zip"
-          $onlineZip = ".\dist\fastocr-v$env:DIST_VERSION-windows-x64-online.zip"
-          gh release create $tag $zip $onlineZip .\dist\SHA256SUMS.txt --title "Fast-OCR $tag" --generate-notes
+          $zip = ".\dist\metromark-ai-v$env:DIST_VERSION-windows-x64.zip"
+          $onlineZip = ".\dist\metromark-ai-v$env:DIST_VERSION-windows-x64-online.zip"
+          gh release create $tag $zip $onlineZip .\dist\SHA256SUMS.txt --title "MetroMark AI $tag" --generate-notes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

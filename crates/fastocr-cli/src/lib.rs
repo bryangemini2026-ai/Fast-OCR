@@ -66,7 +66,7 @@ pub fn usage_text() -> &'static str {
     #[cfg(feature = "online-update")]
     {
         "\
-Fast-OCR — 도면 치수 OCR 및 계측기 후보 판정 CLI (자동 판정은 참고용)
+MetroMark AI — 도면 치수 OCR 및 계측기 후보 판정 CLI (자동 판정은 참고용)
 
 사용법:
   fastocr run --input <FILE>... --output <DIR> [옵션]
@@ -94,7 +94,7 @@ update 옵션:
     #[cfg(not(feature = "online-update"))]
     {
         "\
-Fast-OCR — 도면 치수 OCR 및 계측기 후보 판정 CLI (자동 판정은 참고용)
+MetroMark AI — 도면 치수 OCR 및 계측기 후보 판정 CLI (자동 판정은 참고용)
 
 사용법:
   fastocr run --input <FILE>... --output <DIR> [옵션]

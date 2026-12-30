@@ -147,3 +147,12 @@
 - [ ] GitHub Releases `v0.2.33` 공개 후 포터블 `-online` 앱 UI에서 원클릭 업데이트 실동작 확인
 
 2026-12-31 · 로컬 오프라인 검증, GitHub API 실조회(`live_fetch_latest_release_parses`) 및 `-OnlineUpdate` 포터블 빌드를 확인한 뒤 PR·태그로 배포한다.
+
+## v0.2.34 제품명 `MetroMark AI` 전환
+
+- [x] GUI/CLI/업데이트 UI·도움말·로그·저장 경로 및 사용자 노출 문구를 `MetroMark AI`로 전환
+- [x] 포터블(`MetroMark-AI-Portable-v<ver>-win64*` / `MetroMark-AI.exe`)·배포 ZIP(`metromark-ai-v<ver>-windows-x64*`)·GitHub Release 타이틀 리브랜딩
+- [x] 기존 `Fast-OCR.exe` 포터블 설치본 및 구 `fastocr-v*` 에셋과의 업그레이드 하위 호환 유지·테스트 추가
+- [ ] `MetroMark-AI.exe` 배포본 실행 및 GitHub Releases `v0.2.34` 게시 확인
+
+2026-12-31 · 전체 워크스페이스 오프라인 CI, `--features online-update` 검증, GitHub API 실조회를 통과한 뒤 PR 및 릴리스 태그로 반영한다.

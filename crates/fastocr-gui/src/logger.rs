@@ -131,7 +131,7 @@ fn global_logger() -> &'static Arc<Mutex<LoggerState>> {
     })
 }
 
-/// Choose the `logs` directory: portable folder next to `Fast-OCR.exe` first, then workspace/local fallback.
+/// Choose the `logs` directory: portable folder next to `MetroMark-AI.exe` first, then workspace/local fallback.
 pub fn resolve_default_log_dir(exe_dir: Option<&Path>, cwd: Option<&Path>) -> PathBuf {
     let mut candidates = Vec::new();
     if let Some(exe) = exe_dir
@@ -153,9 +153,9 @@ pub fn resolve_default_log_dir(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Pa
     if let Some(local_app) = std::env::var_os("LOCALAPPDATA")
         && !local_app.is_empty()
     {
-        candidates.push(PathBuf::from(local_app).join("Fast-OCR").join("logs"));
+        candidates.push(PathBuf::from(local_app).join("MetroMark-AI").join("logs"));
     }
-    candidates.push(std::env::temp_dir().join("Fast-OCR").join("logs"));
+    candidates.push(std::env::temp_dir().join("MetroMark-AI").join("logs"));
 
     for candidate in &candidates {
         if ensure_dir_writable(candidate) {

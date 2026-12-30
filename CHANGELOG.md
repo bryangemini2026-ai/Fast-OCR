@@ -2,6 +2,11 @@
 
 모든 주요 변경 사항은 마일스톤 단위로 기록한다. 자동 계측기 추천은 참고용이며 최종 확정은 검사 담당자 승인을 필요로 한다.
 
+## [0.2.34] - 2026-12-31
+
+- 사용자 노출 제품 명칭을 `Fast-OCR`에서 `MetroMark AI`로 전환했다(GUI 창 제목·정보·단축키·업데이트 창·결과 JSON 필터·로그·CLI/GUI 도움말, 포터블 실행 파일 `MetroMark-AI.exe`, 포터블 패키지 `MetroMark-AI-Portable-v<버전>-win64[-online]`, 릴리스 ZIP `metromark-ai-v<버전>-windows-x64[-online].zip`).
+- 온라인·오프라인 자가 업데이트(`apply_offline_bundle`, `ReleaseInfo::windows_zip_asset` / `windows_online_zip_asset`)는 신규 `MetroMark-AI.exe`와 `metromark-ai-v*` 에셋을 우선 사용하되, 기존 `Fast-OCR.exe` 설치본과 구 `fastocr-v*` 릴리스 에셋도 계속 업그레이드할 수 있도록 하위 호환을 유지한다.
+
 ## [0.2.33] - 2026-12-31
 
 - 포터블 배포본(`Fast-OCR.exe`)의 인앱 온라인 업데이트가 동작하도록 `apply_offline_bundle`에서 `Fast-OCR.exe`를 직접 교체하고, 이전 실행 시 남은 `.fastocr-update-backup-*` 백업 폴더를 정리하도록 수정했다(`cleanup_stale_backups`).

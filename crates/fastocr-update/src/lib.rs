@@ -20,7 +20,8 @@ use thiserror::Error;
 pub const MANIFEST_FILE: &str = "SHA256SUMS.txt";
 pub const PRESERVED_CONFIG_REL: &str = "config/gauge_rules.yaml";
 pub const GUI_BIN_REL: &str = "fastocr-gui.exe";
-pub const PORTABLE_GUI_BIN_REL: &str = "Fast-OCR.exe";
+pub const PORTABLE_GUI_BIN_REL: &str = "MetroMark-AI.exe";
+pub const LEGACY_PORTABLE_GUI_BIN_REL: &str = "Fast-OCR.exe";
 const BACKUP_DIR_PREFIX: &str = ".fastocr-update-backup-";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
@@ -271,7 +272,9 @@ pub fn apply_offline_bundle(
     }
 
     let portable_gui_present = join_relative(target, PORTABLE_GUI_BIN_REL).is_file();
+    let legacy_portable_gui_present = join_relative(target, LEGACY_PORTABLE_GUI_BIN_REL).is_file();
     let standard_gui_present = join_relative(target, GUI_BIN_REL).is_file();
+    let any_portable_gui = portable_gui_present || legacy_portable_gui_present;
 
     let mut tx = InstallTx::begin(target)?;
     let mut updated_files = Vec::with_capacity(verified.entries.len());
@@ -288,10 +291,17 @@ pub fn apply_offline_bundle(
             tx.install_file(&src, &sidecar_dst)?;
             preserved_configs.push(entry.relative_path.clone());
             updated_files.push(sidecar_rel);
-        } else if entry.relative_path == GUI_BIN_REL && portable_gui_present {
-            let portable_dst = join_relative(target, PORTABLE_GUI_BIN_REL);
-            tx.install_file(&src, &portable_dst)?;
-            updated_files.push(PORTABLE_GUI_BIN_REL.to_owned());
+        } else if entry.relative_path == GUI_BIN_REL && any_portable_gui {
+            if portable_gui_present {
+                let portable_dst = join_relative(target, PORTABLE_GUI_BIN_REL);
+                tx.install_file(&src, &portable_dst)?;
+                updated_files.push(PORTABLE_GUI_BIN_REL.to_owned());
+            }
+            if legacy_portable_gui_present {
+                let legacy_dst = join_relative(target, LEGACY_PORTABLE_GUI_BIN_REL);
+                tx.install_file(&src, &legacy_dst)?;
+                updated_files.push(LEGACY_PORTABLE_GUI_BIN_REL.to_owned());
+            }
             if standard_gui_present {
                 let dst = join_relative(target, &entry.relative_path);
                 tx.install_file(&src, &dst)?;
