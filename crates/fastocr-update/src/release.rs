@@ -244,9 +244,33 @@ impl ReleaseInfo {
             .or_else(|| {
                 self.assets.iter().find(|asset| {
                     let lower = asset.name.to_ascii_lowercase();
+                    lower.ends_with(".zip")
+                        && lower.contains("windows")
+                        && !lower.contains("online")
+                })
+            })
+            .or_else(|| {
+                self.assets.iter().find(|asset| {
+                    let lower = asset.name.to_ascii_lowercase();
                     lower.ends_with(".zip") && lower.contains("windows")
                 })
             })
+    }
+
+    /// 온라인 업데이트 기능이 컴파일된 배포 ZIP(`fastocr-v{버전}-windows-x64-online.zip`)을 우선 찾고,
+    /// 구버전 릴리스처럼 전용 ZIP이 없으면 기본 Windows ZIP으로 폴백한다.
+    pub fn windows_online_zip_asset(&self) -> Option<&ReleaseAsset> {
+        let expected = format!("fastocr-v{}-windows-x64-online.zip", self.version);
+        self.assets
+            .iter()
+            .find(|asset| asset.name == expected)
+            .or_else(|| {
+                self.assets.iter().find(|asset| {
+                    let lower = asset.name.to_ascii_lowercase();
+                    lower.ends_with(".zip") && lower.contains("windows") && lower.contains("online")
+                })
+            })
+            .or_else(|| self.windows_zip_asset())
     }
 
     /// `SHA256SUMS.txt` 매니페스트 에셋을 찾는다.

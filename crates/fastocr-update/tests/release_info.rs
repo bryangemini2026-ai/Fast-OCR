@@ -179,6 +179,40 @@ fn selects_windows_zip_from_assets_even_with_unrelated_zips() {
 }
 
 #[test]
+fn online_zip_asset_prefers_online_bundle_and_falls_back_to_default() {
+    let dual_json = r#"{
+        "tag_name": "v0.4.0",
+        "name": "Fast-OCR v0.4.0",
+        "assets": [
+            {"name": "fastocr-v0.4.0-windows-x64.zip", "browser_download_url": "https://example.invalid/airgap.zip", "size": 1},
+            {"name": "fastocr-v0.4.0-windows-x64-online.zip", "browser_download_url": "https://example.invalid/online.zip", "size": 2}
+        ]
+    }"#;
+    let dual = ReleaseInfo::from_github_json(dual_json).unwrap();
+    assert_eq!(
+        dual.windows_zip_asset().unwrap().name,
+        "fastocr-v0.4.0-windows-x64.zip"
+    );
+    assert_eq!(
+        dual.windows_online_zip_asset().unwrap().name,
+        "fastocr-v0.4.0-windows-x64-online.zip"
+    );
+
+    let legacy_json = r#"{
+        "tag_name": "v0.2.32",
+        "name": "Fast-OCR v0.2.32",
+        "assets": [
+            {"name": "fastocr-v0.2.32-windows-x64.zip", "browser_download_url": "https://example.invalid/legacy.zip", "size": 1}
+        ]
+    }"#;
+    let legacy = ReleaseInfo::from_github_json(legacy_json).unwrap();
+    assert_eq!(
+        legacy.windows_online_zip_asset().unwrap().name,
+        "fastocr-v0.2.32-windows-x64.zip"
+    );
+}
+
+#[test]
 fn evaluates_update_status_against_current_version() {
     let newer = ReleaseInfo::from_github_json(WITH_RELEASE_NOTES).unwrap();
     let status = evaluate_latest_release("0.2.24", newer.clone());

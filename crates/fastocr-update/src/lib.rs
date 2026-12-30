@@ -19,6 +19,9 @@ use thiserror::Error;
 
 pub const MANIFEST_FILE: &str = "SHA256SUMS.txt";
 pub const PRESERVED_CONFIG_REL: &str = "config/gauge_rules.yaml";
+pub const GUI_BIN_REL: &str = "fastocr-gui.exe";
+pub const PORTABLE_GUI_BIN_REL: &str = "Fast-OCR.exe";
+const BACKUP_DIR_PREFIX: &str = ".fastocr-update-backup-";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -225,6 +228,28 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<VerifiedBundle, Upd
     })
 }
 
+/// Remove leftover `.fastocr-update-backup-*` directories from prior in-place Windows exe updates.
+pub fn cleanup_stale_backups(target_dir: &Path) {
+    let Ok(entries) = fs::read_dir(target_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with(BACKUP_DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Verify an offline update bundle and transactionally apply it to `target_dir`.
 pub fn apply_offline_bundle(
     bundle_dir: impl AsRef<Path>,
@@ -245,6 +270,9 @@ pub fn apply_offline_bundle(
         }
     }
 
+    let portable_gui_present = join_relative(target, PORTABLE_GUI_BIN_REL).is_file();
+    let standard_gui_present = join_relative(target, GUI_BIN_REL).is_file();
+
     let mut tx = InstallTx::begin(target)?;
     let mut updated_files = Vec::with_capacity(verified.entries.len());
     let mut preserved_configs = Vec::new();
@@ -260,6 +288,15 @@ pub fn apply_offline_bundle(
             tx.install_file(&src, &sidecar_dst)?;
             preserved_configs.push(entry.relative_path.clone());
             updated_files.push(sidecar_rel);
+        } else if entry.relative_path == GUI_BIN_REL && portable_gui_present {
+            let portable_dst = join_relative(target, PORTABLE_GUI_BIN_REL);
+            tx.install_file(&src, &portable_dst)?;
+            updated_files.push(PORTABLE_GUI_BIN_REL.to_owned());
+            if standard_gui_present {
+                let dst = join_relative(target, &entry.relative_path);
+                tx.install_file(&src, &dst)?;
+                updated_files.push(entry.relative_path.clone());
+            }
         } else {
             let dst = join_relative(target, &entry.relative_path);
             tx.install_file(&src, &dst)?;
@@ -287,9 +324,10 @@ impl InstallTx {
     fn begin(target_root: &Path) -> Result<Self, UpdateError> {
         let mut created_dirs = Vec::new();
         ensure_dir_tracked(target_root, &mut created_dirs)?;
+        cleanup_stale_backups(target_root);
         let n = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let backup_root =
-            target_root.join(format!(".fastocr-update-backup-{}-{n}", std::process::id()));
+            target_root.join(format!("{BACKUP_DIR_PREFIX}{}-{n}", std::process::id()));
         if backup_root.exists() {
             fs::remove_dir_all(&backup_root)?;
         }

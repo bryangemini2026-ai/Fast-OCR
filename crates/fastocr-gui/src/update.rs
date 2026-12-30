@@ -64,6 +64,9 @@ pub struct UpdateController {
 impl UpdateController {
     pub fn new(version: &'static str) -> Self {
         let install_dir = detect_install_dir();
+        if let Some(dir) = install_dir.as_deref() {
+            fastocr_update::cleanup_stale_backups(dir);
+        }
         let mut controller = Self {
             version,
             status: UpdateStatus::Idle,

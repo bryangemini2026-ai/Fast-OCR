@@ -138,3 +138,12 @@
 - [ ] 실제 Windows 프린터 드라이버 환경에서 `Ctrl+P` 사진 인쇄 마법사 출력 확인
 
 2026-12-31 · 오프라인 `cargo fmt`, `clippy -- -D warnings`, `cargo test` 및 `--features online-update` 감사를 통과한 뒤 PR 및 릴리스 태그로 관리한다.
+
+## v0.2.33 온라인 업데이트 포터블 교체 및 배포 이중화
+
+- [x] 포터블 설치 환경(`Fast-OCR.exe`) 직접 교체 및 잔존 백업 폴더(`.fastocr-update-backup-*`) 자동 정리
+- [x] `windows_online_zip_asset` 추가(`fastocr-vX.Y.Z-windows-x64-online.zip` 우선 선택 · 기본 ZIP 폴백)
+- [x] `build-dist.ps1` / `build-portable.ps1` / `.github/workflows/release.yml` 선택형 `-OnlineUpdate` 빌드 추가(기본 에어갭 유지)
+- [ ] GitHub Releases `v0.2.33` 공개 후 포터블 `-online` 앱 UI에서 원클릭 업데이트 실동작 확인
+
+2026-12-31 · 로컬 오프라인 검증, GitHub API 실조회(`live_fetch_latest_release_parses`) 및 `-OnlineUpdate` 포터블 빌드를 확인한 뒤 PR·태그로 배포한다.
