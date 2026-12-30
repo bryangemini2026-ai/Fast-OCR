@@ -129,3 +129,12 @@
 - [ ] 미사용 생산 도면에서 검토 시간과 잘못된 자동 추천 비율 측정
 
 2026-12-30 · 이전 14개 입력과 고난도 스캔 5장을 고정해 v0.2.30과 비교한다. 치수 표기 일치, 기하공차 배정, 검토 경고가 없는 오류를 구분한다. 세부 결과는 릴리스 PR에 기록한다.
+
+## v0.2.32 인쇄 대화상자 · 인쇄 마킹 크기 · 테두리 배지 개선
+
+- [x] Windows 인쇄 대화상자 실행 수정(`WIA.CommonDialog` 1차, `Shell.Application`·`Start-Process -FilePath` 폴백, 비동기 오류 보고)
+- [x] 인쇄 전용 계측기 표시 크기(`print_marking_scale`, 기본 `200%`, `50~500%`) 추가 및 `fastocr-render` 상한 확장
+- [x] 계측기 배경 없이 테두리만 표시(`badge_outline_only`) 화면·내보내기·인쇄 공통 지원 및 `gui_settings.json` 저장
+- [ ] 실제 Windows 프린터 드라이버 환경에서 `Ctrl+P` 사진 인쇄 마법사 출력 확인
+
+2026-12-31 · 오프라인 `cargo fmt`, `clippy -- -D warnings`, `cargo test` 및 `--features online-update` 감사를 통과한 뒤 PR 및 릴리스 태그로 관리한다.

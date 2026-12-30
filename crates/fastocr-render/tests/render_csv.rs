@@ -216,6 +216,7 @@ fn adjacent_items_avoid_stacking_badges_in_same_spot() {
         draw_legend: false,
         font_size_px: Some(18.0),
         badge_scale: 1.0,
+        badge_outline_only: false,
     };
 
     let item1 = sample_item(
@@ -416,6 +417,7 @@ fn dense_adjacent_dimensions_avoid_neighbor_boxes_and_draw_leader_lines() {
         draw_legend: false,
         font_size_px: Some(18.0),
         badge_scale: 1.0,
+        badge_outline_only: false,
     };
 
     // 4 tightly stacked dimension boxes at the center.
@@ -577,4 +579,141 @@ fn numbering_overlay_supports_transparent_boxed_plain_and_duplicates() {
     assert!(text.contains("원형테두리"));
     assert!(text.contains("배경없음숫자"));
     assert!(text.contains("중복"));
+}
+
+#[test]
+fn badge_scale_two_x_doubles_rendered_overlay_footprint() {
+    let font = load_test_font();
+    let canvas = RgbImage::from_pixel(1200, 900, Rgb([255, 255, 255]));
+    let items = vec![sample_item(
+        1,
+        1,
+        rect_poly(300.0, 300.0, 380.0, 340.0),
+        Some("100.0"),
+        Some(0.95),
+        Some(0.96),
+        Some("V.C"),
+        MatchedBy::DefaultGeneralToleranceRule,
+        Some(0.5),
+        ReviewStatus::Auto,
+        vec![],
+    )];
+
+    let rendered_1x = render_page_overlay(
+        &canvas,
+        &items,
+        &font,
+        &RenderOptions {
+            draw_legend: false,
+            font_size_px: Some(20.0),
+            badge_scale: 1.0,
+            badge_outline_only: false,
+        },
+    );
+    let rendered_2x = render_page_overlay(
+        &canvas,
+        &items,
+        &font,
+        &RenderOptions {
+            draw_legend: false,
+            font_size_px: Some(20.0),
+            badge_scale: 2.0,
+            badge_outline_only: false,
+        },
+    );
+    let rendered_4x = render_page_overlay(
+        &canvas,
+        &items,
+        &font,
+        &RenderOptions {
+            draw_legend: false,
+            font_size_px: Some(20.0),
+            badge_scale: 4.0,
+            badge_outline_only: false,
+        },
+    );
+
+    let colored_1x = rendered_1x
+        .pixels()
+        .filter(|p| p.0 != [255, 255, 255])
+        .count();
+    let colored_2x = rendered_2x
+        .pixels()
+        .filter(|p| p.0 != [255, 255, 255])
+        .count();
+    let colored_4x = rendered_4x
+        .pixels()
+        .filter(|p| p.0 != [255, 255, 255])
+        .count();
+
+    assert!(
+        colored_2x > colored_1x * 2,
+        "2x badge scale should significantly enlarge rendered footprint: 1x={colored_1x}, 2x={colored_2x}"
+    );
+    assert!(
+        colored_4x > colored_2x * 2,
+        "4x badge scale should grow beyond legacy 2.5x cap: 2x={colored_2x}, 4x={colored_4x}"
+    );
+}
+
+#[test]
+fn badge_outline_only_keeps_interior_transparent_with_colored_border_and_text() {
+    let font = load_test_font();
+    let canvas = RgbImage::from_pixel(600, 400, Rgb([255, 255, 255]));
+    let items = vec![sample_item(
+        1,
+        1,
+        rect_poly(180.0, 160.0, 260.0, 190.0),
+        Some("50.0"),
+        Some(0.95),
+        Some(0.96),
+        Some("M.M"),
+        MatchedBy::DefaultGeneralToleranceRule,
+        Some(0.05),
+        ReviewStatus::Auto,
+        vec![],
+    )];
+
+    let filled = render_page_overlay(
+        &canvas,
+        &items,
+        &font,
+        &RenderOptions {
+            draw_legend: false,
+            font_size_px: Some(24.0),
+            badge_scale: 2.0,
+            badge_outline_only: false,
+        },
+    );
+    let outline = render_page_overlay(
+        &canvas,
+        &items,
+        &font,
+        &RenderOptions {
+            draw_legend: false,
+            font_size_px: Some(24.0),
+            badge_scale: 2.0,
+            badge_outline_only: true,
+        },
+    );
+
+    let mm_rgb = gauge_rgb(Some("M.M"));
+    let filled_red = filled
+        .pixels()
+        .filter(|p| p.0[0] > 170 && p.0[1] < 80 && p.0[2] < 80)
+        .count();
+    let outline_red = outline
+        .pixels()
+        .filter(|p| p.0[0] > 170 && p.0[1] < 80 && p.0[2] < 80)
+        .count();
+    let outline_exact_border_or_text = outline.pixels().filter(|p| p.0 == mm_rgb).count();
+
+    assert!(
+        outline_exact_border_or_text > 120,
+        "expected colored border and text pixels in outline-only mode, got {outline_exact_border_or_text}"
+    );
+    assert!(
+        outline_red < filled_red / 2,
+        "outline-only badge interior should stay transparent: outline_red={outline_red}, filled_red={filled_red}"
+    );
 }

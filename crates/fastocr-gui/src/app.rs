@@ -1,7 +1,9 @@
 //! CAD inspection desktop workstation: top menu bar & toolbar, central drawing canvas, right dimension inspector.
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File},
+    fs,
     io::Read,
     path::{Path, PathBuf},
     process::Command,
@@ -35,7 +37,6 @@ use fastocr_rules::{
 };
 use image::ImageFormat;
 use rfd::FileDialog;
-use tiff::encoder::{TiffEncoder, colortype};
 
 use crate::{
     args::GuiArgs,
@@ -78,6 +79,10 @@ const MIN_MARKING_SCALE: f32 = 0.5;
 const DEFAULT_MARKING_SCALE: f32 = 1.0;
 const MAX_MARKING_SCALE: f32 = 2.5;
 const MARKING_SCALE_PRESETS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
+const MIN_PRINT_MARKING_SCALE: f32 = 0.5;
+const DEFAULT_PRINT_MARKING_SCALE: f32 = 2.0; // 기존 기본(100%)의 2배(200%)
+const MAX_PRINT_MARKING_SCALE: f32 = 5.0;
+const PRINT_MARKING_SCALE_PRESETS: [f32; 6] = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
 const DEFAULT_NUMBERING_FONT_SIZE: f32 = 24.0;
 const DEFAULT_NUMBERING_COLOR: [u8; 3] = [0, 0, 0];
 const NUMBERING_COLOR_PRESETS: [(&str, [u8; 3]); 6] = [
@@ -196,6 +201,7 @@ pub struct FastOcrApp {
     cached_engine: Option<(PathBuf, Arc<OarEngine>)>,
     pending_load: Option<LoadJob>,
     pending_marking: Option<MarkingJob>,
+    pending_print: Option<Receiver<Result<(), String>>>,
     scan_hud: Option<(usize, ScanHudState)>,
     item_arrivals: HashMap<(usize, usize), f64>,
     main_texture: Option<(usize, TextureHandle)>,
@@ -240,6 +246,9 @@ pub struct FastOcrApp {
     auto_zoom_on_select: bool,
     marking_scale: f32,
     default_marking_scale: f32,
+    print_marking_scale: f32,
+    default_print_marking_scale: f32,
+    badge_outline_only: bool,
     user_exclusions: HashMap<usize, Vec<UserExclusionRect>>,
     next_exclusion_id: usize,
     selected_exclusion_id: Option<usize>,
@@ -311,6 +320,8 @@ impl FastOcrApp {
         let initial_wheel_default = load_default_wheel_zoom_step_pct(&settings_path);
         let (initial_focus_pct, initial_auto_zoom) = load_focus_zoom_settings(&settings_path);
         let initial_marking_scale = load_marking_scale(&settings_path);
+        let initial_print_marking_scale = load_print_marking_scale(&settings_path);
+        let initial_badge_outline_only = load_badge_outline_only(&settings_path);
         let (initial_excl_norm, initial_auto_excl) = load_default_exclusion(&settings_path);
         let (initial_num_font, initial_num_color) = load_numbering_style(&settings_path);
         let initial_learning = LearningStore::load_file(learning_config_path(&args.rules_path));
@@ -342,6 +353,7 @@ impl FastOcrApp {
             cached_engine: None,
             pending_load: None,
             pending_marking: None,
+            pending_print: None,
             scan_hud: None,
             item_arrivals: HashMap::new(),
             main_texture: None,
@@ -390,6 +402,9 @@ impl FastOcrApp {
             auto_zoom_on_select: initial_auto_zoom,
             marking_scale: initial_marking_scale,
             default_marking_scale: initial_marking_scale,
+            print_marking_scale: initial_print_marking_scale,
+            default_print_marking_scale: initial_print_marking_scale,
+            badge_outline_only: initial_badge_outline_only,
             user_exclusions: HashMap::new(),
             next_exclusion_id: 1,
             selected_exclusion_id: None,
@@ -894,6 +909,7 @@ impl FastOcrApp {
     fn poll_background_jobs(&mut self, ctx: &egui::Context) {
         self.poll_pending_load();
         self.poll_pending_marking(ctx);
+        self.poll_pending_print();
         self.update.poll(ctx);
 
         let now = ctx.input(|i| i.time);
@@ -911,6 +927,27 @@ impl FastOcrApp {
             || !self.item_arrivals.is_empty()
         {
             ctx.request_repaint();
+        }
+    }
+
+    fn poll_pending_print(&mut self) {
+        let Some(rx) = self.pending_print.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => {
+                self.pending_print = None;
+                self.last_error = None;
+                self.status_message = "시스템 인쇄 대화상자 작업을 완료했습니다.".to_owned();
+            }
+            Ok(Err(err)) => {
+                self.pending_print = None;
+                self.set_error(err);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.pending_print = None;
+            }
         }
     }
 
@@ -1345,9 +1382,15 @@ impl FastOcrApp {
         self.show_print_modal = true;
     }
 
-    fn execute_system_print(&mut self) {
+    fn execute_system_print(&mut self, ctx: &egui::Context) {
+        if self.pending_print.is_some() {
+            self.status_message = "이미 시스템 인쇄 대화상자가 열려 있습니다.".to_owned();
+            return;
+        }
         let all_pages = self.print_all_pages;
         let include_markings = self.print_include_markings;
+        let print_scale = self.print_marking_scale;
+        let outline_only = self.badge_outline_only;
         let font = if include_markings {
             match self.ensure_render_font() {
                 Ok(face) => Some(face.clone()),
@@ -1363,38 +1406,54 @@ impl FastOcrApp {
             return;
         };
         let out_dir = std::env::temp_dir().join("fastocr-print");
-        let path = match write_print_job_file(
+        let (paths, list_file) = match write_print_job_pages(
             session,
             font.as_ref(),
             all_pages,
             include_markings,
-            self.marking_scale,
+            print_scale,
+            outline_only,
             &out_dir,
         ) {
-            Ok(p) => p,
+            Ok(res) => res,
             Err(err) => {
                 self.set_error(format!("인쇄 파일 생성 실패: {err}"));
                 return;
             }
         };
-        if let Err(err) = open_system_print_dialog(&path) {
-            self.set_error(err);
-            return;
+        match spawn_system_print_dialog(&paths, &list_file, ctx.clone()) {
+            Ok(rx) => {
+                self.pending_print = Some(rx);
+            }
+            Err(err) => {
+                self.set_error(err);
+                return;
+            }
         }
         logger::log_info(&format!(
-            "인쇄 대화상자 실행: path={} | all_pages={} | markings={}",
-            path.display(),
+            "인쇄 대화상자 실행: pages={} | first={} | all_pages={} | markings={} | print_scale={:.2} | outline_only={}",
+            paths.len(),
+            paths
+                .first()
+                .map_or_else(String::new, |p| p.display().to_string()),
             all_pages,
-            include_markings
+            include_markings,
+            print_scale,
+            outline_only,
         ));
         self.show_print_modal = false;
         self.last_error = None;
-        self.status_message = "시스템 인쇄 대화상자를 열었습니다.".to_owned();
+        self.status_message = format!(
+            "Windows 인쇄 대화상자를 여는 중... (인쇄 마킹 크기 {:.0}%)",
+            print_scale * 100.0
+        );
     }
 
     fn save_print_image_to_disk(&mut self) {
         let all_pages = self.print_all_pages;
         let include_markings = self.print_include_markings;
+        let print_scale = self.print_marking_scale;
+        let outline_only = self.badge_outline_only;
         let font = if include_markings {
             match self.ensure_render_font() {
                 Ok(face) => Some(face.clone()),
@@ -1433,7 +1492,8 @@ impl FastOcrApp {
                 pidx,
                 font.as_ref(),
                 include_markings,
-                self.marking_scale,
+                print_scale,
+                outline_only,
             );
             match rendered.and_then(|img| {
                 img.save_with_format(&save_path, ImageFormat::Png)
@@ -1459,7 +1519,8 @@ impl FastOcrApp {
                     pidx,
                     font.as_ref(),
                     include_markings,
-                    self.marking_scale,
+                    print_scale,
+                    outline_only,
                 )
                 .and_then(|img| {
                     img.save_with_format(&path, ImageFormat::Png)
@@ -1504,6 +1565,7 @@ impl FastOcrApp {
         };
         let render_options = RenderOptions {
             badge_scale: self.marking_scale,
+            badge_outline_only: self.badge_outline_only,
             ..RenderOptions::default()
         };
         let Some(session) = self.session.as_mut() else {
@@ -1912,6 +1974,36 @@ impl FastOcrApp {
             }
             Err(err) => self.set_error(err),
         }
+    }
+
+    fn save_print_marking_scale_default(&mut self, scale: f32) {
+        let clamped = scale.clamp(MIN_PRINT_MARKING_SCALE, MAX_PRINT_MARKING_SCALE);
+        let path = gui_settings_path(&self.rules_path);
+        match save_print_marking_scale(&path, clamped) {
+            Ok(()) => {
+                self.default_print_marking_scale = clamped;
+                self.print_marking_scale = clamped;
+                self.last_error = None;
+                self.status_message = format!(
+                    "인쇄 마킹 크기 기본값을 {:.0}%로 저장했습니다.",
+                    clamped * 100.0
+                );
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    fn set_badge_outline_only(&mut self, enabled: bool) {
+        self.badge_outline_only = enabled;
+        let path = gui_settings_path(&self.rules_path);
+        if let Err(err) = save_badge_outline_only(&path, enabled) {
+            logger::log_warn(&format!("배지 테두리 설정 저장 경고: {err}"));
+        }
+        self.status_message = if enabled {
+            "계측기 배지를 테두리만 표시하도록 전환했습니다.".to_owned()
+        } else {
+            "계측기 배지를 채움 배경으로 전환했습니다.".to_owned()
+        };
     }
 
     fn format_gauge_with_shortcut(&self, gauge: &str) -> String {
@@ -2489,6 +2581,13 @@ impl FastOcrApp {
                         ui.separator();
                         ui.checkbox(&mut self.auto_zoom_on_select, "우측 목록 선택 시 자동 확대");
                         ui.checkbox(&mut self.show_overlay, "계측기 마킹 표시 (O)");
+                        let mut outline_only = self.badge_outline_only;
+                        if ui
+                            .checkbox(&mut outline_only, "계측기 배경 없이 테두리만 표시")
+                            .changed()
+                        {
+                            self.set_badge_outline_only(outline_only);
+                        }
                         ui.checkbox(&mut self.spotlight_selected, "선택 치수 집중 강조 (H)");
                         ui.checkbox(&mut self.show_text_with_gauge, "배지에 원문 함께 표시 (T)");
                         ui.checkbox(&mut self.show_loupe_preview, "확대 미리보기 표시");
@@ -2882,6 +2981,11 @@ impl FastOcrApp {
                         for (flag, label, tip) in [
                             (self.show_overlay, "마킹", "도면 위 마킹/배지 표시 전환 (O)"),
                             (
+                                self.badge_outline_only,
+                                "테두리",
+                                "계측기 배지 배경 없이 테두리만 표시 전환",
+                            ),
+                            (
                                 self.show_text_with_gauge,
                                 "원문",
                                 "배지에 원문 함께 표시 전환 (T)",
@@ -2906,6 +3010,9 @@ impl FastOcrApp {
                             if ui.add(btn).on_hover_text(tip).clicked() {
                                 match label {
                                     "마킹" => self.show_overlay = !self.show_overlay,
+                                    "테두리" => {
+                                        self.set_badge_outline_only(!self.badge_outline_only);
+                                    }
                                     "원문" => {
                                         self.show_text_with_gauge = !self.show_text_with_gauge
                                     }
@@ -6787,6 +6894,16 @@ impl FastOcrApp {
                         "실시간 스캔 · 팝인 마킹 애니메이션",
                     );
                     ui.checkbox(&mut self.show_overlay, "도면 위 계측기 마킹·배지 표시 (O)");
+                    let mut outline_only = self.badge_outline_only;
+                    if ui
+                        .checkbox(
+                            &mut outline_only,
+                            "계측기 배지 배경 없이 테두리만 표시 (화면·저장·인쇄 공통)",
+                        )
+                        .changed()
+                    {
+                        self.set_badge_outline_only(outline_only);
+                    }
                     ui.checkbox(&mut self.spotlight_selected, "선택 영역 집중 강조 (H)");
                     ui.checkbox(&mut self.show_text_with_gauge, "배지에 원문 함께 표시 (T)");
                     ui.checkbox(
@@ -6947,7 +7064,7 @@ impl FastOcrApp {
                     });
                     ui.separator();
                     ui.label(
-                        RichText::new("마킹 크기 (배지 · 지시선 · 테두리 · 저장/인쇄 공통)")
+                        RichText::new("화면·내보내기 마킹 크기 (배지 · 지시선 · 테두리)")
                             .strong()
                             .size(12.0),
                     );
@@ -6994,6 +7111,57 @@ impl FastOcrApp {
                         }
                         if ui.button("초기값 복원 (100%)").clicked() {
                             self.save_marking_scale_default(DEFAULT_MARKING_SCALE);
+                        }
+                    });
+                    ui.separator();
+                    ui.label(
+                        RichText::new("인쇄 계측기 표시 크기 (기본 200%, 50~500%)")
+                            .strong()
+                            .size(12.0),
+                    );
+                    let mut p_pct = self.print_marking_scale * 100.0;
+                    ui.add(
+                        Slider::new(
+                            &mut p_pct,
+                            (MIN_PRINT_MARKING_SCALE * 100.0)..=(MAX_PRINT_MARKING_SCALE * 100.0),
+                        )
+                        .step_by(10.0)
+                        .fixed_decimals(0)
+                        .suffix("%"),
+                    );
+                    self.print_marking_scale =
+                        (p_pct / 100.0).clamp(MIN_PRINT_MARKING_SCALE, MAX_PRINT_MARKING_SCALE);
+                    ui.horizontal_wrapped(|ui| {
+                        for preset in PRINT_MARKING_SCALE_PRESETS {
+                            let active = (self.print_marking_scale - preset).abs() < 0.01;
+                            let btn = Button::new(
+                                RichText::new(format!("{:.0}%", preset * 100.0))
+                                    .size(11.5)
+                                    .color(if active { pal.accent_text } else { pal.text }),
+                            )
+                            .fill(if active {
+                                pal.accent
+                            } else {
+                                pal.surface_subtle
+                            });
+                            if ui.add(btn).clicked() {
+                                self.print_marking_scale = preset;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let cur_ps = self.print_marking_scale;
+                        if ui
+                            .button(format!(
+                                "인쇄 크기({:.0}%) 기본값 저장",
+                                cur_ps * 100.0
+                            ))
+                            .clicked()
+                        {
+                            self.save_print_marking_scale_default(cur_ps);
+                        }
+                        if ui.button("초기값 복원 (200%)").clicked() {
+                            self.save_print_marking_scale_default(DEFAULT_PRINT_MARKING_SCALE);
                         }
                     });
                 }
@@ -7792,6 +7960,18 @@ impl FastOcrApp {
                         Vec::with_capacity(page.items.len() * 2);
                     let mut deferred_dimmed = Vec::new();
 
+                    let outline_only = self.badge_outline_only;
+                    let badge_text_color = |gauge_color: Color32, reveal: f32| {
+                        let base = if outline_only {
+                            gauge_color
+                        } else {
+                            Color32::WHITE
+                        };
+                        let ease = 1.0 - (1.0 - reveal.clamp(0.0, 1.0)).powi(3);
+                        let alpha = ((255.0 * ease).round().clamp(0.0, 255.0)) as u8;
+                        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
+                    };
+
                     // Compute deterministic badge positions for all revealed visible items BEFORE pointer hit-testing.
                     for (idx, item) in page.items.iter().enumerate() {
                         if !self.is_gauge_visible(item.gauge.as_deref()) {
@@ -7818,11 +7998,12 @@ impl FastOcrApp {
                         };
                         let screen_box =
                             Rect::from_min_max(to_screen(min_x, min_y), to_screen(max_x, max_y));
+                        let color = pal.gauge_color(item.gauge.as_deref());
                         let label = format_overlay_label(item, self.show_text_with_gauge);
                         let galley = painter.layout_no_wrap(
                             label,
                             FontId::proportional(font_size),
-                            Color32::WHITE,
+                            badge_text_color(color, reveal),
                         );
                         let badge_size = galley.size() + badge_pad;
                         let layout = compute_badge_layout(
@@ -7863,18 +8044,19 @@ impl FastOcrApp {
                             screen_box,
                             layout,
                             galley,
-                            color: pal.gauge_color(item.gauge.as_deref()),
+                            color,
                         });
                     }
                     for (idx, item, reveal) in deferred_dimmed {
                         if let Some((min_x, min_y, max_x, max_y)) = finite_bbox(&item.polygon) {
                             let screen_box =
                                 Rect::from_min_max(to_screen(min_x, min_y), to_screen(max_x, max_y));
+                            let color = pal.gauge_color(item.gauge.as_deref());
                             let label = format_overlay_label(item, self.show_text_with_gauge);
                             let galley = painter.layout_no_wrap(
                                 label,
                                 FontId::proportional(font_size),
-                                Color32::WHITE,
+                                badge_text_color(color, reveal),
                             );
                             let badge_size = galley.size() + badge_pad;
                             let layout = compute_badge_layout(
@@ -7898,7 +8080,7 @@ impl FastOcrApp {
                                 screen_box,
                                 layout,
                                 galley,
-                                color: pal.gauge_color(item.gauge.as_deref()),
+                                color,
                             });
                         }
                     }
@@ -8255,6 +8437,7 @@ impl FastOcrApp {
                                     false,
                                     false,
                                     is_dimmed,
+                                    self.badge_outline_only,
                                     reveal,
                                     self.marking_scale,
                                     pal,
@@ -8290,6 +8473,7 @@ impl FastOcrApp {
                             Arc::clone(&entry.galley),
                             entry.color,
                             false,
+                            self.badge_outline_only,
                             entry.reveal,
                             self.marking_scale,
                             pal,
@@ -8316,6 +8500,7 @@ impl FastOcrApp {
                                 is_sel,
                                 is_hov,
                                 false,
+                                self.badge_outline_only,
                                 entry.reveal,
                                 self.marking_scale,
                                 pal,
@@ -8336,6 +8521,7 @@ impl FastOcrApp {
                                 Arc::clone(&entry.galley),
                                 entry.color,
                                 is_sel,
+                                self.badge_outline_only,
                                 entry.reveal,
                                 self.marking_scale,
                                 pal,
@@ -8728,7 +8914,7 @@ impl FastOcrApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(360.0)
+                .default_width(420.0)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     if let Some((name, cur, total, (w, h), is_marked)) = info {
@@ -8764,10 +8950,81 @@ impl FastOcrApp {
                                 "계측기 마킹 및 라벨 포함",
                             ),
                         );
+                        ui.add_enabled_ui(is_marked && self.print_include_markings, |ui| {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("인쇄 계측기 표시 크기 (기본 200%, 50~500%)")
+                                    .strong()
+                                    .size(12.0),
+                            );
+                            let mut print_pct = self.print_marking_scale * 100.0;
+                            ui.add(
+                                Slider::new(
+                                    &mut print_pct,
+                                    (MIN_PRINT_MARKING_SCALE * 100.0)
+                                        ..=(MAX_PRINT_MARKING_SCALE * 100.0),
+                                )
+                                .step_by(10.0)
+                                .fixed_decimals(0)
+                                .suffix("%"),
+                            );
+                            self.print_marking_scale = (print_pct / 100.0)
+                                .clamp(MIN_PRINT_MARKING_SCALE, MAX_PRINT_MARKING_SCALE);
+                            ui.horizontal_wrapped(|ui| {
+                                for preset in PRINT_MARKING_SCALE_PRESETS {
+                                    let active =
+                                        (self.print_marking_scale - preset).abs() < 0.01;
+                                    let btn = Button::new(
+                                        RichText::new(format!("{:.0}%", preset * 100.0))
+                                            .size(11.5)
+                                            .color(if active {
+                                                pal.accent_text
+                                            } else {
+                                                pal.text
+                                            }),
+                                    )
+                                    .fill(if active {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_subtle
+                                    });
+                                    if ui.add(btn).clicked() {
+                                        self.print_marking_scale = preset;
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                let cur_ps = self.print_marking_scale;
+                                if ui
+                                    .button(format!(
+                                        "현재 크기({:.0}%) 기본값 저장",
+                                        cur_ps * 100.0
+                                    ))
+                                    .clicked()
+                                {
+                                    self.save_print_marking_scale_default(cur_ps);
+                                }
+                                if ui.button("기본 복원 (200%)").clicked() {
+                                    self.save_print_marking_scale_default(
+                                        DEFAULT_PRINT_MARKING_SCALE,
+                                    );
+                                }
+                            });
+                            let mut outline_only = self.badge_outline_only;
+                            if ui
+                                .checkbox(
+                                    &mut outline_only,
+                                    "계측기 배경 없이 테두리만 표시",
+                                )
+                                .changed()
+                            {
+                                self.set_badge_outline_only(outline_only);
+                            }
+                        });
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(
-                                "Windows 기본 사진/인쇄 대화상자로 전달하거나 고해상도 PNG로 저장합니다.",
+                                "Windows 사진 인쇄 마법사(대화상자)로 전달하거나 고해상도 PNG로 저장합니다.",
                             )
                             .size(11.0)
                             .color(pal.muted),
@@ -8799,7 +9056,7 @@ impl FastOcrApp {
             }
             self.show_print_modal = open;
             if do_print {
-                self.execute_system_print();
+                self.execute_system_print(ctx);
             } else if do_save_img {
                 self.save_print_image_to_disk();
             }
@@ -9150,6 +9407,7 @@ fn render_page_for_print(
     font: Option<&FontFace>,
     include_markings: bool,
     marking_scale: f32,
+    badge_outline_only: bool,
 ) -> Result<image::RgbImage, String> {
     let raw = session
         .raw_pages
@@ -9168,6 +9426,7 @@ fn render_page_for_print(
             face,
             &RenderOptions {
                 badge_scale: marking_scale,
+                badge_outline_only,
                 ..RenderOptions::default()
             },
         ))
@@ -9176,18 +9435,30 @@ fn render_page_for_print(
     }
 }
 
-fn write_print_job_file(
+fn write_print_job_pages(
     session: &ReviewSession,
     font: Option<&FontFace>,
     all_pages: bool,
     include_markings: bool,
     marking_scale: f32,
+    badge_outline_only: bool,
     out_dir: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<(Vec<PathBuf>, PathBuf), String> {
     if session.raw_pages.is_empty() {
         return Err("인쇄할 페이지가 없습니다.".to_owned());
     }
     fs::create_dir_all(out_dir).map_err(|e| format!("임시 인쇄 폴더 생성 실패: {e}"))?;
+    if let Ok(entries) = fs::read_dir(out_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name.starts_with("fastocr-print-page")
+                && name.ends_with(".png")
+            {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
     let indices: Vec<usize> = if all_pages {
         (0..session.raw_pages.len()).collect()
     } else {
@@ -9197,47 +9468,144 @@ fn write_print_job_file(
                 .min(session.raw_pages.len().saturating_sub(1)),
         ]
     };
-    if indices.len() == 1 {
-        let path = out_dir.join("fastocr-print-page.png");
-        let img =
-            render_page_for_print(session, indices[0], font, include_markings, marking_scale)?;
+    let mut paths = Vec::with_capacity(indices.len());
+    for (idx, &pidx) in indices.iter().enumerate() {
+        let filename = if indices.len() == 1 {
+            "fastocr-print-page.png".to_owned()
+        } else {
+            format!("fastocr-print-page-{:03}.png", idx + 1)
+        };
+        let path = out_dir.join(filename);
+        let img = render_page_for_print(
+            session,
+            pidx,
+            font,
+            include_markings,
+            marking_scale,
+            badge_outline_only,
+        )?;
         img.save_with_format(&path, ImageFormat::Png)
             .map_err(|e| format!("PNG 저장 실패: {e}"))?;
-        Ok(path)
-    } else {
-        let path = out_dir.join("fastocr-print-all.tif");
-        let file = File::create(&path).map_err(|e| format!("TIFF 생성 실패: {e}"))?;
-        let mut encoder = TiffEncoder::new(file).map_err(|e| format!("TIFF 인코더 실패: {e}"))?;
-        for pidx in indices {
-            let img = render_page_for_print(session, pidx, font, include_markings, marking_scale)?;
-            let (w, h) = img.dimensions();
-            encoder
-                .write_image::<colortype::RGB8>(w, h, img.as_raw())
-                .map_err(|e| format!("TIFF 페이지 쓰기 실패: {e}"))?;
-        }
-        Ok(path)
+        paths.push(path);
     }
+    let list_file = out_dir.join("fastocr-print-list.txt");
+    let list_body = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&list_file, list_body.as_bytes())
+        .map_err(|e| format!("인쇄 목록 파일 쓰기 실패: {e}"))?;
+    Ok((paths, list_file))
 }
 
-fn open_system_print_dialog(path: &Path) -> Result<(), String> {
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_print_ps_script() -> &'static str {
+    r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$listPath = $env:FASTOCR_PRINT_LIST
+if ([string]::IsNullOrWhiteSpace($listPath) -or -not (Test-Path -LiteralPath $listPath)) {
+    [Console]::Error.WriteLine('Missing FASTOCR_PRINT_LIST')
+    exit 1
+}
+$paths = @(
+    Get-Content -LiteralPath $listPath -Encoding UTF8 |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_.Trim() }
+)
+if ($paths.Count -eq 0) {
+    [Console]::Error.WriteLine('Empty FASTOCR_PRINT_LIST')
+    exit 1
+}
+$errors = New-Object System.Collections.Generic.List[string]
+try {
+    $vec = New-Object -ComObject WIA.Vector
+    foreach ($p in $paths) { $vec.Add($p) }
+    $dlg = New-Object -ComObject WIA.CommonDialog
+    $dlg.ShowPhotoPrintingWizard($vec)
+    exit 0
+} catch {
+    $errors.Add("WIA: $($_.Exception.Message)")
+}
+try {
+    $shell = New-Object -ComObject Shell.Application
+    $first = $paths[0]
+    $folder = $shell.Namespace((Split-Path -LiteralPath $first -Parent))
+    $item = if ($folder) { $folder.ParseName((Split-Path -LiteralPath $first -Leaf)) } else { $null }
+    if (-not $item) { throw "Shell item not found: $first" }
+    $item.InvokeVerb('print')
+    Start-Sleep -Milliseconds 700
+    exit 0
+} catch {
+    $errors.Add("Shell.InvokeVerb: $($_.Exception.Message)")
+}
+try {
+    Start-Process -FilePath $paths[0] -Verb Print -ErrorAction Stop
+    exit 0
+} catch {
+    $errors.Add("Start-Process: $($_.Exception.Message)")
+}
+[Console]::Error.WriteLine(($errors -join ' | '))
+exit 1"#
+}
+
+fn spawn_system_print_dialog(
+    paths: &[PathBuf],
+    list_file: &Path,
+    ctx: egui::Context,
+) -> Result<Receiver<Result<(), String>>, String> {
+    if paths.is_empty() {
+        return Err("인쇄할 페이지 파일이 없습니다.".to_owned());
+    }
     #[cfg(target_os = "windows")]
     {
-        Command::new("powershell")
-            .args([
+        let (tx, rx) = mpsc::channel();
+        let list_path = list_file.to_path_buf();
+        thread::spawn(move || {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
                 "-NoProfile",
+                "-STA",
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                "Start-Process -LiteralPath $env:FASTOCR_PRINT_PATH -Verb Print",
+                build_windows_print_ps_script(),
             ])
-            .env("FASTOCR_PRINT_PATH", path)
-            .spawn()
-            .map_err(|e| format!("인쇄 대화상자 실행 실패: {e}"))?;
-        Ok(())
+            .env("FASTOCR_PRINT_LIST", &list_path)
+            .creation_flags(CREATE_NO_WINDOW);
+            let outcome = match cmd.output() {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    let detail = if !stderr.is_empty() {
+                        stderr
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        format!("종료 코드 {:?}", out.status.code())
+                    };
+                    logger::log_error(&format!("Windows 인쇄 대화상자 실패: {detail}"));
+                    Err(format!(
+                        "Windows 인쇄 대화상자 열기 실패: {detail} ('인쇄용 이미지 저장...'으로 저장 후 인쇄할 수 있습니다)"
+                    ))
+                }
+                Err(err) => {
+                    logger::log_error(&format!("PowerShell 인쇄 실행 실패: {err}"));
+                    Err(format!("인쇄 대화상자 실행 실패: {err}"))
+                }
+            };
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+        Ok(rx)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = path;
+        let _ = (list_file, ctx);
         Err("이 OS에서는 '인쇄용 이미지 저장'을 사용하세요.".to_owned())
     }
 }
@@ -9796,6 +10164,43 @@ fn save_marking_scale(path: &Path, scale: f32) -> Result<(), String> {
     };
     let mut entries = read_gui_settings_map(path);
     entries.insert("marking_scale".to_owned(), format!("{clamped:.2}"));
+    write_gui_settings_map(path, &entries)
+}
+
+fn load_print_marking_scale(path: &Path) -> f32 {
+    let map = read_gui_settings_map(path);
+    map.get("print_marking_scale")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(DEFAULT_PRINT_MARKING_SCALE, |v| {
+            v.clamp(MIN_PRINT_MARKING_SCALE, MAX_PRINT_MARKING_SCALE)
+        })
+}
+
+fn save_print_marking_scale(path: &Path, scale: f32) -> Result<(), String> {
+    let clamped = if scale.is_finite() {
+        scale.clamp(MIN_PRINT_MARKING_SCALE, MAX_PRINT_MARKING_SCALE)
+    } else {
+        DEFAULT_PRINT_MARKING_SCALE
+    };
+    let mut entries = read_gui_settings_map(path);
+    entries.insert("print_marking_scale".to_owned(), format!("{clamped:.2}"));
+    write_gui_settings_map(path, &entries)
+}
+
+fn load_badge_outline_only(path: &Path) -> bool {
+    let map = read_gui_settings_map(path);
+    map.get("badge_outline_only")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "true" | "1" | "on"))
+}
+
+fn save_badge_outline_only(path: &Path, outline_only: bool) -> Result<(), String> {
+    let mut entries = read_gui_settings_map(path);
+    entries.insert(
+        "badge_outline_only".to_owned(),
+        if outline_only { "true" } else { "false" }.to_owned(),
+    );
     write_gui_settings_map(path, &entries)
 }
 
@@ -10457,14 +10862,16 @@ mod tests {
     }
 
     #[test]
-    fn write_print_job_file_exports_single_png_and_multipage_tiff() {
+    fn write_print_job_pages_creates_single_and_multipage_pngs_and_cleans_stale_files() {
+        use tiff::encoder::{TiffEncoder, colortype};
+
         let dir = std::env::temp_dir().join(format!("fastocr-print-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         let tiff_path = dir.join("doc.tif");
         {
-            let file = File::create(&tiff_path).unwrap();
+            let file = fs::File::create(&tiff_path).unwrap();
             let mut enc = TiffEncoder::new(file).unwrap();
             let p1 = vec![245u8; 320 * 240 * 3];
             let p2 = vec![235u8; 320 * 240 * 3];
@@ -10482,18 +10889,61 @@ mod tests {
                 .unwrap();
 
         let out_dir = dir.join("print_out");
-        let single = write_print_job_file(&session, None, false, false, 1.0, &out_dir).unwrap();
-        assert!(single.ends_with("fastocr-print-page.png"));
-        assert!(single.is_file());
+        let (multi, multi_list) =
+            write_print_job_pages(&session, None, true, false, 2.0, true, &out_dir).unwrap();
+        assert_eq!(multi.len(), 2);
+        assert!(multi[0].ends_with("fastocr-print-page-001.png"));
+        assert!(multi[1].ends_with("fastocr-print-page-002.png"));
+        assert!(multi[0].is_file() && multi[1].is_file());
+        let list_text = fs::read_to_string(&multi_list).unwrap();
+        assert_eq!(list_text.lines().count(), 2);
 
-        let multi = write_print_job_file(&session, None, true, false, 1.0, &out_dir).unwrap();
-        assert!(multi.ends_with("fastocr-print-all.tif"));
-        assert!(multi.is_file());
-        let decoded = fastocr_preprocess::pages(File::open(&multi).unwrap())
-            .unwrap()
-            .count();
-        assert_eq!(decoded, 2);
+        // Single-page export should remove stale multi-page files.
+        let (single, single_list) =
+            write_print_job_pages(&session, None, false, false, 2.0, false, &out_dir).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(single[0].ends_with("fastocr-print-page.png"));
+        assert!(single[0].is_file());
+        assert!(!out_dir.join("fastocr-print-page-001.png").exists());
+        assert!(!out_dir.join("fastocr-print-page-002.png").exists());
+        assert_eq!(fs::read_to_string(&single_list).unwrap().lines().count(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn print_marking_scale_defaults_to_200_pct_and_persists_with_outline_option() {
+        assert_eq!(DEFAULT_PRINT_MARKING_SCALE, 2.0);
+        let dir = std::env::temp_dir().join(format!("fastocr-printset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui_settings.json");
+
+        assert!((load_print_marking_scale(&path) - 2.0).abs() < 1e-4);
+        assert!(!load_badge_outline_only(&path));
+
+        save_print_marking_scale(&path, 3.0).unwrap();
+        save_badge_outline_only(&path, true).unwrap();
+        assert!((load_print_marking_scale(&path) - 3.0).abs() < 1e-4);
+        assert!(load_badge_outline_only(&path));
+
+        save_print_marking_scale(&path, 0.1).unwrap();
+        assert!((load_print_marking_scale(&path) - MIN_PRINT_MARKING_SCALE).abs() < 1e-4);
+        save_print_marking_scale(&path, 9.0).unwrap();
+        assert!((load_print_marking_scale(&path) - MAX_PRINT_MARKING_SCALE).abs() < 1e-4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_print_script_avoids_invalid_literalpath_and_uses_wia_primary() {
+        let script = build_windows_print_ps_script();
+        assert!(
+            !script.contains("Start-Process -LiteralPath"),
+            "Start-Process does not support -LiteralPath"
+        );
+        assert!(script.contains("ShowPhotoPrintingWizard"));
+        assert!(script.contains("InvokeVerb('print')"));
+        assert!(script.contains("Start-Process -FilePath"));
     }
 }
