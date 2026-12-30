@@ -19,6 +19,8 @@ R → R.G / C(모따기) → C.G / GD&T·각도·복잡윤곽 → 3차원
 - `crates/fastocr-update`는 오프라인 릴리스 번들의 `SHA256SUMS.txt` 전수 검증과 롤백·설정 보존 업데이트 적용을 제공하며, GitHub Releases 메타데이터 파싱/버전 비교(`release`)는 feature 없이, 온라인 업데이트 코드(`online`: GitHub API 조회·다운로드·적용)는 `--features online-update`일 때만 컴파일된다. M7부터 기본 검사 대상에 포함된다.
 
 ## 가정
+- GUI 인쇄(`Ctrl+P`)는 서드파티 이미지 뷰어 연결과 무관하게 `WIA.CommonDialog.ShowPhotoPrintingWizard` → `Shell.Application::InvokeVerb('print')` → `Start-Process -FilePath -Verb Print` 순으로 Windows 대화상자를 열며 실패 시 UI 오류로 보고한다. 인쇄용 계측기 배율(`print_marking_scale`, 기본 `200%`)은 화면용 배율(`marking_scale`)과 독립적으로 `gui_settings.json`에 저장되며, `badge_outline_only`는 화면·내보내기 PNG·인쇄에 공통 적용된다.
+
 - 기울어진 지름 치수의 복구는 수평으로 돌렸을 때 지름 기호가 숫자 왼쪽에 놓이는 짧은 표기를 대상으로 한다. 양측공차는 ±의 가로획이 분리돼 있고 두 자리 공칭값의 획을 구별할 수 있을 때 재판독한다. 복구 항목은 검사원이 원도면과 대조한다.
 
 - 세로 치수의 검출 영역을 확장할 때는 같은 획이 경계를 가로질러 이어져야 한다. 기호 칸과 공차값 칸이 구획된 한 프레임은 하나의 검사 항목이다. 보정된 치수와 기하공차는 검사원이 검토한다.

@@ -806,6 +806,7 @@ pub fn paint_item_polygon(
     selected: bool,
     hovered: bool,
     dimmed: bool,
+    outline_only: bool,
     reveal: f32,
     marking_scale: f32,
     pal: Palette,
@@ -843,7 +844,7 @@ pub fn paint_item_polygon(
         return;
     }
 
-    if points.len() >= 3 {
+    if points.len() >= 3 && (!outline_only || selected || hovered) {
         let fill_alpha = if selected {
             58.0
         } else if hovered {
@@ -985,6 +986,7 @@ pub fn paint_item_badge(
     galley: std::sync::Arc<egui::Galley>,
     base_color: Color32,
     selected: bool,
+    outline_only: bool,
     reveal: f32,
     marking_scale: f32,
     pal: Palette,
@@ -1000,7 +1002,11 @@ pub fn paint_item_badge(
         return;
     }
     let draw_color = scale_color_alpha(base_color, ease);
-    let text_color = scale_color_alpha(Color32::WHITE, ease);
+    let text_color = if outline_only {
+        draw_color
+    } else {
+        scale_color_alpha(Color32::WHITE, ease)
+    };
 
     if clamped_reveal < 0.999 {
         let glow_a = ((180.0 * (1.0 - ease)).round().clamp(0.0, 255.0)) as u8;
@@ -1012,22 +1018,40 @@ pub fn paint_item_badge(
         );
     }
 
-    let border_color = scale_color_alpha(
-        if selected {
-            pal.selected
-        } else {
-            Color32::WHITE
-        },
-        ease,
-    );
     let r_out = (4.0 * ms).round().clamp(2.0, 10.0) as u8;
     let r_in = (3.0 * ms).round().clamp(1.0, 8.0) as u8;
-    painter.rect_filled(
-        badge_rect.expand(1.2 * ms),
-        CornerRadius::same(r_out),
-        border_color,
-    );
-    painter.rect_filled(badge_rect, CornerRadius::same(r_in), draw_color);
+    if outline_only {
+        let border_w = (if selected { 2.4 } else { 1.8 }) * ms;
+        painter.rect_stroke(
+            badge_rect,
+            CornerRadius::same(r_in),
+            Stroke::new(border_w, draw_color),
+            StrokeKind::Inside,
+        );
+        if selected {
+            painter.rect_stroke(
+                badge_rect.expand(1.5 * ms),
+                CornerRadius::same(r_out),
+                Stroke::new(1.8 * ms, scale_color_alpha(pal.selected, ease)),
+                StrokeKind::Outside,
+            );
+        }
+    } else {
+        let border_color = scale_color_alpha(
+            if selected {
+                pal.selected
+            } else {
+                Color32::WHITE
+            },
+            ease,
+        );
+        painter.rect_filled(
+            badge_rect.expand(1.2 * ms),
+            CornerRadius::same(r_out),
+            border_color,
+        );
+        painter.rect_filled(badge_rect, CornerRadius::same(r_in), draw_color);
+    }
     painter.galley(
         badge_rect.min + Vec2::new(5.0 * ms, 2.0 * ms),
         galley,

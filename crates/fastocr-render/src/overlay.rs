@@ -44,6 +44,7 @@ pub struct RenderOptions {
     pub draw_legend: bool,
     pub font_size_px: Option<f32>,
     pub badge_scale: f32,
+    pub badge_outline_only: bool,
 }
 
 impl Default for RenderOptions {
@@ -52,6 +53,7 @@ impl Default for RenderOptions {
             draw_legend: true,
             font_size_px: None,
             badge_scale: 1.0,
+            badge_outline_only: false,
         }
     }
 }
@@ -182,7 +184,7 @@ pub fn render_page_overlay(
     }
 
     let badge_scale = if options.badge_scale.is_finite() {
-        options.badge_scale.clamp(0.5, 2.5)
+        options.badge_scale.clamp(0.5, 5.0)
     } else {
         1.0
     };
@@ -190,11 +192,11 @@ pub fn render_page_overlay(
         .font_size_px
         .filter(|s| s.is_finite() && *s > 0.0)
         .unwrap_or_else(|| (img_h as f32 * 0.016).clamp(18.0, 28.0).round());
-    let font_size = (font_size * badge_scale).clamp(10.0, 72.0);
+    let font_size = (font_size * badge_scale).clamp(10.0, 160.0);
     let scale = PxScale::from(font_size);
     let pad_x = (7.0 * badge_scale).round().max(2.0) as i32;
     let pad_y = (3.0 * badge_scale).round().max(1.0) as i32;
-    let line_thickness = (2.0 * badge_scale).round().clamp(1.0, 5.0) as i32;
+    let line_thickness = (2.0 * badge_scale).round().clamp(1.0, 10.0) as i32;
 
     let item_boxes: Vec<Option<Rect>> = items
         .iter()
@@ -209,7 +211,15 @@ pub fn render_page_overlay(
 
     if options.draw_legend {
         let existing_flat: Vec<Rect> = dim_obstacles.iter().flatten().copied().collect();
-        let legend_rect = draw_legend(&mut canvas, font, font_size, items, &existing_flat);
+        let legend_rect = draw_legend(
+            &mut canvas,
+            font,
+            font_size,
+            badge_scale,
+            options.badge_outline_only,
+            items,
+            &existing_flat,
+        );
         legend_obstacle = legend_rect.map(|r| r.padded(4));
     }
 
@@ -231,9 +241,10 @@ pub fn render_page_overlay(
     // Ensure dim_obstacles slice stays aligned with `items` indices.
     let _ = &mut dim_obstacles;
 
+    let badge_gap_pad = (3.0 * badge_scale.max(1.0)).round() as i32;
     for (idx, (item, maybe_bbox)) in items.iter().zip(item_boxes.iter()).enumerate() {
         let color = Rgb(gauge_rgb(item.gauge.as_deref()));
-        draw_polygon_outline(&mut canvas, &item.polygon, color);
+        draw_polygon_outline(&mut canvas, &item.polygon, color, line_thickness);
 
         let Some(bbox) = *maybe_bbox else {
             continue;
@@ -263,7 +274,7 @@ pub fn render_page_overlay(
         for seg in leader.windows(2) {
             placed_leaders.push((seg[0], seg[1]));
         }
-        badge_obstacles.push(badge.padded(3));
+        badge_obstacles.push(badge.padded(badge_gap_pad));
         planned.push(PlannedOverlay {
             label,
             color,
@@ -311,19 +322,34 @@ pub fn render_page_overlay(
     }
 
     // Pass 3: draw all badges on top of leader lines so text is never obscured.
+    let halo_pad = (1.0 * badge_scale.max(1.0)).round().clamp(1.0, 4.0) as i32;
+    let outline_border_t = (2.0 * badge_scale).round().clamp(2.0, 8.0) as i32;
     for entry in &planned {
-        // White 1px outer halo keeps badges legible when crossing dark CAD lines.
-        fill_rect_alpha(&mut canvas, entry.badge.padded(1), WHITE, 0.92);
-        fill_rect_alpha(&mut canvas, entry.badge, entry.color, 0.96);
-        draw_text(
-            &mut canvas,
-            font.as_font(),
-            scale,
-            &entry.label,
-            entry.badge.x0 + pad_x,
-            entry.badge.y0 + pad_y,
-            WHITE,
-        );
+        if options.badge_outline_only {
+            stroke_rect_thick(&mut canvas, entry.badge, entry.color, outline_border_t);
+            draw_text(
+                &mut canvas,
+                font.as_font(),
+                scale,
+                &entry.label,
+                entry.badge.x0 + pad_x,
+                entry.badge.y0 + pad_y,
+                entry.color,
+            );
+        } else {
+            // White outer halo keeps badges legible when crossing dark CAD lines.
+            fill_rect_alpha(&mut canvas, entry.badge.padded(halo_pad), WHITE, 0.92);
+            fill_rect_alpha(&mut canvas, entry.badge, entry.color, 0.96);
+            draw_text(
+                &mut canvas,
+                font.as_font(),
+                scale,
+                &entry.label,
+                entry.badge.x0 + pad_x,
+                entry.badge.y0 + pad_y,
+                WHITE,
+            );
+        }
     }
 
     canvas
@@ -575,7 +601,8 @@ fn polygon_bbox(polygon: &[Point], img_w: i32, img_h: i32) -> Option<Rect> {
     Some(Rect { x0, y0, x1, y1 })
 }
 
-fn draw_polygon_outline(canvas: &mut RgbImage, polygon: &[Point], color: Rgb<u8>) {
+fn draw_polygon_outline(canvas: &mut RgbImage, polygon: &[Point], color: Rgb<u8>, thickness: i32) {
+    let t = thickness.max(1);
     let pts: Vec<(i32, i32)> = polygon
         .iter()
         .filter(|pt| pt.x.is_finite() && pt.y.is_finite())
@@ -585,12 +612,12 @@ fn draw_polygon_outline(canvas: &mut RgbImage, polygon: &[Point], color: Rgb<u8>
         return;
     }
     for pair in pts.windows(2) {
-        draw_thick_line(canvas, pair[0].0, pair[0].1, pair[1].0, pair[1].1, color, 2);
+        draw_thick_line(canvas, pair[0].0, pair[0].1, pair[1].0, pair[1].1, color, t);
     }
     if pts.len() >= 3
         && let (Some(first), Some(last)) = (pts.first(), pts.last())
     {
-        draw_thick_line(canvas, last.0, last.1, first.0, first.1, color, 2);
+        draw_thick_line(canvas, last.0, last.1, first.0, first.1, color, t);
     }
 }
 
@@ -777,12 +804,16 @@ fn draw_legend(
     canvas: &mut RgbImage,
     font: &FontFace,
     badge_font_size: f32,
+    badge_scale: f32,
+    outline_only: bool,
     items: &[AnnotationItem],
     occupied: &[Rect],
 ) -> Option<Rect> {
     let img_w = i32::try_from(canvas.width()).unwrap_or(i32::MAX);
     let img_h = i32::try_from(canvas.height()).unwrap_or(i32::MAX);
-    let legend_size = (badge_font_size * 0.82).clamp(13.0, 20.0).round();
+    let scale_up = badge_scale.max(1.0);
+    let max_legend = (20.0 * scale_up).min(72.0);
+    let legend_size = (badge_font_size * 0.82).clamp(13.0, max_legend).round();
     let scale = PxScale::from(legend_size);
     let font_ref = font.as_font();
 
@@ -812,16 +843,17 @@ fn draw_legend(
         }
     }
     let suffix = "| 자동 판정은 참고용";
-    let swatch = (legend_size * 0.68).round().clamp(10.0, 14.0) as i32;
-    let pad_x = 10;
-    let pad_y = 6;
-    let gap = 10;
+    let swatch = (legend_size * 0.68).round().clamp(10.0, 44.0) as i32;
+    let swatch_gap = (5.0 * scale_up).round() as i32;
+    let pad_x = (10.0 * scale_up).round() as i32;
+    let pad_y = (6.0 * scale_up).round() as i32;
+    let gap = (10.0 * scale_up).round() as i32;
 
     let mut content_w = 0;
     let mut max_h = swatch;
     for (_, text) in &entries {
         let (tw, th) = measure_text(font_ref, scale, text);
-        content_w += swatch + 5 + tw + gap;
+        content_w += swatch + swatch_gap + tw + gap;
         max_h = max_h.max(th);
     }
     let (sw, sh) = measure_text(font_ref, scale, suffix);
@@ -856,20 +888,26 @@ fn draw_legend(
     }
 
     fill_rect_alpha(canvas, chosen, WHITE, 0.92);
-    stroke_rect(canvas, chosen, LEGEND_BORDER_COLOR);
+    stroke_rect_thick(
+        canvas,
+        chosen,
+        LEGEND_BORDER_COLOR,
+        scale_up.round().clamp(1.0, 4.0) as i32,
+    );
 
     let mut cursor_x = chosen.x0 + pad_x;
     let text_y = chosen.y0 + pad_y;
     let swatch_y = chosen.y0 + (box_h - swatch) / 2;
+    let swatch_border_t = (scale_up * 2.0).round().clamp(2.0, 4.0) as i32;
 
     for (color, text) in &entries {
-        fill_rect_alpha(
-            canvas,
-            Rect::from_xywh(cursor_x, swatch_y, swatch, swatch),
-            *color,
-            1.0,
-        );
-        cursor_x += swatch + 5;
+        let swatch_rect = Rect::from_xywh(cursor_x, swatch_y, swatch, swatch);
+        if outline_only {
+            stroke_rect_thick(canvas, swatch_rect, *color, swatch_border_t);
+        } else {
+            fill_rect_alpha(canvas, swatch_rect, *color, 1.0);
+        }
+        cursor_x += swatch + swatch_gap;
         draw_text(
             canvas,
             font_ref,
@@ -964,18 +1002,6 @@ fn fill_rect_alpha(canvas: &mut RgbImage, rect: Rect, color: Rgb<u8>, alpha: f32
             blend_pixel(canvas, x, y, color, alpha);
         }
     }
-}
-
-fn stroke_rect(canvas: &mut RgbImage, rect: Rect, color: Rgb<u8>) {
-    if rect.width() <= 0 || rect.height() <= 0 {
-        return;
-    }
-    let x1 = rect.x1 - 1;
-    let y1 = rect.y1 - 1;
-    draw_thick_line(canvas, rect.x0, rect.y0, x1, rect.y0, color, 1);
-    draw_thick_line(canvas, x1, rect.y0, x1, y1, color, 1);
-    draw_thick_line(canvas, x1, y1, rect.x0, y1, color, 1);
-    draw_thick_line(canvas, rect.x0, y1, rect.x0, rect.y0, color, 1);
 }
 
 fn draw_thick_line(
