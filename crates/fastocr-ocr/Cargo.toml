@@ -9,11 +9,14 @@ publish.workspace = true
 fastocr-preprocess.workspace = true
 fastocr-parse.workspace = true
 image.workspace = true
-oar-ocr = { version = "=0.12.0", default-features = false, features = ["simd"] }
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-31"] }
+oar-ocr = { version = "=0.12.0", default-features = false, features = ["simd", "directml"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-24"] }
 serde = { version = "1", features = ["derive"] }
 sha2.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
 anyhow.workspace = true

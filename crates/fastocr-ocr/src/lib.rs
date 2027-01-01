@@ -17,6 +17,26 @@ use thiserror::Error;
 
 pub use oar::{OarEngine, REQUIRED_ASSET_FILES};
 
+/// Optional wall-clock diagnostics. Never include drawing names or OCR text.
+#[derive(Default)]
+pub struct StageTimer(Option<std::time::Instant>);
+
+impl StageTimer {
+    pub fn start() -> Self {
+        Self(
+            (std::env::var_os("FASTOCR_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")))
+                .then(std::time::Instant::now),
+        )
+    }
+
+    pub fn mark(&mut self, stage: &'static str) {
+        if let Some(start) = &mut self.0 {
+            eprintln!("fastocr_us {stage} {}", start.elapsed().as_micros());
+            *start = std::time::Instant::now();
+        }
+    }
+}
+
 /// Incremental progress emitted during single-page OCR recognition.
 #[derive(Debug, Clone)]
 pub enum OcrProgress {

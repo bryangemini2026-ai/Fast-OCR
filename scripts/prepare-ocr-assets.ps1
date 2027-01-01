@@ -1,5 +1,5 @@
 # Manual provisioning of official Apache-2.0 ONNX models and ONNX Runtime 1.31.0 on Windows x64.
-param([switch]$IncludeMedium)
+param([switch]$IncludeMedium, [switch]$CpuOnly)
 $ErrorActionPreference = 'Stop'
 
 $root = Join-Path $PSScriptRoot '..\local-assets'
@@ -77,3 +77,20 @@ if ($dllActual -ne $dllSha) {
     throw "SHA256 mismatch for ${dllRel}: expected $dllSha, got $dllActual"
 }
 Write-Output "SHA256 OK $dllRel"
+
+# Provision only on the staging PC. The application never fetches native code.
+if (-not $CpuOnly) {
+    $gpu = Join-Path $root 'directml'
+    New-Item -ItemType Directory -Force -Path $gpu | Out-Null
+    function Install-VerifiedProvider($id, $version, $hash, $entry, $dll, $license) {
+        $zip = "$id.$version.zip"
+        Save-VerifiedFile $zip "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg" $hash
+        $unpacked = Join-Path $root "$id.$version"
+        Expand-Archive -LiteralPath (Join-Path $root $zip) -DestinationPath $unpacked -Force
+        Copy-Item -LiteralPath (Join-Path $unpacked $entry) -Destination (Join-Path $gpu $dll) -Force
+        Copy-Item -LiteralPath (Join-Path $unpacked $license) -Destination (Join-Path $gpu "$id.LICENSE.txt") -Force
+        Copy-Item -LiteralPath (Join-Path $unpacked 'ThirdPartyNotices.txt') -Destination (Join-Path $gpu "$id.NOTICES.txt") -Force
+    }
+    Install-VerifiedProvider 'microsoft.ml.onnxruntime.directml' '1.24.4' '57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681' 'runtimes/win-x64/native/onnxruntime.dll' 'onnxruntime.dll' 'LICENSE'
+    Install-VerifiedProvider 'microsoft.ai.directml' '1.15.4' '4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9' 'bin/x64-win/DirectML.dll' 'DirectML.dll' 'LICENSE.txt'
+}

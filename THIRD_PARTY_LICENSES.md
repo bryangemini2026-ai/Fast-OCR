@@ -4,6 +4,8 @@ MetroMark AI Windows x64 릴리스에 포함되는 Rust 크레이트 및 별도 
 
 ## 1. 로컬 OCR 모델·런타임·시스템 폰트
 
+선택형 Windows 검출 가속에는 Microsoft.ML.OnnxRuntime.DirectML 1.24.4 (MIT)와 Microsoft.AI.DirectML 1.15.4 (Microsoft DirectML 소프트웨어 사용 조건)를 사용한다. 오프라인 포터블의 `assets/directml/`에 각 패키지의 라이선스와 고지를 함께 넣는다. 기존 CPU 런타임은 1.31.0이다. Ocr-Check는 별도 실행 파일이며 Rust 코드와 링크하지 않는다. 도구를 포함한 사내 빌드에는 Blood v0.0.29(MIT) 및 해당 제3자 고지를 함께 제공한다.
+
 | 구성 요소 | 버전/출처 | 라이선스 | 비고 |
 |---|---|---|---|
 | ONNX Runtime (`onnxruntime.dll`) | 1.31.0 (Windows x64) | MIT | `local-assets`에 별도 배치 (SHA-256 검증) |
