@@ -67,6 +67,10 @@ try {
     Copy-Item -LiteralPath (Join-Path $repoRoot 'crates\fastocr-ocr\assets.sha256') -Destination (Join-Path $bundleDir 'assets.sha256') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\prepare-ocr-assets.ps1') -Destination (Join-Path $bundleDir 'scripts\prepare-ocr-assets.ps1') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'README.md') -Destination (Join-Path $bundleDir 'README.md') -Force
+    New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir 'docs') | Out-Null
+    foreach ($doc in 'acceleration-and-check.md','ocr-profiling.md') {
+        Copy-Item -LiteralPath (Join-Path $repoRoot "docs/$doc") -Destination (Join-Path $bundleDir "docs/$doc") -Force
+    }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'CHANGELOG.md') -Destination (Join-Path $bundleDir 'CHANGELOG.md') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_LICENSES.md') -Destination (Join-Path $bundleDir 'THIRD_PARTY_LICENSES.md') -Force
 

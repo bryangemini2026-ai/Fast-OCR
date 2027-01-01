@@ -70,6 +70,7 @@ fn run() -> Result<()> {
         args.pdf_password.as_deref(),
     )?;
 
+    eprintln!("fastocr_backend detection={}", engine.detection_backend());
     for summary in &summaries {
         println!("{}", format_summary_line(summary));
     }

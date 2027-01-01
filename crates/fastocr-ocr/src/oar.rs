@@ -9,7 +9,11 @@ use std::{
 
 use image::{Rgb, RgbImage, imageops};
 use oar_ocr::{
-    core::{ModelSource, inference::set_ort_environment},
+    core::{
+        ModelSource,
+        config::{OrtExecutionProvider, OrtSessionConfig},
+        inference::set_ort_environment,
+    },
     models::detection::db::DetectionTiling,
     predictors::{
         Detection, TextDetectionConfig, TextDetectionPredictor, TextLineOrientationPredictor,
@@ -47,7 +51,9 @@ pub const REQUIRED_ASSET_FILES: [&str; 7] = [
 ];
 
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
-const REC_BATCH_LIMIT: usize = 16;
+// Keep the recognition activation buffers small. This is independent of
+// the streaming chunk, which also defines the context for scan recovery.
+const REC_BATCH_LIMIT: usize = 4;
 const STREAM_CHUNK_SIZE: usize = 32;
 const ORI_BATCH_LIMIT: usize = 64;
 const MAX_POSTPROCESS_CROP_PIXELS: u64 = 4_000_000;
@@ -56,9 +62,10 @@ const MIN_UPRIGHT_CONFIDENCE: f32 = 0.88;
 const MIN_PRIMARY_CONFIDENCE: f32 = 0.90;
 const ORIENTATION_PENALTY_WEIGHT: f32 = 0.25;
 
-/// CPU sessions for PP-OCRv6 detection/recognition, line orientation, and Korean fallback.
+/// Only detection uses DirectML. Keep the CPU detector ready for a page retry.
 pub struct OarEngine {
     detector: TextDetectionPredictor,
+    accelerated: Mutex<Option<TextDetectionPredictor>>,
     recognizer: TextRecognitionPredictor,
     korean_recognizer: TextRecognitionPredictor,
     line_ori: TextLineOrientationPredictor,
@@ -75,8 +82,9 @@ impl OarEngine {
             .collect()
     }
 
-    /// Verify all pinned local assets before loading native code. No fallback or download.
+    /// Verify pinned local assets before loading native code. Never download.
     pub fn load(root: impl AsRef<Path>) -> Result<Self, OcrError> {
+        let mut timing = crate::StageTimer::start();
         if env::var("ORT_DISABLE_TELEMETRY").as_deref() != Ok("1") {
             return Err(OcrError::Telemetry);
         }
@@ -93,7 +101,8 @@ impl OarEngine {
             .canonicalize()
             .map_err(|source| OcrError::Asset { file: DLL, source })?;
         verified_bytes(&dll, DLL)?;
-        install_runtime(dll)?;
+        let directml = install_runtime(root, dll)?;
+        timing.mark("assets");
 
         let det_config = TextDetectionConfig::default()
             .with_score_threshold(0.3)
@@ -103,36 +112,80 @@ impl OarEngine {
             .with_limit_side_len(64)
             .with_limit_type(LimitType::Min)
             .with_max_side_len(5760);
-        let detector = TextDetectionPredictor::builder()
-            .with_config(det_config)
-            .tiling(
-                DetectionTiling::default()
-                    .with_window(1280)
-                    .with_overlap(256),
-            )
-            .build(ModelSource::from(det_bytes))
-            .map_err(init_error)?;
+        // Bound intra-op parallelism for CPU inference. Small direction
+        // crops benefit less from extra workers than full detector tiles.
+        let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
+        let inference = OrtSessionConfig::default().with_intra_threads(parallelism.min(8));
+        let orientation = OrtSessionConfig::default().with_intra_threads(parallelism.min(4));
+        let build_detector = |config, bytes: Vec<u8>| {
+            TextDetectionPredictor::builder()
+                .with_ort_config(config)
+                .with_config(det_config.clone())
+                .tiling(
+                    DetectionTiling::default()
+                        .with_window(1280)
+                        .with_overlap(256),
+                )
+                .build(ModelSource::from(bytes))
+                .map_err(init_error)
+        };
+        let accelerated = if directml {
+            let config = inference
+                .clone()
+                .with_execution_providers(vec![OrtExecutionProvider::DirectML {
+                    device_id: Some(0),
+                }])
+                .with_parallel_execution(false)
+                .with_memory_pattern(false);
+            match config
+                .verify_execution_providers()
+                .map_err(init_error)
+                .and_then(|_| build_detector(config, det_bytes.clone()))
+            {
+                Ok(detector) => Some(detector),
+                Err(_) => {
+                    eprintln!("fastocr_backend cpu reason=directml-init");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let detector = build_detector(inference.clone(), det_bytes)?;
 
         let recognizer = TextRecognitionPredictor::builder()
+            .with_ort_config(inference.clone())
             .character_dict(dict_lines)
             .build(ModelSource::from(rec_bytes))
             .map_err(init_error)?;
 
         let korean_recognizer = TextRecognitionPredictor::builder()
+            .with_ort_config(inference)
             .character_dict(ko_dict_lines)
             .build(ModelSource::from(ko_rec_bytes))
             .map_err(init_error)?;
 
         let line_ori = TextLineOrientationPredictor::builder()
+            .with_ort_config(orientation)
             .build(ModelSource::from(ori_bytes))
             .map_err(init_error)?;
 
+        timing.mark("models");
         Ok(Self {
             detector,
+            accelerated: Mutex::new(accelerated),
             recognizer,
             korean_recognizer,
             line_ori,
         })
+    }
+
+    pub fn detection_backend(&self) -> &'static str {
+        if self.accelerated.lock().is_ok_and(|gpu| gpu.is_some()) {
+            "DirectML"
+        } else {
+            "CPU"
+        }
     }
 }
 
@@ -162,24 +215,87 @@ fn verified_bytes(path: &Path, file: &'static str) -> Result<Vec<u8>, OcrError> 
     Ok(bytes)
 }
 
-fn install_runtime(dll: PathBuf) -> Result<(), OcrError> {
+const DML_ORT: &str = "directml/onnxruntime.dll";
+
+#[cfg(not(windows))]
+fn prepare_directml(_: &Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn prepare_directml(root: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+        core::PCWSTR,
+    };
+    let files = ["directml/DirectML.dll", DML_ORT];
+    if files
+        .iter()
+        .any(|name| verified_bytes(&root.join(name), name).is_err())
+    {
+        return false;
+    }
+    for name in files {
+        let Ok(path) = root.join(name).canonicalize() else {
+            return false;
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: absolute, SHA-256 pinned libraries, system dependencies only.
+        // Keep both modules loaded for the lifetime of the process-wide ORT environment.
+        if unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn predict_with_retry<T, R, E>(
+    gpu: &Mutex<Option<T>>,
+    cpu: &T,
+    predict: impl Fn(&T) -> Result<R, E>,
+) -> Result<R, E> {
+    // DirectML forbids concurrent Run calls on a single session. No progress
+    // or partial detections are published until a full page has succeeded.
+    if let Ok(mut active) = gpu.lock()
+        && let Some(detector) = active.as_ref()
+    {
+        if let Ok(result) = predict(detector) {
+            return Ok(result);
+        }
+        *active = None;
+        eprintln!("fastocr_backend cpu reason=directml-prediction");
+    }
+    predict(cpu)
+}
+
+fn install_runtime(root: &Path, dll: PathBuf) -> Result<bool, OcrError> {
     // ORT and oar-ocr each allow only one process-wide environment.
-    static INSTALLED: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static INSTALLED: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
     let mut path = INSTALLED.lock().map_err(init_error)?;
-    if let Some(active) = path.as_ref() {
+    if let Some((active, gpu)) = path.as_ref() {
         if active != &dll {
             return Err(init_error("a different runtime path is already in use"));
         }
-        return Ok(());
+        return Ok(*gpu);
     }
-    let runtime = ort::init_from(&dll)
+    // ort resolves relative paths against the executable before the working
+    // directory. Always open the same absolute file whose digest we verified.
+    let gpu_path = root.join(DML_ORT).canonicalize().ok().filter(|_| {
+        env::var_os("FASTOCR_DEVICE").is_none_or(|v| v == "auto") && prepare_directml(root)
+    });
+    let gpu = gpu_path.is_some();
+    let runtime_path = gpu_path.as_ref().unwrap_or(&dll);
+    let runtime = ort::init_from(runtime_path)
         .map_err(init_error)?
         .with_telemetry(false)
         .build()
         .map_err(init_error)?;
     set_ort_environment(runtime).map_err(init_error)?;
-    *path = Some(dll);
-    Ok(())
+    *path = Some((dll, gpu));
+    Ok(gpu)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1422,10 +1538,12 @@ impl OarEngine {
         chunk_size: usize,
         mut on_progress: Option<&mut dyn FnMut(OcrProgress)>,
     ) -> Result<Vec<Region>, OcrError> {
-        let det_result = self
-            .detector
-            .predict_refs(&[image])
-            .map_err(|error| OcrError::Prediction(error.to_string()))?;
+        let mut timing = crate::StageTimer::start();
+        let det_result = predict_with_retry(&self.accelerated, &self.detector, |detector| {
+            detector.predict_refs(&[image])
+        })
+        .map_err(|error| OcrError::Prediction(error.to_string()))?;
+        timing.mark("detect");
         let detections: &[Detection] = det_result
             .detections
             .first()
@@ -1470,15 +1588,18 @@ impl OarEngine {
             });
         }
 
+        timing.mark("crop");
         let mut all_regions = Vec::with_capacity(total);
         let mut processed = 0usize;
         for chunk in valid_items.chunks(effective_chunk) {
             let mut chunk_regions = self.recognize_chunk(chunk)?;
+            timing.mark("recognize");
             self.refine_scan(image, &mut chunk_regions)?;
             for region in &mut chunk_regions {
                 precision::diameter(image, region);
             }
             processed += chunk.len();
+            timing.mark("refine");
             if let Some(cb) = on_progress.as_deref_mut() {
                 all_regions.extend(chunk_regions.iter().cloned());
                 cb(OcrProgress::Batch {
@@ -1493,6 +1614,7 @@ impl OarEngine {
 
         self.join_fragments(image, &mut all_regions)?;
         self.recover_unread(image, &mut all_regions)?;
+        timing.mark("recover");
         Ok(all_regions)
     }
 }
@@ -1700,6 +1822,28 @@ mod tests {
         draw_ring(&mut lower_img, 44.0, 22.0, 9.0, 14.0, 1.8, false);
         draw_ring(&mut lower_img, 70.0, 22.0, 9.0, 14.0, 1.8, false);
         assert_eq!(verify_slashed_diameter_glyphs("012", &lower_img), "ø12");
+    }
+
+    #[test]
+    fn failed_gpu_retries_once_then_stays_on_cpu() {
+        let gpu = Mutex::new(Some("gpu"));
+        let attempts = std::cell::RefCell::new(Vec::new());
+        for _ in 0..2 {
+            let result = predict_with_retry(&gpu, &"cpu", |backend| {
+                attempts.borrow_mut().push(*backend);
+                if *backend == "gpu" {
+                    Err("device lost")
+                } else {
+                    Ok(42)
+                }
+            });
+            assert_eq!(result, Ok(42));
+        }
+        assert_eq!(attempts.into_inner(), ["gpu", "cpu", "cpu"]);
+        assert_eq!(
+            predict_with_retry(&gpu, &"cpu", |_| Err::<(), _>("cpu failed")),
+            Err("cpu failed")
+        );
     }
 
     #[test]

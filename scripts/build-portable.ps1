@@ -2,6 +2,9 @@
     [string]$Version = '',
     [string]$OutRoot = '.\dist',
     [string]$AssetsDir = '.\local-assets',
+    [string]$ValidatorPath = '',
+    [string]$BloodRoot = '',
+    [switch]$CpuOnly,
     [switch]$SkipBuild,
     [switch]$WithoutAssets,
     [switch]$OnlineUpdate
@@ -23,7 +26,14 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 
 Push-Location $repoRoot
+$oldDigest = $env:FASTOCR_VALIDATOR_SHA256
 try {
+    $env:FASTOCR_VALIDATOR_SHA256 = $null
+    if ($ValidatorPath) {
+        if ($SkipBuild) { throw 'Validator pinning requires a fresh GUI build.' }
+        if (-not $BloodRoot) { throw 'Provide -BloodRoot for the Blood license and notices.' }
+        $env:FASTOCR_VALIDATOR_SHA256 = (Get-FileHash -LiteralPath $ValidatorPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
     if (-not $SkipBuild) {
         $env:CARGO_NET_OFFLINE = 'true'
         $buildArgs = @(
@@ -64,10 +74,23 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir 'logs') | Out-Null
 
     Copy-Item -LiteralPath $guiExe -Destination (Join-Path $bundleDir 'MetroMark-AI.exe') -Force
+    if ($ValidatorPath) {
+        Copy-Item -LiteralPath $ValidatorPath -Destination (Join-Path $bundleDir 'metromark_validator.exe') -Force
+        foreach ($name in 'LICENSE','THIRD-PARTY-NOTICES.md','UNICODE-LICENSE.txt') {
+            Copy-Item -LiteralPath (Join-Path $BloodRoot $name) -Destination (Join-Path $bundleDir "Blood-$name") -Force
+        }
+        if ((Get-FileHash -LiteralPath (Join-Path $bundleDir 'metromark_validator.exe')).Hash -ne $env:FASTOCR_VALIDATOR_SHA256) {
+            throw 'Ocr-Check executable changed during build'
+        }
+    }
     Copy-Item -LiteralPath $cliExe -Destination (Join-Path $bundleDir 'fastocr.exe') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'config\gauge_rules.yaml') -Destination (Join-Path $bundleDir 'config\gauge_rules.yaml') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'CHANGELOG.md') -Destination (Join-Path $bundleDir 'CHANGELOG.md') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'docs\quality-approval.md') -Destination (Join-Path $bundleDir 'quality-approval.md') -Force
+    New-Item -ItemType Directory -Force -Path (Join-Path $bundleDir 'docs') | Out-Null
+    foreach ($doc in 'acceleration-and-check.md','ocr-profiling.md') {
+        Copy-Item -LiteralPath (Join-Path $repoRoot "docs/$doc") -Destination (Join-Path $bundleDir "docs/$doc") -Force
+    }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_LICENSES.md') -Destination (Join-Path $bundleDir 'THIRD_PARTY_LICENSES.md') -Force
 
     if (-not $WithoutAssets) {
@@ -84,6 +107,7 @@ try {
             if ($parts.Count -ne 2) { throw "Invalid assets.sha256 line: $line" }
             $expectedSha = $parts[0].Trim().ToLowerInvariant()
             $relAsset = $parts[1].Trim()
+            if ($CpuOnly -and $relAsset.StartsWith('directml/')) { continue }
             $srcAsset = Join-Path $AssetsDir ($relAsset -replace '/', '\')
             if (-not (Test-Path -LiteralPath $srcAsset)) {
                 throw "Missing OCR asset: $srcAsset"
@@ -95,6 +119,14 @@ try {
             $dstAsset = Join-Path $bundleAssets ($relAsset -replace '/', '\')
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dstAsset) | Out-Null
             Copy-Item -LiteralPath $srcAsset -Destination $dstAsset -Force
+        }
+        if (-not $CpuOnly) {
+            foreach ($id in 'microsoft.ml.onnxruntime.directml','microsoft.ai.directml') {
+                foreach ($notice in 'LICENSE','NOTICES') {
+                    $rel = "directml/$id.$notice.txt"
+                    Copy-Item -LiteralPath (Join-Path $AssetsDir $rel) -Destination (Join-Path $bundleAssets $rel) -Force
+                }
+            }
         }
     }
 
@@ -112,6 +144,8 @@ MetroMark AI Portable v$Version (Windows x64 $modeLabel)
 1. 바로 실행하기
    - `MetroMark-AI.exe` 를 더블클릭하면 바로 실행됩니다. (설치·인터넷 연결 불필요)
    $updateNote
+   - 문자 검출은 DirectML을 우선 시도하고, 사용할 수 없거나 검출이 실패하면 CPU로 처리합니다. CPU만 사용하려면 실행 전에 FASTOCR_DEVICE=cpu 환경 변수를 설정하세요.
+   - 내보내기 완료 창의 Ocr-Check 버튼으로 저장한 JSON을 검사합니다. 검증기가 포함되지 않았다면 신뢰하는 metromark_validator.exe를 직접 선택하세요. 측정값 CSV의 머리글은 페이지,번호,측정값입니다.
    - 상단에 메뉴바(`파일`·`편집`·`보기`·`도구`·`설정`·`도움말`)와 도구 모음(`? 도움말` 버튼 포함)이 있고, 중앙에 도면 캔버스(4단계 시작 가이드 포함), 우측에 치수·넘버링·페이지 패널이 배치되어 있습니다.
    - 처음 사용자는 상단 `? 도움말` 버튼 또는 `F1` 키를 눌러 `시작 가이드` / `화면 · 기능 설명` / `계측기 · 상태 안내` / `단축키` 4개 탭으로 구성된 내장 설명서를 언제든 확인할 수 있습니다.
    - TIFF(모든 픽셀 형식/압축: Lab·YCbCr·팔레트·CCITT 팩스 등), 멀티페이지 PDF(암호 보호 시 입력 창 지원), PNG/JPG/BMP/WebP/EXR 등 도면 파일을 열면 먼저 중앙에 도면이 표시되며, 상단 `마킹 시작`(F5) 버튼을 눌러 실시간 마킹을 실행할 수 있습니다.
@@ -183,5 +217,6 @@ MetroMark AI Portable v$Version (Windows x64 $modeLabel)
     Write-Host "Portable Zip: $zipPath"
     Write-Host "Zip SHA256:   $zipHash"
 } finally {
+    $env:FASTOCR_VALIDATOR_SHA256 = $oldDigest
     Pop-Location
 }

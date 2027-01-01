@@ -349,6 +349,8 @@ pub struct FastOcrApp {
     default_exclusion_norm: Option<F32Rect>,
     auto_apply_default_exclusion: bool,
     post_save_numbering_modal: bool,
+    exported_json: PathBuf,
+    check_report: String,
     last_placed_badges: HashMap<(usize, usize), PlacedBadgeImg>,
     badge_layout_cache: Option<CachedCanvasLayout>,
     numbering_pages: HashMap<usize, Vec<NumberingItem>>,
@@ -509,6 +511,8 @@ impl FastOcrApp {
             default_exclusion_norm: initial_excl_norm,
             auto_apply_default_exclusion: initial_auto_excl,
             post_save_numbering_modal: false,
+            exported_json: PathBuf::new(),
+            check_report: String::new(),
             last_placed_badges: HashMap::new(),
             badge_layout_cache: None,
             numbering_pages: HashMap::new(),
@@ -1248,6 +1252,8 @@ impl FastOcrApp {
         }
 
         if let Some(engine) = cached_engine_update {
+            let backend = engine.detection_backend();
+            logger::log_info(&format!("문자 영역 검출 장치: {backend}"));
             self.cached_engine = Some((self.assets_dir.clone(), engine));
             self.last_error = None;
             if let Some(session) = self.session.as_mut() {
@@ -1259,7 +1265,7 @@ impl FastOcrApp {
                 }
                 let counts = session.summary_counts();
                 self.status_message = format!(
-                    "마킹 완료: {} ({}쪽, 전체 {} / Auto {} / 검토필요 {})",
+                    "마킹 완료 · 검출 {backend}: {} ({}쪽, 전체 {} / Auto {} / 검토필요 {})",
                     file_label(Path::new(&session.document.source_file)),
                     session.document.pages.len(),
                     counts.total,
@@ -1702,6 +1708,8 @@ impl FastOcrApp {
                     summary.confirmed_items
                 );
                 if !self.pending_export_and_close {
+                    self.exported_json = summary.output_dir.join("results.json");
+                    self.check_report.clear();
                     self.post_save_numbering_modal = true;
                 }
                 true
@@ -10219,13 +10227,32 @@ impl FastOcrApp {
         if self.post_save_numbering_modal {
             let mut open = true;
             let mut choice: Option<bool> = None;
-            egui::Window::new("다음 단계: 넘버링 진행 여부")
+            egui::Window::new("내보내기 완료 · 검사 및 넘버링")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label("치수 계측기 저장이 완료되었습니다.");
+                    ui.horizontal(|ui| {
+                        let check = ui.button("Ocr-Check로 결과 검사").clicked();
+                        let measure = ui.button("측정값 CSV와 대조").clicked();
+                        if check || measure {
+                            let csv = measure.then(|| FileDialog::new()
+                                .add_filter("페이지,번호,측정값", &["csv"]).pick_file()).flatten();
+                            if !measure || csv.is_some() {
+                                self.check_report = check_export(&self.exported_json, csv.as_deref())
+                                    .unwrap_or_else(|err| format!("검사 미완료 · {err:#}"));
+                            }
+                        }
+                    });
+                    if !self.check_report.is_empty() {
+                        ScrollArea::both().max_width(580.0).max_height(230.0).show(ui, |ui| {
+                            ui.label(&self.check_report);
+                        });
+                        ui.label("검사 결과는 참고용이며 확정 상태를 변경하지 않습니다.");
+                    }
+                    ui.separator();
                     ui.label(
                         "계측기 마킹 내용을 지우고 투명 배경 · 검은 테두리 칸으로 변환해 넘버링을 진행할까요?",
                     );
@@ -10801,6 +10828,65 @@ fn write_print_job_pages(
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn check_export(json: &Path, measurements: Option<&Path>) -> anyhow::Result<String> {
+    // Only the pinned portable companion may run without an explicit file choice.
+    let validator = if let Some(sha) = option_env!("FASTOCR_VALIDATOR_SHA256") {
+        let exe = std::env::current_exe()?.with_file_name("metromark_validator.exe");
+        anyhow::ensure!(
+            fastocr_update::sha256_file(&exe)? == sha,
+            "Ocr-Check 파일 무결성 오류"
+        );
+        exe
+    } else {
+        FileDialog::new()
+            .set_title("직접 빌드하거나 신뢰하는 Ocr-Check 실행 파일 선택")
+            .add_filter("metromark_validator.exe", &["exe"])
+            .pick_file()
+            .ok_or_else(|| anyhow::anyhow!("검증기 선택 취소"))?
+    };
+    run_validator(&validator, json, measurements)
+}
+
+fn run_validator(exe: &Path, json: &Path, measurements: Option<&Path>) -> anyhow::Result<String> {
+    let mut cmd = Command::new(exe);
+    cmd.arg(json.canonicalize()?);
+    if let Some(csv) = measurements {
+        cmd.arg("--measurements").arg(csv.canonicalize()?);
+    }
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let result = cmd.output()?;
+    let report = String::from_utf8(result.stdout)?;
+    match result.status.code() {
+        Some(0 | 1) if !report.trim().is_empty() => Ok(report),
+        _ => anyhow::bail!(
+            "Ocr-Check 실행 오류 ({}) {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        ),
+    }
+}
+
+#[test]
+#[ignore = "requires a local Ocr-Check build and its example files"]
+fn blood_validator_contract() -> anyhow::Result<()> {
+    let exe = PathBuf::from(
+        std::env::var_os("FASTOCR_TEST_VALIDATOR")
+            .ok_or_else(|| anyhow::anyhow!("FASTOCR_TEST_VALIDATOR"))?,
+    );
+    let examples = exe.with_file_name("examples");
+    let valid = examples.join("valid_results.json");
+    assert!(run_validator(&exe, &valid, None)?.contains("ERROR 0건"));
+    assert!(
+        run_validator(&exe, &valid, Some(&examples.join("measurements_ng.csv")))?
+            .contains("ERROR 3건")
+    );
+    assert!(
+        run_validator(&exe, &examples.join("invalid_results.json"), None)?.contains("ERROR 14건")
+    );
+    Ok(())
+}
 
 #[cfg(any(target_os = "windows", test))]
 fn build_windows_print_ps_script() -> &'static str {

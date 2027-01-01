@@ -465,11 +465,14 @@ fn process_single_document(
 
     let render_options = RenderOptions::default();
 
+    let mut timing = fastocr_ocr::StageTimer::start();
     for page_result in pages_with_password(file, pdf_password)? {
         let page = page_result?;
+        timing.mark("decode");
         let regions = engine
             .recognize(&page.image)
             .with_context(|| format!("{}페이지 OCR 실패", page.number))?;
+        timing = fastocr_ocr::StageTimer::start();
         let regions = merge_adjacent_stacked_tolerances(regions);
 
         let analysis = analyze_regions(&page.image, &regions);
@@ -537,11 +540,14 @@ fn process_single_document(
 
         let image_name = format!("page-{:04}.png", page.number);
         let image_path = target_dir.join(&image_name);
+        timing.mark("rules");
         let overlay = render_page_overlay(&page.image, &items, font, &render_options);
+        timing.mark("overlay");
         overlay
             .save_with_format(&image_path, ImageFormat::Png)
             .with_context(|| format!("PNG 저장 실패: {}", image_path.display()))?;
         guard.record_file(image_path);
+        timing.mark("png");
 
         page_annotations.push(PageAnnotation {
             page: page.number,
@@ -569,6 +575,7 @@ fn process_single_document(
         .with_context(|| format!("JSON 저장 실패: {}", json_path.display()))?;
     guard.record_file(json_path);
 
+    timing.mark("export");
     guard.commit();
 
     Ok(DocumentSummary {
