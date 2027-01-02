@@ -27,6 +27,12 @@ impl Rates {
         // A small margin avoids device changes on measurement noise.
         self.gpu > 0.0 && self.gpu * work + setup < self.cpu * work * 0.90
     }
+
+    fn recheck(&self, work: f64, setup: f64) -> bool {
+        // Avoid locking in a slow first warm run. Only spend two more probes
+        // when their cost plus startup fits in half the estimated CPU time.
+        !self.prefer_gpu(work, setup) && setup + 2. * self.gpu < 0.5 * self.cpu * work
+    }
 }
 
 pub(super) struct Adaptive<T> {
@@ -35,7 +41,7 @@ pub(super) struct Adaptive<T> {
     used: AtomicBool,
 }
 
-impl<T> Adaptive<T> {
+impl<T: Send> Adaptive<T> {
     pub(super) fn new(
         name: &'static str,
         enabled: bool,
@@ -73,7 +79,20 @@ impl<T> Adaptive<T> {
         predict: impl Fn(&T, bool) -> Result<R, OcrError>,
         agrees: impl Fn(&R, &R) -> bool,
     ) -> Result<R, OcrError> {
-        let on_cpu = || predict(cpu, false);
+        self.route(
+            work,
+            |gpu, sample| predict(gpu.unwrap_or(cpu), sample),
+            agrees,
+        )
+    }
+
+    pub(super) fn route<R>(
+        &self,
+        work: f64,
+        predict: impl Fn(Option<&T>, bool) -> Result<R, OcrError>,
+        agrees: impl Fn(&R, &R) -> bool,
+    ) -> Result<R, OcrError> {
+        let on_cpu = || predict(None, false);
         if work < 2.0 {
             return on_cpu();
         }
@@ -86,37 +105,60 @@ impl<T> Adaptive<T> {
             let State::Cold(build) = std::mem::replace(&mut *state, State::Disabled) else {
                 return on_cpu();
             };
+            // Start the independent session build while the CPU checks the sample.
+            // Keep inference on the caller thread and join before any GPU prediction.
             let start = Instant::now();
-            let Ok(reference) = predict(cpu, true) else {
+            let (reference, cpu_s, built) = std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, build);
+                let probe = Instant::now();
+                let reference = predict(None, true);
+                let elapsed = probe.elapsed().as_secs_f64();
+                let built = worker.ok().and_then(|w| w.join().ok()).and_then(Result::ok);
+                (reference, elapsed, built)
+            });
+            let Ok(reference) = reference else {
                 return on_cpu();
             };
-            let cpu_s = start.elapsed().as_secs_f64();
-            let start = Instant::now();
-            let Ok(gpu) = build() else {
+            let Some(gpu) = built else {
                 eprintln!("fastocr_fallback {} init", self.name);
                 return on_cpu();
             };
-            let Ok(first) = predict(&gpu, true) else {
+            let Ok(first) = predict(Some(&gpu), true) else {
                 eprintln!("fastocr_fallback {} warmup", self.name);
                 return on_cpu();
             };
             setup = start.elapsed().as_secs_f64();
-            let start = Instant::now();
-            let Ok(sample) = predict(&gpu, true) else {
-                return on_cpu();
+            let measure = || {
+                let clock = Instant::now();
+                let sample = predict(Some(&gpu), true).ok()?;
+                let elapsed = clock.elapsed().as_secs_f64();
+                agrees(&reference, &sample).then_some(elapsed)
             };
-            let gpu_s = start.elapsed().as_secs_f64();
-            if !agrees(&reference, &first) || !agrees(&reference, &sample) {
+            if !agrees(&reference, &first) {
                 eprintln!("fastocr_fallback {} sample-mismatch", self.name);
                 return on_cpu();
             }
-            *state = State::Ready(
-                gpu,
-                Rates {
-                    cpu: cpu_s,
-                    gpu: gpu_s,
-                },
-            );
+            let Some(gpu_s) = measure() else {
+                eprintln!("fastocr_fallback {} probe", self.name);
+                return on_cpu();
+            };
+            let mut rates = Rates {
+                cpu: cpu_s,
+                gpu: gpu_s,
+            };
+            if rates.recheck(work, setup) {
+                let Some(second) = measure() else {
+                    return on_cpu();
+                };
+                let Some(third) = measure() else {
+                    return on_cpu();
+                };
+                let mut samples = [gpu_s, second, third];
+                samples.sort_by(f64::total_cmp);
+                rates.gpu = samples[1];
+                setup += second + third;
+            }
+            *state = State::Ready(gpu, rates);
         }
         let State::Ready(gpu, rates) = &*state else {
             return on_cpu();
@@ -135,7 +177,7 @@ impl<T> Adaptive<T> {
         if !use_gpu {
             return on_cpu();
         }
-        if let Ok(result) = predict(gpu, false) {
+        if let Ok(result) = predict(Some(gpu), false) {
             self.used.store(true, Ordering::Relaxed);
             return Ok(result);
         }
@@ -162,6 +204,23 @@ pub(super) fn tiles(width: u32, height: u32) -> f64 {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn recheck_only_when_a_slow_sample_can_be_amortized() {
+        let r = Rates {
+            cpu: 0.1,
+            gpu: 0.09,
+        };
+        assert!(r.recheck(20., 0.4));
+        assert!(!r.recheck(5., 0.4));
+        assert!(
+            !Rates {
+                cpu: 0.1,
+                gpu: 0.01
+            }
+            .recheck(20., 0.4)
+        );
+    }
 
     #[test]
     fn small_pages_do_not_start_gpu() {
