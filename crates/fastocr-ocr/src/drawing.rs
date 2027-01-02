@@ -152,6 +152,7 @@ pub(crate) fn frame_symbol(image: &RgbImage, polygon: &[Point]) -> Option<Cell> 
 // Parallelism and cylindricity strokes can be transcribed as digits.
 // Verify both outside strokes lean together inside a closed symbol cell.
 fn symbol_read_as_digits(image: &RgbImage, cell: Cell, text: &str, region: &Region) -> bool {
+    let text = text.trim_matches('|');
     if text.len() == 1 && region.detection_confidence.is_some_and(|v| v < 0.75) {
         return true;
     }
@@ -159,6 +160,24 @@ fn symbol_read_as_digits(image: &RgbImage, cell: Cell, text: &str, region: &Regi
         return false;
     }
     let h = cell.bottom - cell.top;
+    // A single runout arrow can look like a 1 inside a confirmed symbol cell.
+    if text == "1" {
+        let center = |dy| {
+            let mut xs = (cell.left + h / 5..cell.right - h / 5)
+                .filter(|&x| is_dark_pixel(image, x, cell.top + dy, 165));
+            let l = xs.next()?;
+            let r = xs.next_back().unwrap_or(l);
+            Some((l + r) / 2)
+        };
+        if (h / 4..h * 2 / 5)
+            .filter(|&dy| matches!((center(dy),center(h-dy)),(Some(a),Some(b)) if a>b+h/7))
+            .count()
+            * 16
+            >= h as usize
+        {
+            return true;
+        }
+    }
     let span = |y| {
         let mut xs =
             (cell.left + h / 20..cell.right - h / 20).filter(|&x| is_dark_pixel(image, x, y, 165));
@@ -447,6 +466,21 @@ fn has_dimension_line(image: &RgbImage, polygon: &[Point]) -> bool {
             |offset| ruled_line(image, start, end, offset, vertical, (span / 40).clamp(1, 3));
         let near = span * 2 / 5;
         let far = span * 4 / 5;
+        if !vertical
+            && a >= span
+            && b + span < image.width()
+            && mid + far + 2 < limit
+            && (mid + near..=mid + far).any(|y| {
+                (a - span..b + span)
+                    .filter(|&x| (y - 2..=y + 2).any(|v| is_dark_pixel(image, x, v, 195)))
+                    .count()
+                    * 10
+                    >= (b - a + 2 * span) as usize * 9
+            })
+            && !(mid.saturating_sub(far)..=mid.saturating_sub(near)).any(line)
+        {
+            return true;
+        }
         if (mid + near..=(mid + far).min(limit - 1)).any(line)
             && !(mid.saturating_sub(far)..=mid.saturating_sub(near)).any(line)
         {
@@ -458,6 +492,53 @@ fn has_dimension_line(image: &RgbImage, polygon: &[Point]) -> bool {
 
 pub fn keep_dimension(image: &RgbImage, region: &Region, parsed: &ParsedDimension<'_>) -> bool {
     let text = region.text.as_deref();
+    if matches!(text, Some("4" | "1"))
+        && region.detection_confidence.is_some_and(|v| v < 0.75)
+        && let Some((l, t, r, b)) =
+            polygon_clamped_bbox(&region.polygon, image.width(), image.height())
+        && (8..=192).contains(&(r - l))
+        && (8..=192).contains(&(b - t))
+    {
+        let (w, h) = (r - l, b - t);
+        let dark = |x, y| is_dark_pixel(image, x, y, 165);
+        if text == Some("4")
+            && w.abs_diff(h) < h / 3
+            && enclosing_cell(image, &region.polygon).is_some()
+            && t >= h / 3
+        {
+            // Datum box with a centered stem and a glyph widening towards both feet.
+            let span = |dy| {
+                let mut columns = (l + w / 5..r - w / 5).filter(|&x| dark(x, t + dy));
+                Some((columns.next()?, columns.next_back()?))
+            };
+            let stem = (l + 2 * w / 5..l + 3 * w / 5)
+                .any(|x| (t - h / 3..t).filter(|&y| dark(x, y)).count() * 6 >= h as usize);
+            let widens = |dy| {
+                (h * 3 / 5..h * 3 / 4).any(|low| {
+                    matches!((span(dy), span(low)), (Some((a,b)), Some((x,y))) if a>x+w/16 && y>b+w/16)
+                })
+            };
+            if stem && (h / 4..h * 2 / 5).any(widens) {
+                return false;
+            }
+        }
+        if text == Some("1") {
+            // A narrow leader segment has no isolated glyph in the center.
+            let ink = (t + h / 6..b - h / 6)
+                .map(|y| (l + w / 6..r - w / 6).filter(|&x| dark(x, y)).count())
+                .sum::<usize>();
+            if ink * 30 < (w * h) as usize {
+                return false;
+            }
+            if region.detection_confidence.is_some_and(|v| v < 0.65)
+                && w.max(h) <= 64
+                && w.max(h) < 2 * w.min(h)
+                && crate::oar::evidence::crossing_stroke(image, (l, t, r, b))
+            {
+                return false;
+            }
+        }
+    }
     if !is_dimension_related(parsed) || is_non_dimension_cad_graphic(image, &region.polygon, text) {
         return false;
     }
@@ -563,6 +644,19 @@ mod tests {
         assert_eq!(analyze_regions(&im, &rows).symbol_only, [false, false]);
         rows[0] = region("◎", 5, 67, 36, 45);
         assert_eq!(analyze_regions(&im, &rows).symbol_only, [false, false]);
+    }
+
+    #[test]
+    fn low_score_leader_must_extend_beyond_the_box() {
+        let mut im = RgbImage::from_pixel(120, 90, Rgb([255; 3]));
+        let mut one = region("1", 46, 40, 20, 20);
+        one.detection_confidence = Some(0.55);
+        let keep =
+            |img: &RgbImage| keep_dimension(img, &one, &parse_dimension(Some("1"), None, None));
+        ink(&mut im, 55, 43, 3, 14);
+        assert!(keep(&im));
+        ink(&mut im, 55, 18, 3, 60);
+        assert!(!keep(&im));
     }
 
     #[test]
