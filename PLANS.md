@@ -216,3 +216,10 @@
 - [x] 데이텀, 지시선, 기하공차 기호 중복 검출 필터 보완
 
 2027-01-02 · [기존 19장과 신규 5쌍 비교 방법](docs/fragment-review.md) · [포터블 비교 결과](https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v1.1.4)
+
+## v1.1.5 · 중심선과 소수 끝자리, PNG 저장
+
+- [x] 끊긴 중심선의 교차부 오검출과 경사 소수 끝자리 누락 보완
+- [x] PNG 필터별 인코딩과 쓰기 시간 분리 측정, CLI·GUI 공통 저장 적용
+
+2027-01-03 · [판독과 PNG 측정 기준](docs/fragment-review.md) · [29장 비교 결과](https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v1.1.5)

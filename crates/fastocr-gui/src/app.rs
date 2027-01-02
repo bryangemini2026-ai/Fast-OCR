@@ -35,7 +35,6 @@ use fastocr_rules::{
     DecisionReason, KindRuleConfig, LearnedTier, LearningStore, MatchedBy, RuleConfig, RuleContext,
     RuleEngine, RuleError, ToleranceRuleConfig, quality,
 };
-use image::ImageFormat;
 use rfd::FileDialog;
 
 use crate::{
@@ -1619,7 +1618,7 @@ impl FastOcrApp {
                 outline_only,
             );
             match rendered.and_then(|img| {
-                img.save_with_format(&save_path, ImageFormat::Png)
+                fastocr_render::save_png(&save_path, &img)
                     .map_err(|e| format!("PNG 저장 실패: {e}"))
             }) {
                 Ok(()) => {
@@ -1646,8 +1645,7 @@ impl FastOcrApp {
                     outline_only,
                 )
                 .and_then(|img| {
-                    img.save_with_format(&path, ImageFormat::Png)
-                        .map_err(|e| format!("PNG 저장 실패: {e}"))
+                    fastocr_render::save_png(&path, &img).map_err(|e| format!("PNG 저장 실패: {e}"))
                 }) {
                     Ok(()) => saved += 1,
                     Err(err) => {
@@ -5325,7 +5323,7 @@ impl FastOcrApp {
             };
             let rendered = render_numbering_overlay(&raw.raw_image, &overlay_items, &font, &opts);
             let img_path = out_dir.join(format!("numbering-page-{:04}.png", raw.page));
-            if let Err(err) = rendered.save_with_format(&img_path, ImageFormat::Png) {
+            if let Err(err) = fastocr_render::save_png(&img_path, &rendered) {
                 self.set_error(format!("넘버링 PNG 저장 실패: {err}"));
                 return false;
             }
@@ -10801,8 +10799,7 @@ fn write_print_job_pages_from_inputs(
         };
         let path = out_dir.join(filename);
         let img = render_print_input(input, font, marking_scale, badge_outline_only)?;
-        img.save_with_format(&path, ImageFormat::Png)
-            .map_err(|e| format!("PNG 저장 실패: {e}"))?;
+        fastocr_render::save_png(&path, &img).map_err(|e| format!("PNG 저장 실패: {e}"))?;
         paths.push(path);
     }
     let list_file = out_dir.join("fastocr-print-list.txt");

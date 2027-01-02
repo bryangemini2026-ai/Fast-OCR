@@ -24,7 +24,7 @@ use fastocr_rules::{
     DecisionReason, FeedbackSample, LearningStore, MatchedBy, RuleContext, RuleEngine,
     quality::{auto_gauge_allowed, manual_gauge_allowed},
 };
-use image::{ImageFormat, RgbImage, imageops};
+use image::{RgbImage, imageops};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusFilter {
@@ -1851,8 +1851,7 @@ impl ReviewSession {
             let image_path = out_dir.join(&image_name);
             let overlay =
                 render_page_overlay(&raw.raw_image, &page_ann.items, font, render_options);
-            overlay
-                .save_with_format(&image_path, ImageFormat::Png)
+            fastocr_render::save_png(&image_path, &overlay)
                 .with_context(|| format!("PNG 저장 실패: {}", image_path.display()))?;
             guard.record_file(image_path);
             page_ann.image_file = Some(image_name);

@@ -19,7 +19,6 @@ use fastocr_render::{
 };
 use fastocr_rules::RuleEngine;
 use fastocr_update::{ApplyOptions, apply_offline_bundle, verify_bundle};
-use image::ImageFormat;
 
 const DEFAULT_RULES_PATH: &str = "config/gauge_rules.yaml";
 const DEFAULT_ASSETS_DIR: &str = "local-assets";
@@ -543,8 +542,7 @@ fn process_single_document(
         timing.mark("rules");
         let overlay = render_page_overlay(&page.image, &items, font, &render_options);
         timing.mark("overlay");
-        overlay
-            .save_with_format(&image_path, ImageFormat::Png)
+        fastocr_render::save_png(&image_path, &overlay)
             .with_context(|| format!("PNG 저장 실패: {}", image_path.display()))?;
         guard.record_file(image_path);
         timing.mark("png");

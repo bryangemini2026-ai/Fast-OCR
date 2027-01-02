@@ -19,8 +19,12 @@ pub(crate) fn crossing_stroke(im: &RgbImage, (l, t, r, b): Rect) -> bool {
         return false;
     };
     let (u, v) = (sub.width() as usize, sub.height() as usize);
+    let parts = ink_components(&lum, u, v, 145);
+    if dashed_axes(&parts, u, v) {
+        return true;
+    }
     let mut crossing = false;
-    for a in ink_components(&lum, u, v, 145) {
+    for a in parts {
         if a.max_x as u32 + x < l + w / 4
             || a.min_x as u32 + x > r - w / 4
             || a.max_y as u32 + y < t + h / 4
@@ -35,6 +39,36 @@ pub(crate) fn crossing_stroke(im: &RgbImage, (l, t, r, b): Rect) -> bool {
         }
     }
     crossing
+}
+
+// A gap at the intersection of two broken centerlines can isolate a short
+// stem. Require continuations on both axes and veto any substantial glyph.
+fn dashed_axes(parts: &[InkCluster], w: usize, h: usize) -> bool {
+    let mut arms = [false; 4];
+    for &a in parts {
+        let (x, y) = (a.min_x + a.max_x, a.min_y + a.max_y);
+        if a.width() * 4 <= a.height() && a.height() * 7 >= h && x.abs_diff(w) < w / 4 {
+            if y.abs_diff(h) < h / 4 {
+                arms[0] = true;
+            }
+            if y < h / 2 {
+                arms[1] = true;
+            }
+        } else if a.height() * 4 <= a.width() && a.width() * 7 >= w && y.abs_diff(h) < h / 3 {
+            if a.max_x < w / 2 {
+                arms[2] = true;
+            }
+            if a.min_x > w / 2 {
+                arms[3] = true;
+            }
+        } else if x.abs_diff(w) < w / 2
+            && y.abs_diff(h) < h / 2
+            && a.width().max(a.height()) * 6 >= w.min(h)
+        {
+            return false;
+        }
+    }
+    arms.into_iter().all(|v| v)
 }
 
 fn polygon((l, t, r, b): Rect) -> Vec<Point> {
@@ -243,20 +277,28 @@ impl OarEngine {
                 && n.bytes().all(|b| b.is_ascii_digit())
             {
                 regions[i].recognition_confidence = None;
-                let sub = imageops::crop_imm(im, l, t, w, h).to_image();
+                // At a steep angle the detector may clip the final glyph and
+                // report its top separately. Keep the original reading as prefix.
+                let pad = w.min(h) / 3;
+                let top = t.saturating_sub(pad);
+                let right = (r + pad).min(im.width());
+                let sub = imageops::crop_imm(im, l, top, right - l, b - top).to_image();
                 if let Some((lum, level, _)) = to_luma_and_threshold(&sub) {
-                    let parts: Vec<_> = ink_components(&lum, w as usize, h as usize, level)
-                        .into_iter()
-                        .filter(|a| {
-                            a.min_x > 0
-                                && a.min_y > 0
-                                && a.max_x + 1 < w as usize
-                                && a.max_y + 1 < h as usize
-                                && a.width().max(a.height()) * 6 >= h.max(w) as usize
-                        })
-                        .collect();
+                    let parts: Vec<_> =
+                        ink_components(&lum, sub.width() as usize, sub.height() as usize, level)
+                            .into_iter()
+                            .filter(|a| {
+                                a.min_x > 0
+                                    && a.min_y > 0
+                                    && a.max_x + 1 < sub.width() as usize
+                                    && a.max_y + 1 < sub.height() as usize
+                                    && a.width().max(a.height()) * 6 >= h.max(w) as usize
+                            })
+                            .collect();
                     if parts.len() == n.len() + 1
                         && let (Some(&a), Some(&b)) = (parts.first(), parts.last())
+                        && b.min_x < w as usize
+                        && b.max_y >= (t - top) as usize
                         && let Some((_, patch)) =
                             unread::oriented_pair(&sub, (0, 0), a, b, n.len() as f32 * 1.7)
                         && let Some(label) = self.reread(&patch)?
@@ -264,6 +306,13 @@ impl OarEngine {
                             .strip_prefix(&s)
                             .is_some_and(|v| v.len() == 1 && v.as_bytes()[0].is_ascii_digit())
                     {
+                        let extended = (
+                            l,
+                            t.min(top + b.min_y as u32),
+                            r.max(l + b.max_x as u32 + 1),
+                            rect.3,
+                        );
+                        regions[i].polygon = polygon(extended);
                         marked(&mut regions[i], label);
                     }
                 }
@@ -437,6 +486,28 @@ impl OarEngine {
         regions.retain(|_| removed.next() == Some(false));
         Ok(())
     }
+}
+
+#[test]
+fn broken_centerlines_need_both_axes_and_no_digit_flag() {
+    let mut im = RgbImage::from_pixel(100, 100, Rgb([255; 3]));
+    for y in (24..37).chain(44..56) {
+        for x in 49..51 {
+            im.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    let rect = (34, 34, 66, 66);
+    assert!(!crossing_stroke(&im, rect));
+    for x in (20..40).chain(57..78) {
+        for y in 41..43 {
+            im.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    assert!(crossing_stroke(&im, rect));
+    for x in 44..54 {
+        im.put_pixel(x, 55, Rgb([0; 3]));
+    }
+    assert!(!crossing_stroke(&im, rect));
 }
 
 #[test]

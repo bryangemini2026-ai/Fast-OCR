@@ -22,6 +22,35 @@ pub use overlay::{
 };
 
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Stream lossless RGB rows. A fixed left predictor avoids scoring filters
+/// for every scanline. Explicit flush propagates late filesystem errors.
+pub fn save_png(path: &Path, image: &image::RgbImage) -> image::ImageResult<()> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ExtendedColorType, ImageEncoder};
+    use std::io::{BufWriter, Write};
+
+    let mut writer = BufWriter::with_capacity(256 * 1024, File::create(path)?);
+    PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, FilterType::Sub).write_image(
+        image,
+        image.width(),
+        image.height(),
+        ExtendedColorType::Rgb8,
+    )?;
+    writer.flush()?;
+    Ok(())
+}
+
+#[test]
+fn saved_png_preserves_rgb_pixels() -> image::ImageResult<()> {
+    let path = std::env::temp_dir().join(format!("metromark-rgb-{}.png", std::process::id()));
+    let im = image::RgbImage::from_fn(257, 43, |x, y| image::Rgb([x as u8, y as u8, 173]));
+    save_png(&path, &im)?;
+    let decoded = image::open(&path)?;
+    fs::remove_file(&path)?;
+    assert_eq!(decoded.into_rgb8(), im);
+    Ok(())
+}
 pub const ADVISORY_NOTICE: &str =
     "자동 판정은 참고용이며 최종 확정은 검사 담당자 승인이 필요합니다.";
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
