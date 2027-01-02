@@ -26,7 +26,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{OcrEngine, OcrError, OcrProgress, Point, Region};
 
+mod adaptive;
 mod precision;
+use adaptive::Adaptive;
 mod recovery;
 mod unread;
 
@@ -54,6 +56,9 @@ const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 // Keep the recognition activation buffers small. This is independent of
 // the streaming chunk, which also defines the context for scan recovery.
 const REC_BATCH_LIMIT: usize = 4;
+const MAX_SIDE: u32 = 5760;
+const WINDOW: u32 = 1280;
+const OVERLAP: u32 = 256;
 const STREAM_CHUNK_SIZE: usize = 32;
 const ORI_BATCH_LIMIT: usize = 64;
 const MAX_POSTPROCESS_CROP_PIXELS: u64 = 4_000_000;
@@ -62,10 +67,12 @@ const MIN_UPRIGHT_CONFIDENCE: f32 = 0.88;
 const MIN_PRIMARY_CONFIDENCE: f32 = 0.90;
 const ORIENTATION_PENALTY_WEIGHT: f32 = 0.25;
 
-/// Only detection uses DirectML. Keep the CPU detector ready for a page retry.
+/// Keep CPU sessions for small calls and recovery. DirectML is lazy per stage.
 pub struct OarEngine {
     detector: TextDetectionPredictor,
-    accelerated: Mutex<Option<TextDetectionPredictor>>,
+    gpu_detector: Adaptive<TextDetectionPredictor>,
+    gpu_recognizer: Adaptive<TextRecognitionPredictor>,
+    gpu_orientation: Adaptive<TextLineOrientationPredictor>,
     recognizer: TextRecognitionPredictor,
     korean_recognizer: TextRecognitionPredictor,
     line_ori: TextLineOrientationPredictor,
@@ -111,53 +118,58 @@ impl OarEngine {
             .with_max_candidates(3000)
             .with_limit_side_len(64)
             .with_limit_type(LimitType::Min)
-            .with_max_side_len(5760);
+            .with_max_side_len(MAX_SIDE);
         // Bound intra-op parallelism for CPU inference. Small direction
         // crops benefit less from extra workers than full detector tiles.
         let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
         let inference = OrtSessionConfig::default().with_intra_threads(parallelism.min(8));
         let orientation = OrtSessionConfig::default().with_intra_threads(parallelism.min(4));
-        let build_detector = |config, bytes: Vec<u8>| {
+        let build_detector = move |config, bytes: Vec<u8>| {
             TextDetectionPredictor::builder()
                 .with_ort_config(config)
                 .with_config(det_config.clone())
                 .tiling(
                     DetectionTiling::default()
-                        .with_window(1280)
-                        .with_overlap(256),
+                        .with_window(WINDOW)
+                        .with_overlap(OVERLAP),
                 )
                 .build(ModelSource::from(bytes))
                 .map_err(init_error)
         };
-        let accelerated = if directml {
-            let config = inference
-                .clone()
-                .with_execution_providers(vec![OrtExecutionProvider::DirectML {
-                    device_id: Some(0),
-                }])
-                .with_parallel_execution(false)
-                .with_memory_pattern(false);
-            match config
-                .verify_execution_providers()
-                .map_err(init_error)
-                .and_then(|_| build_detector(config, det_bytes.clone()))
-            {
-                Ok(detector) => Some(detector),
-                Err(_) => {
-                    eprintln!("fastocr_backend cpu reason=directml-init");
-                    None
-                }
+        let gpu_config = inference
+            .clone()
+            .with_execution_providers(vec![OrtExecutionProvider::DirectML { device_id: Some(0) }])
+            .with_parallel_execution(false)
+            .with_memory_pattern(false);
+        let detector = build_detector(inference.clone(), det_bytes.clone())?;
+        // Use one registration probe per engine; session construction and
+        // verification against CPU output remain independent for each model.
+        let registered = Arc::new(std::sync::OnceLock::new());
+        let checked_config = move || {
+            if *registered.get_or_init(|| gpu_config.verify_execution_providers().is_ok()) {
+                Ok(gpu_config.clone())
+            } else {
+                Err(init_error("DirectML registration failed"))
             }
-        } else {
-            None
         };
-        let detector = build_detector(inference.clone(), det_bytes)?;
+        let cfg = checked_config.clone();
+        let gpu_detector = Adaptive::new("detect", directml, move || {
+            build_detector(cfg()?, det_bytes)
+        });
 
-        let recognizer = TextRecognitionPredictor::builder()
-            .with_ort_config(inference.clone())
-            .character_dict(dict_lines)
-            .build(ModelSource::from(rec_bytes))
-            .map_err(init_error)?;
+        let build_recognizer = |config, dict, bytes: Vec<u8>| {
+            TextRecognitionPredictor::builder()
+                .with_ort_config(config)
+                .character_dict(dict)
+                .build(ModelSource::from(bytes))
+                .map_err(init_error)
+        };
+        let recognizer =
+            build_recognizer(inference.clone(), dict_lines.clone(), rec_bytes.clone())?;
+        let cfg = checked_config.clone();
+        let gpu_recognizer = Adaptive::new("read", directml, move || {
+            build_recognizer(cfg()?, dict_lines, rec_bytes)
+        });
 
         let korean_recognizer = TextRecognitionPredictor::builder()
             .with_ort_config(inference)
@@ -165,15 +177,23 @@ impl OarEngine {
             .build(ModelSource::from(ko_rec_bytes))
             .map_err(init_error)?;
 
-        let line_ori = TextLineOrientationPredictor::builder()
-            .with_ort_config(orientation)
-            .build(ModelSource::from(ori_bytes))
-            .map_err(init_error)?;
+        let build_orientation = |config, bytes: Vec<u8>| {
+            TextLineOrientationPredictor::builder()
+                .with_ort_config(config)
+                .build(ModelSource::from(bytes))
+                .map_err(init_error)
+        };
+        let line_ori = build_orientation(orientation, ori_bytes.clone())?;
+        let gpu_orientation = Adaptive::new("orient", directml, move || {
+            build_orientation(checked_config()?, ori_bytes)
+        });
 
         timing.mark("models");
         Ok(Self {
             detector,
-            accelerated: Mutex::new(accelerated),
+            gpu_detector,
+            gpu_recognizer,
+            gpu_orientation,
             recognizer,
             korean_recognizer,
             line_ori,
@@ -181,11 +201,15 @@ impl OarEngine {
     }
 
     pub fn detection_backend(&self) -> &'static str {
-        if self.accelerated.lock().is_ok_and(|gpu| gpu.is_some()) {
-            "DirectML"
-        } else {
-            "CPU"
-        }
+        self.gpu_detector.backend()
+    }
+
+    pub fn reading_backend(&self) -> &'static str {
+        self.gpu_recognizer.backend()
+    }
+
+    pub fn orientation_backend(&self) -> &'static str {
+        self.gpu_orientation.backend()
     }
 }
 
@@ -250,25 +274,6 @@ fn prepare_directml(root: &Path) -> bool {
         }
     }
     true
-}
-
-fn predict_with_retry<T, R, E>(
-    gpu: &Mutex<Option<T>>,
-    cpu: &T,
-    predict: impl Fn(&T) -> Result<R, E>,
-) -> Result<R, E> {
-    // DirectML forbids concurrent Run calls on a single session. No progress
-    // or partial detections are published until a full page has succeeded.
-    if let Ok(mut active) = gpu.lock()
-        && let Some(detector) = active.as_ref()
-    {
-        if let Ok(result) = predict(detector) {
-            return Ok(result);
-        }
-        *active = None;
-        eprintln!("fastocr_backend cpu reason=directml-prediction");
-    }
-    predict(cpu)
 }
 
 fn install_runtime(root: &Path, dll: PathBuf) -> Result<bool, OcrError> {
@@ -1253,6 +1258,36 @@ struct RecognizedCrop {
 }
 
 impl OarEngine {
+    fn directions(&self, crops: &[Arc<RgbImage>]) -> Result<Vec<f32>, OcrError> {
+        const SAMPLE: usize = 16;
+        self.gpu_orientation.run(
+            &self.line_ori,
+            crops.len() as f64 / SAMPLE as f64,
+            |model, probe| batch_p180(model, if probe { &crops[..SAMPLE] } else { crops }),
+            |a, b| {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| (x - y).abs() < 0.001 && (*x >= 0.85) == (*y >= 0.85))
+            },
+        )
+    }
+
+    fn primary_read(&self, crops: &[Arc<RgbImage>]) -> Result<Vec<(String, f32)>, OcrError> {
+        const SAMPLE: usize = REC_BATCH_LIMIT * 2;
+        self.gpu_recognizer.run(
+            &self.recognizer,
+            crops.len() as f64 / SAMPLE as f64,
+            |model, probe| recognize_batch(model, if probe { &crops[..SAMPLE] } else { crops }),
+            |a, b| {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((t, x), (u, y))| t == u && (x - y).abs() < 0.001)
+            },
+        )
+    }
+
     fn recognize_crops(
         &self,
         items: &[(Arc<RgbImage>, OrientationKind)],
@@ -1271,7 +1306,7 @@ impl OarEngine {
                 wt_crops.push(crop.clone());
             }
         }
-        let wt_p180 = batch_p180(&self.line_ori, &wt_crops)?;
+        let wt_p180 = self.directions(&wt_crops)?;
         let mut initial_p180 = vec![0.0_f32; count];
         let mut oriented_base: Vec<Arc<RgbImage>> =
             items.iter().map(|(crop, _)| crop.clone()).collect();
@@ -1307,7 +1342,7 @@ impl OarEngine {
                 }
             }
         }
-        let sq_p180 = batch_p180(&self.line_ori, &sq_crops)?;
+        let sq_p180 = self.directions(&sq_crops)?;
         for (crop, (idx, p180)) in sq_crops
             .into_iter()
             .zip(sq_indices.into_iter().zip(sq_p180))
@@ -1316,7 +1351,7 @@ impl OarEngine {
             p1_meta.push((idx, p180));
         }
 
-        let phase1 = recognize_batch(&self.recognizer, &p1_crops)?;
+        let phase1 = self.primary_read(&p1_crops)?;
         let mut best_text = vec![String::new(); count];
         let mut best_conf = vec![-1.0_f32; count];
         let mut best_eff = vec![f32::NEG_INFINITY; count];
@@ -1539,10 +1574,35 @@ impl OarEngine {
         mut on_progress: Option<&mut dyn FnMut(OcrProgress)>,
     ) -> Result<Vec<Region>, OcrError> {
         let mut timing = crate::StageTimer::start();
-        let det_result = predict_with_retry(&self.accelerated, &self.detector, |detector| {
-            detector.predict_refs(&[image])
-        })
-        .map_err(|error| OcrError::Prediction(error.to_string()))?;
+        self.gpu_detector.begin_page();
+        self.gpu_orientation.begin_page();
+        self.gpu_recognizer.begin_page();
+        let (w, h) = image.dimensions();
+        let tile = std::cell::OnceCell::new();
+        let det_result = self.gpu_detector.run(
+            &self.detector,
+            adaptive::tiles(w, h),
+            |detector, probe| {
+                let input = if probe {
+                    tile.get_or_init(|| {
+                        let (tw, th) = (w.min(WINDOW), h.min(WINDOW));
+                        imageops::crop_imm(image, (w - tw) / 2, (h - th) / 2, tw, th).to_image()
+                    })
+                } else {
+                    image
+                };
+                detector
+                    .predict_refs(&[input])
+                    .map_err(|error| OcrError::Prediction(error.to_string()))
+            },
+            |a, b| {
+                a.detections.len() == b.detections.len()
+                    && a.detections.iter().zip(&b.detections).all(|(x, y)| {
+                        x.len() == y.len()
+                            && x.iter().zip(y).all(|(l, r)| l.bbox.points == r.bbox.points)
+                    })
+            },
+        )?;
         timing.mark("detect");
         let detections: &[Detection] = det_result
             .detections
@@ -1822,28 +1882,6 @@ mod tests {
         draw_ring(&mut lower_img, 44.0, 22.0, 9.0, 14.0, 1.8, false);
         draw_ring(&mut lower_img, 70.0, 22.0, 9.0, 14.0, 1.8, false);
         assert_eq!(verify_slashed_diameter_glyphs("012", &lower_img), "ø12");
-    }
-
-    #[test]
-    fn failed_gpu_retries_once_then_stays_on_cpu() {
-        let gpu = Mutex::new(Some("gpu"));
-        let attempts = std::cell::RefCell::new(Vec::new());
-        for _ in 0..2 {
-            let result = predict_with_retry(&gpu, &"cpu", |backend| {
-                attempts.borrow_mut().push(*backend);
-                if *backend == "gpu" {
-                    Err("device lost")
-                } else {
-                    Ok(42)
-                }
-            });
-            assert_eq!(result, Ok(42));
-        }
-        assert_eq!(attempts.into_inner(), ["gpu", "cpu", "cpu"]);
-        assert_eq!(
-            predict_with_retry(&gpu, &"cpu", |_| Err::<(), _>("cpu failed")),
-            Err("cpu failed")
-        );
     }
 
     #[test]
