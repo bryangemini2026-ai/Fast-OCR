@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-cli"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "fastocr-ocr",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-gui"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-ocr"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "fastocr-parse",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-parse"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-preprocess"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "fax",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-render"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ab_glyph",
  "csv",
@@ -1457,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-rules"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "fastocr-parse",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "fastocr-update"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde_json",
  "sha2",
@@ -2136,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "m0-spike"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "fastocr-ocr",

@@ -1,5 +1,9 @@
 # MetroMark AI
 
+## v1.1.1 · 도면별 CPU와 GPU 자동 선택
+
+문자 검출, 방향 판별, 1차 판독에 필요한 시간을 PC에서 직접 측정한다. 해당 도면의 작업량과 초기화 비용을 반영해 각 단계의 실행 장치를 정한다. 작은 작업과 오류가 발생한 단계는 CPU로 처리한다. [자동 선택 기준과 성능 분석](docs/acceleration-and-check.md)
+
 ## v1.1.0 · Windows GPU 자동 검출과 Ocr-Check
 
 - 기본 설정에서 Intel 내장 GPU 등 DirectX 12 지원 장치에 DirectML 검출을 시도한다. GPU 미지원 또는 검출 오류 시 CPU로 처리한다. 강제 CPU 모드는 PowerShell에서 `$env:FASTOCR_DEVICE='cpu'`로 지정한다.

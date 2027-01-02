@@ -1252,8 +1252,13 @@ impl FastOcrApp {
         }
 
         if let Some(engine) = cached_engine_update {
-            let backend = engine.detection_backend();
-            logger::log_info(&format!("문자 영역 검출 장치: {backend}"));
+            let backend = format!(
+                "검출 {} · 방향 {} · 1차 판독 {}",
+                engine.detection_backend(),
+                engine.orientation_backend(),
+                engine.reading_backend()
+            );
+            logger::log_info(&backend);
             self.cached_engine = Some((self.assets_dir.clone(), engine));
             self.last_error = None;
             if let Some(session) = self.session.as_mut() {
@@ -1265,7 +1270,7 @@ impl FastOcrApp {
                 }
                 let counts = session.summary_counts();
                 self.status_message = format!(
-                    "마킹 완료 · 검출 {backend}: {} ({}쪽, 전체 {} / Auto {} / 검토필요 {})",
+                    "마킹 완료 · {backend}: {} ({}쪽, 전체 {} / Auto {} / 검토필요 {})",
                     file_label(Path::new(&session.document.source_file)),
                     session.document.pages.len(),
                     counts.total,
