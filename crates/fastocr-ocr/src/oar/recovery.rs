@@ -39,6 +39,63 @@ pub(super) fn loop_digit(image: &RgbImage) -> Option<(&'static str, bool)> {
     }
 }
 
+// Recover a collapsed suffix only when two aligned, separate glyphs follow M.
+fn thread_suffix(im: &RgbImage) -> Option<RgbImage> {
+    let (lum, level, _) = to_luma_and_threshold(im)?;
+    let (w, h) = (im.width() as usize, im.height() as usize);
+    let mut parts = ink_components(&lum, w, h, level);
+    parts.retain(|c| c.height() * 3 >= h);
+    parts.sort_by_key(|c| c.min_x);
+    let [m, a, b] = parts.as_slice() else {
+        return None;
+    };
+    if m.max_x >= a.min_x
+        || a.max_x >= b.min_x
+        || b.min_x - a.max_x > a.height() / 2
+        || a.min_y.abs_diff(b.min_y) > a.height() / 6
+        || a.max_y.abs_diff(b.max_y) > a.height() / 6
+    {
+        return None;
+    }
+    let top = a.min_y.min(b.min_y);
+    let bottom = a.max_y.max(b.max_y);
+    // Do not erase a decimal point.
+    if (top..=(bottom + a.height() / 6).min(h - 1))
+        .any(|y| (a.max_x + 1..b.min_x).any(|x| lum[y * w + x] < 130))
+    {
+        return None;
+    }
+    Some(
+        imageops::crop_imm(
+            im,
+            a.min_x as u32,
+            top as u32,
+            (b.max_x + 1 - a.min_x) as u32,
+            (bottom + 1 - top) as u32,
+        )
+        .to_image(),
+    )
+}
+
+#[test]
+fn thread_retry_rejects_decimal_and_single_digit() {
+    let mut im = RgbImage::from_pixel(80, 48, Rgb([255; 3]));
+    for y in 10..38 {
+        for x in (5..28).chain(32..40) {
+            im.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    assert!(thread_suffix(&im).is_none());
+    for y in 10..38 {
+        for x in 49..58 {
+            im.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    assert!(thread_suffix(&im).is_some());
+    im.put_pixel(44, 37, Rgb([0; 3]));
+    assert!(thread_suffix(&im).is_none());
+}
+
 fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
 }
@@ -326,7 +383,24 @@ impl OarEngine {
             if w.min(h) < 8 || w.max(h) > 1024 {
                 continue;
             }
-            if let Some((nominal, tolerance)) = text.split_once('±')
+            if text.len() == 2
+                && text.starts_with('M')
+                && digits(&text[1..])
+                && w > h
+                && let Some(patch) = thread_suffix(&crop(image, rect))
+                && let Some((value, score)) = recognize_batch(
+                    &self.recognizer,
+                    &[Arc::new(pad_border(&patch, patch.height() / 5))],
+                )?
+                .pop()
+                && value.len() == 2
+                && digits(&value)
+                && value.contains(&text[1..])
+                && score >= MIN_PRIMARY_CONFIDENCE
+            {
+                region.ocr_source = region.text.replace(format!("M{value}"));
+                region.recognition_confidence = None;
+            } else if let Some((nominal, tolerance)) = text.split_once('±')
                 && nominal.len() == 1
                 && digits(nominal)
                 && (h > 2 * w || w > 2 * h)

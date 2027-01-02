@@ -202,3 +202,10 @@
 - [x] CPU 검출 표본 세션 해제, 가속 준비 병행, 측정 편차 및 좌표 오차 처리
 
 2027-01-02 · [분석 및 장치 선택 조건](docs/acceleration-and-check.md). 동일 도면 19장을 각 포터블에서 교대로 실행해 시간, 최대 작업 집합, 인식값, 추천, 검토 상태와 PNG를 비교한다. [실측 결과](https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v1.1.2)
+
+## v1.1.3 · 짧은 치수 재판독
+
+- [x] v1.1.2에서 누락된 3곳과 표기 불일치 1곳의 원본 및 중간 검출 결과 대조
+- [x] 치수선과 연결 성분을 이용한 재판독, 원문 보존 및 검토 처리
+
+2027-01-02 · [복구 기준과 검증 절차](docs/dimension-recovery.md) · [포터블 19장 비교 기록](https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v1.1.3)

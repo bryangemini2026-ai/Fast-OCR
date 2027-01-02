@@ -58,6 +58,47 @@ fn inclined_pair(
     precision::leading_slash(&patch).then_some(((l, t, r, d), patch))
 }
 
+// A broken dimension line continues at the same height on both sides.
+fn flanked(im: &RgbImage, (l, t, r, b): Rect) -> bool {
+    let n = b - t;
+    if l < n || r + n >= im.width() {
+        return false;
+    }
+    (t..b).any(|y| {
+        [l - n, r + n / 3].into_iter().all(|x| {
+            (x..x + n / 2)
+                .filter(|&u| is_dark_pixel(im, u, y, 180))
+                .count()
+                * 3
+                >= n as usize
+        })
+    })
+}
+
+// Require a vertical line above and below the isolated, rotated glyph.
+fn vertical_guide(im: &RgbImage, (l, t, r, b): Rect) -> bool {
+    let n = r - l;
+    if t < 2 * n || b + 2 * n >= im.height() || l < n || r + 2 * n >= im.width() {
+        return false;
+    }
+    if (t - n / 3..b + n / 3).any(|y| {
+        (l - n / 4..r + n / 4)
+            .any(|x| !inside((l, t, r - 1, b - 1), x, y) && is_dark_pixel(im, x, y, 130))
+    }) {
+        return false;
+    }
+    [l - n, r + n / 3].into_iter().any(|start| {
+        (start..start + n).any(|x| {
+            [t - 2 * n, b].into_iter().all(|y| {
+                (y..y + 2 * n)
+                    .filter(|&v| is_dark_pixel(im, x, v, 180))
+                    .count()
+                    >= n as usize / 2
+            })
+        })
+    })
+}
+
 fn candidates(
     image: &RgbImage,
     regions: &[Region],
@@ -109,7 +150,7 @@ fn candidates(
                     );
                 }
             }
-            let parts: Vec<_> = ink_components_with_scratch(
+            let mut parts: Vec<_> = ink_components_with_scratch(
                 &luma,
                 tw_us,
                 th_us,
@@ -122,7 +163,7 @@ fn candidates(
             .filter(|c| {
                 (14..=144).contains(&c.height())
                     && c.width() * 5 >= c.height()
-                    && c.width() * 3 <= c.height() * 4
+                    && c.width() <= c.height() * 2
                     && c.min_x > 0
                     && c.min_y > 0
                     && c.max_x + 1 < tw_us
@@ -132,6 +173,28 @@ fn candidates(
             if parts.len() > 500 {
                 continue;
             }
+            for a in parts.iter().filter(|a| a.width() * 3 > a.height() * 4) {
+                let rect = (
+                    x0 + a.min_x as u32,
+                    y0 + a.min_y as u32,
+                    x0 + a.max_x as u32 + 1,
+                    y0 + a.max_y as u32 + 1,
+                );
+                let (l, t, r, b) = rect;
+                if result.len() < 128
+                    && !boxes
+                        .iter()
+                        .chain(result.iter().map(|(q, _)| q))
+                        .any(|&(x, y, u, v)| x < r && u > l && y < b && v > t)
+                    && vertical_guide(image, rect)
+                {
+                    let patch = imageops::crop_imm(image, l, t, r - l, b - t).to_image();
+                    if let Some((digit, true)) = super::recovery::loop_digit(&patch) {
+                        result.push((rect, Some(digit)));
+                    }
+                }
+            }
+            parts.retain(|c| c.width() * 3 <= c.height() * 4);
             for &a in &parts {
                 if inclined.len() >= 64 || a.width().abs_diff(a.height()) > a.height() / 3 {
                     continue;
@@ -178,24 +241,25 @@ fn candidates(
                         continue;
                     }
                     let end = x0 + right.max_x as u32 + 1;
-                    // Require a baseline and two comparable text boxes in this row.
-                    if numbers
-                        .iter()
-                        .filter(|&&(a, u, e, f)| {
-                            ((u + f) / 2).abs_diff(y) < height / 2
-                                && ((a + e) / 2).abs_diff(x) < height * 24
-                                && (height..=height * 3).contains(&(f - u))
-                        })
-                        .take(2)
-                        .count()
-                        < 2
-                        || !(b..(b + height).min(h)).any(|v| {
-                            (l..end)
-                                .filter(|&u| is_dark_pixel(image, u, v, 170))
-                                .count()
-                                * 2
-                                > (end - l) as usize
-                        })
+                    // Either a line interrupted by this pair or a supported baseline.
+                    if !flanked(image, (l, t, end, b))
+                        && (numbers
+                            .iter()
+                            .filter(|&&(a, u, e, f)| {
+                                ((u + f) / 2).abs_diff(y) < height / 2
+                                    && ((a + e) / 2).abs_diff(x) < height * 24
+                                    && (height..=height * 3).contains(&(f - u))
+                            })
+                            .take(2)
+                            .count()
+                            < 2
+                            || !(b..(b + height).min(h)).any(|v| {
+                                (l..end)
+                                    .filter(|&u| is_dark_pixel(image, u, v, 170))
+                                    .count()
+                                    * 2
+                                    > (end - l) as usize
+                            }))
                     {
                         continue;
                     }
@@ -393,7 +457,13 @@ impl OarEngine {
         }
         let crops: Vec<_> = pending
             .iter()
-            .map(|&((l, t, r, b), _)| {
+            .map(|&((l, t, r, b), expected)| {
+                if expected.is_some() && r - l > b - t {
+                    let glyph = imageops::rotate90(
+                        &imageops::crop_imm(image, l, t, r - l, b - t).to_image(),
+                    );
+                    return Arc::new(pad_border(&glyph, (r - l) / 5));
+                }
                 let pad = (b - t) / 5;
                 let mut patch =
                     RgbImage::from_pixel(r - l + pad * 2, b - t + pad * 2, Rgb([255; 3]));
@@ -465,6 +535,30 @@ fn inclined_pair_requires_a_real_slash() {
         });
         assert_eq!(inclined_pair(&im, (0, 0), a, b).is_some(), slash);
     }
+}
+
+#[test]
+fn guide_requires_both_sides_and_an_isolated_glyph() {
+    let mut im = RgbImage::from_pixel(200, 200, Rgb([255; 3]));
+    let rect = (75, 90, 105, 110);
+    for y in 40..90 {
+        im.put_pixel(125, y, Rgb([0; 3]));
+    }
+    assert!(!vertical_guide(&im, rect));
+    for y in 110..150 {
+        im.put_pixel(125, y, Rgb([0; 3]));
+    }
+    assert!(vertical_guide(&im, rect));
+    im.put_pixel(90, 85, Rgb([0; 3]));
+    assert!(!vertical_guide(&im, rect));
+    for x in 30..68 {
+        im.put_pixel(x, 95, Rgb([0; 3]));
+    }
+    assert!(!flanked(&im, rect));
+    for x in 111..160 {
+        im.put_pixel(x, 95, Rgb([0; 3]));
+    }
+    assert!(flanked(&im, rect));
 }
 
 #[test]

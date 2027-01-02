@@ -1,5 +1,9 @@
 # MetroMark AI
 
+## v1.1.3 · 치수선 주변의 짧은 표기 복구
+
+세로 치수와 선 사이 두 자리 숫자를 원본에서 재판독하고 나사 호칭의 숫자 누락을 검사한다. 복구 결과는 검토 대상으로 남긴다. [분석과 검증 기준](docs/dimension-recovery.md)
+
 ## v1.1.2 · OCR 초기 지연과 메모리 개선
 
 CPU 표본을 검사하는 동안 GPU를 준비하고 검출 표본의 CPU 작업 버퍼를 먼저 해제한다. 큰 고신뢰도 상자의 미세한 좌표 차이와 일시적인 속도 편차를 구분한다. [적용 범위와 안전 전환](docs/acceleration-and-check.md) · [19장 비교](https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v1.1.2)
