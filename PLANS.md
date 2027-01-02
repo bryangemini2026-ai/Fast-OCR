@@ -195,3 +195,10 @@
 - [x] 작은 입력, 장치별 결과 불일치, GPU 오류 복구와 동일 엔진의 장치 전환 검사
 
 2027-01-02 · [선택 방법과 분석](docs/acceleration-and-check.md). v1.1.0과 v1.1.1의 동일 19장 비교는 도면마다 실행 순서를 교대한다. 초기화·표본 측정·파일 저장을 포함한 포터블 실측값은 [릴리스 기록](https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v1.1.1)에 남긴다.
+
+## v1.1.2 · 장치 선택 지연과 검출 메모리
+
+- [x] v1.1.1 지연 5장의 구간별 기록과 검출 표본 차이 조사
+- [x] CPU 검출 표본 세션 해제, 가속 준비 병행, 측정 편차 및 좌표 오차 처리
+
+2027-01-02 · [분석 및 장치 선택 조건](docs/acceleration-and-check.md). 동일 도면 19장을 각 포터블에서 교대로 실행해 시간, 최대 작업 집합, 인식값, 추천, 검토 상태와 PNG를 비교한다. [실측 결과](https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v1.1.2)

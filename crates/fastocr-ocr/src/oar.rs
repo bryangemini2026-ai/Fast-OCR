@@ -67,9 +67,11 @@ const MIN_UPRIGHT_CONFIDENCE: f32 = 0.88;
 const MIN_PRIMARY_CONFIDENCE: f32 = 0.90;
 const ORIENTATION_PENALTY_WEIGHT: f32 = 0.25;
 
-/// Keep CPU sessions for small calls and recovery. DirectML is lazy per stage.
+/// A CPU detection probe allocates a full tile arena. Drop it before GPU
+/// inference and rebuild from verified bytes only if CPU detection is needed.
 pub struct OarEngine {
-    detector: TextDetectionPredictor,
+    detector: Mutex<Option<TextDetectionPredictor>>,
+    rebuild_detector: Box<dyn Fn() -> Result<TextDetectionPredictor, OcrError> + Send + Sync>,
     gpu_detector: Adaptive<TextDetectionPredictor>,
     gpu_recognizer: Adaptive<TextRecognitionPredictor>,
     gpu_orientation: Adaptive<TextLineOrientationPredictor>,
@@ -141,7 +143,11 @@ impl OarEngine {
             .with_execution_providers(vec![OrtExecutionProvider::DirectML { device_id: Some(0) }])
             .with_parallel_execution(false)
             .with_memory_pattern(false);
-        let detector = build_detector(inference.clone(), det_bytes.clone())?;
+        let cpu_config = inference.clone();
+        let cpu_build = build_detector.clone();
+        let cpu_bytes = det_bytes.clone();
+        let rebuild_detector = Box::new(move || cpu_build(cpu_config.clone(), cpu_bytes.clone()));
+        let detector = Mutex::new(Some(rebuild_detector()?));
         // Use one registration probe per engine; session construction and
         // verification against CPU output remain independent for each model.
         let registered = Arc::new(std::sync::OnceLock::new());
@@ -191,6 +197,7 @@ impl OarEngine {
         timing.mark("models");
         Ok(Self {
             detector,
+            rebuild_detector,
             gpu_detector,
             gpu_recognizer,
             gpu_orientation,
@@ -412,6 +419,27 @@ fn is_hangul(c: char) -> bool {
 
 fn contains_hangul(text: &str) -> bool {
     text.chars().any(is_hangul)
+}
+
+// Accept one pixel per axis of contour rounding only for large, confident quads.
+fn detection_agrees(a: &Detection, b: &Detection) -> bool {
+    let (x, y) = (&a.bbox.points, &b.bbox.points);
+    let large = |points: &[OarPoint]| {
+        points.len() == 4
+            && points
+                .iter()
+                .zip(points.iter().cycle().skip(1))
+                .all(|(p, q)| (p.x - q.x).hypot(p.y - q.y) >= 40.)
+    };
+    x == y
+        || (a.score >= 0.85
+            && b.score >= 0.85
+            && (a.score - b.score).abs() <= 0.03
+            && large(x)
+            && large(y)
+            && x.iter()
+                .zip(y)
+                .all(|(p, q)| (p.x - q.x).abs() <= 1. && (p.y - q.y).abs() <= 1.))
 }
 
 fn recognize_batch(
@@ -1579,10 +1607,9 @@ impl OarEngine {
         self.gpu_recognizer.begin_page();
         let (w, h) = image.dimensions();
         let tile = std::cell::OnceCell::new();
-        let det_result = self.gpu_detector.run(
-            &self.detector,
+        let det_result = self.gpu_detector.route(
             adaptive::tiles(w, h),
-            |detector, probe| {
+            |gpu, probe| {
                 let input = if probe {
                     tile.get_or_init(|| {
                         let (tw, th) = (w.min(WINDOW), h.min(WINDOW));
@@ -1591,18 +1618,36 @@ impl OarEngine {
                 } else {
                     image
                 };
-                detector
-                    .predict_refs(&[input])
-                    .map_err(|error| OcrError::Prediction(error.to_string()))
+                let detect = |detector: &TextDetectionPredictor| {
+                    detector
+                        .predict_refs(&[input])
+                        .map_err(|error| OcrError::Prediction(error.to_string()))
+                };
+                if let Some(detector) = gpu {
+                    return detect(detector);
+                }
+                let mut cpu = self
+                    .detector
+                    .lock()
+                    .map_err(|_| init_error("CPU detector lock"))?;
+                let detector = match cpu.as_ref() {
+                    Some(model) => model,
+                    None => cpu.insert((self.rebuild_detector)()?),
+                };
+                let result = detect(detector);
+                if probe {
+                    *cpu = None;
+                }
+                result
             },
             |a, b| {
                 a.detections.len() == b.detections.len()
                     && a.detections.iter().zip(&b.detections).all(|(x, y)| {
-                        x.len() == y.len()
-                            && x.iter().zip(y).all(|(l, r)| l.bbox.points == r.bbox.points)
+                        x.len() == y.len() && x.iter().zip(y).all(|(l, r)| detection_agrees(l, r))
                     })
             },
         )?;
+        drop(tile);
         timing.mark("detect");
         let detections: &[Detection] = det_result
             .detections
@@ -1714,6 +1759,33 @@ impl OcrEngine for OarEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_guards_small_uncertain_and_shifted_boxes() {
+        let quad = |x, h, score| {
+            Detection::new(
+                BoundingBox {
+                    points: vec![
+                        OarPoint::new(x, 0.),
+                        OarPoint::new(x + 80., 0.),
+                        OarPoint::new(x + 80., h),
+                        OarPoint::new(x, h),
+                    ],
+                },
+                score,
+            )
+        };
+        let a = quad(0., 50., 0.90);
+        assert!(detection_agrees(&a, &quad(1., 50., 0.92)));
+        assert!(!detection_agrees(&a, &quad(2., 50., 0.90)));
+        assert!(!detection_agrees(&a, &quad(1., 50., 0.96)));
+        assert!(!detection_agrees(
+            &quad(0., 50., 0.83),
+            &quad(1., 50., 0.84)
+        ));
+        assert!(!detection_agrees(&quad(0., 20., 0.9), &quad(1., 20., 0.9)));
+        assert!(detection_agrees(&quad(0., 20., 0.7), &quad(0., 20., 0.7)));
+    }
 
     fn draw_ring(
         img: &mut RgbImage,

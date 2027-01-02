@@ -1,5 +1,9 @@
 # MetroMark AI
 
+## v1.1.2 · OCR 초기 지연과 메모리 개선
+
+CPU 표본을 검사하는 동안 GPU를 준비하고 검출 표본의 CPU 작업 버퍼를 먼저 해제한다. 큰 고신뢰도 상자의 미세한 좌표 차이와 일시적인 속도 편차를 구분한다. [적용 범위와 안전 전환](docs/acceleration-and-check.md) · [19장 비교](https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v1.1.2)
+
 ## v1.1.1 · 도면별 CPU와 GPU 자동 선택
 
 문자 검출, 방향 판별, 1차 판독에 필요한 시간을 PC에서 직접 측정한다. 해당 도면의 작업량과 초기화 비용을 반영해 각 단계의 실행 장치를 정한다. 작은 작업과 오류가 발생한 단계는 CPU로 처리한다. [자동 선택 기준과 성능 분석](docs/acceleration-and-check.md)
