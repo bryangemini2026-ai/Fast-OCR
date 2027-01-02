@@ -22,13 +22,23 @@ fn inclined_pair(
     a: InkCluster,
     b: InkCluster,
 ) -> Option<(Rect, RgbImage)> {
+    let (rect, patch) = oriented_pair(image, origin, a, b, 1.42)?;
+    precision::leading_slash(&patch).then_some((rect, patch))
+}
+pub(super) fn oriented_pair(
+    image: &RgbImage,
+    origin: (u32, u32),
+    a: InkCluster,
+    b: InkCluster,
+    max_spacing: f32,
+) -> Option<(Rect, RgbImage)> {
     let x = a.center_x();
     let y = (a.min_y + a.max_y) as f32 / 2.;
     let dx = b.center_x() - x;
     let dy = (b.min_y + b.max_y) as f32 / 2. - y;
     let size = a.width().max(a.height()) as f32;
     let len = dx.hypot(dy);
-    if !(0.60 * size..1.42 * size).contains(&len)
+    if !(0.60 * size..max_spacing * size).contains(&len)
         || dx < 0.25 * len
         || dy.abs() < 0.35 * len
         || !(0.52 * size..1.12 * size).contains(&(b.width().max(b.height()) as f32))
@@ -55,7 +65,7 @@ fn inclined_pair(
             Rgb([255; 3])
         }
     });
-    precision::leading_slash(&patch).then_some(((l, t, r, d), patch))
+    Some(((l, t, r, d), patch))
 }
 
 // A broken dimension line continues at the same height on both sides.
@@ -194,7 +204,6 @@ fn candidates(
                     }
                 }
             }
-            parts.retain(|c| c.width() * 3 <= c.height() * 4);
             for &a in &parts {
                 if inclined.len() >= 64 || a.width().abs_diff(a.height()) > a.height() / 3 {
                     continue;
@@ -214,6 +223,7 @@ fn candidates(
                     }
                 }
             }
+            parts.retain(|c| c.width() * 3 <= c.height() * 4);
             for c in parts.iter().filter(|c| c.width() < c.height()) {
                 let (l, t, r, b) = (
                     x0 + c.min_x as u32,

@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use crate::{OcrEngine, OcrError, OcrProgress, Point, Region};
 
 mod adaptive;
+pub(crate) mod evidence;
 mod precision;
 use adaptive::Adaptive;
 mod recovery;
@@ -1717,6 +1718,7 @@ impl OarEngine {
             }
         }
 
+        self.check_fragments(image, &mut all_regions)?;
         self.join_fragments(image, &mut all_regions)?;
         self.recover_unread(image, &mut all_regions)?;
         timing.mark("recover");

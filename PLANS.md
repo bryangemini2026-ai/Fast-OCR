@@ -209,3 +209,10 @@
 - [x] 치수선과 연결 성분을 이용한 재판독, 원문 보존 및 검토 처리
 
 2027-01-02 · [복구 기준과 검증 절차](docs/dimension-recovery.md) · [포터블 19장 비교 기록](https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v1.1.3)
+
+## v1.1.4 · 기울어진 표기와 공차 프레임
+
+- [x] 기울어진 지름 기호와 분리된 소수의 원본 획 확인 및 검토 처리
+- [x] 데이텀, 지시선, 기하공차 기호 중복 검출 필터 보완
+
+2027-01-02 · [기존 19장과 신규 5쌍 비교 방법](docs/fragment-review.md) · [포터블 비교 결과](https://github.com/bryangemini2026-ai/Fast-OCR/releases/tag/v1.1.4)
